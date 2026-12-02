@@ -1,0 +1,235 @@
+name: Validate module URL and detail integration
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify PR ${{ matrix.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+        - pr: 95
+          sha: 7fef0a7f2c2fd511b14e4d4493eb67677ffb32e9
+          tree: fd77f42ec9b527fcac427f3c17ae7b0f2fa9fc11
+          parents: 7ec5167eea6dc7303204dfb889a16000be137139 e9da6ffc7433ff27e8b24adc80d397da05360b97
+          tests: tests/game-module-urls.test.ts tests/game-projects.test.ts tests/game-tuning.test.ts tests/game-3d-vendor-kits.test.ts
+          production_files: game-projects.ts
+          control_test: tests/game-module-urls.test.ts
+          control_pattern: ^validation inspects syntax in transitively imported encoded module files$
+          control_pass: 0
+          control_fail: 1
+          http_fixture: true
+          detail_controls: true
+    env:
+      OPENMOTION_TELEMETRY: '0'
+      OPENMOTION_AUTO_UPDATE: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+    - name: Checkout exact contribution commit
+      uses: actions/checkout@v6.0.2
+      with:
+        repository: Afloat16/opengame
+        ref: ${{ matrix.sha }}
+        fetch-depth: 3
+        lfs: false
+        persist-credentials: false
+    - name: Verify source identity
+      env:
+        EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+        EXPECTED_SOURCE_TREE: ${{ matrix.tree }}
+        EXPECTED_SOURCE_PARENTS: ${{ matrix.parents }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+        test "$(git show -s --format=%P HEAD)" = "$EXPECTED_SOURCE_PARENTS"
+        test "$(git show -s --format='%an <%ae>' HEAD)" = 'Afloat <ShuffleMonkey@163.com>'
+        git show --no-patch --format=fuller HEAD
+    - name: Setup repository-pinned Node
+      uses: actions/setup-node@v6
+      with:
+        node-version: 26.11.1
+        cache: npm
+        cache-dependency-path: package-lock.json
+    - name: Install locked dependencies
+      run: npm ci --no-audit --no-fund
+    - name: Install integration media tools
+      run: |
+        if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          if ! sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg; then
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
+          fi
+        fi
+        ffmpeg -version
+        ffprobe -version
+
+        command -v mkfifo
+    - name: Check source policy and suite registration
+      run: |
+        npm run templates:check -- --final-tree
+        npm run storage:check -- --final-tree
+        node --test tests/repository-storage.test.ts tests/media-transfer.test.ts
+        node --test tests/template-library.test.ts tests/ci-scope.test.mjs
+        node --test tests/publish-template-catalog.test.mjs
+        node --test --test-skip-pattern='^the scanner opens the nested application' tests/release-scan.test.mjs
+    - name: Scan exact tracked source
+      run: |
+        node .github/scripts/motion-scan.mjs install "$RUNNER_TEMP/scanner"
+        node .github/scripts/motion-scan.mjs source . "$RUNNER_TEMP/source-scan.json" "$RUNNER_TEMP/scanner/gitleaks"
+    - name: Check source
+      run: |
+        npm run check
+        npm run design:test
+        npm run models:test
+        node --test tests/source-build-state.test.ts
+    - name: Check backend types
+      run: npm run typecheck:backend
+    - name: Check Studio types
+      run: npm run typecheck:studio
+    - name: Build Studio
+      run: npm run build:studio
+    - name: Verify upstream HTTP response fixture compatibility
+      if: matrix.http_fixture
+      env:
+        BASELINE_SOURCE_SHA: e9da6ffc7433ff27e8b24adc80d397da05360b97
+      run: |
+        fixture_files=(game-projects.ts tests/game-projects.test.ts)
+        trap 'git restore --source=HEAD -- "${fixture_files[@]}"' EXIT
+        git show "$BASELINE_SOURCE_SHA:server.ts" | cmp - server.ts
+        for fixture_file in "${fixture_files[@]}"; do
+          git show "$BASELINE_SOURCE_SHA:$fixture_file" > "$fixture_file"
+        done
+        set +e
+        node --experimental-strip-types --test --test-reporter=tap --test-name-pattern '^mounted game HTTP adapters block multiplayer authoring while preserving local play$' tests/game-projects.test.ts > "$RUNNER_TEMP/http-fixture-original.log" 2>&1
+        fixture_status=$?
+        set -e
+        cat "$RUNNER_TEMP/http-fixture-original.log"
+        test "$fixture_status" -eq 1
+        node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log = readFileSync(process.env.RUNNER_TEMP + '/http-fixture-original.log', 'utf8');
+        if (!log.includes('res.once is not a function')) throw Error('The expected original fixture error was not reproduced');
+        for (const [kind, expected] of [['tests', 1], ['pass', 0], ['fail', 1], ['cancelled', 0], ['skipped', 0]]) {
+          const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+          if (!found || Number(found[1]) !== expected) throw Error('Unexpected original fixture ' + kind);
+        }
+        NODE
+        printf 'HTTP_FIXTURE_MAIN_REPRODUCED=true\n'
+        git restore --source=HEAD -- tests/game-projects.test.ts
+        node --experimental-strip-types --test --test-reporter=tap --test-name-pattern '^mounted game HTTP adapters block multiplayer authoring while preserving local play$' tests/game-projects.test.ts > "$RUNNER_TEMP/http-fixture-adapted.log" 2>&1
+        cat "$RUNNER_TEMP/http-fixture-adapted.log"
+        node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log = readFileSync(process.env.RUNNER_TEMP + '/http-fixture-adapted.log', 'utf8');
+        for (const [kind, expected] of [['tests', 1], ['pass', 1], ['fail', 0], ['cancelled', 0], ['skipped', 0]]) {
+          const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+          if (!found || Number(found[1]) !== expected) throw Error('Unexpected adapted fixture ' + kind);
+        }
+        NODE
+        printf 'HTTP_FIXTURE_MAIN_ADAPTED=true\n'
+    - name: Run contribution and existing regressions
+      env:
+        REGRESSION_FILES: ${{ matrix.tests }}
+      run: |
+        read -r -a regression_files <<< "$REGRESSION_FILES"
+        node --experimental-strip-types --test "${regression_files[@]}"
+    - name: Run complete H1 inline validation integration
+      if: matrix.pr == 95
+      run: node --experimental-strip-types --test --test-name-pattern '^H1:' tests/game-harness-generalization.test.ts
+    - name: Verify current main still reproduces the fixed behavior
+      env:
+        BASELINE_SOURCE_SHA: e9da6ffc7433ff27e8b24adc80d397da05360b97
+        PRODUCTION_FILES: ${{ matrix.production_files }}
+        CONTROL_TEST: ${{ matrix.control_test }}
+        CONTROL_PATTERN: ${{ matrix.control_pattern }}
+        EXPECTED_CONTROL_PASSES: ${{ matrix.control_pass }}
+        EXPECTED_CONTROL_FAILURES: ${{ matrix.control_fail }}
+        CONTROL_PR: ${{ matrix.pr }}
+      run: |
+        read -r -a production_files <<< "$PRODUCTION_FILES"
+        restore_files=("${production_files[@]}")
+        if [ "$CONTROL_PR" = 98 ]; then restore_files+=(gateway/wechat-project-files.ts); fi
+        trap 'git restore --source=HEAD -- "${restore_files[@]}"' EXIT
+        for production_file in "${production_files[@]}"; do
+          git show "$BASELINE_SOURCE_SHA:$production_file" > "$production_file"
+        done
+        if [ "$CONTROL_PR" = 98 ]; then
+          printf "export const wechatProjectIgnores = ['node_modules/**/*', 'mock-*.js', 'port-report.json'];\n" > gateway/wechat-project-files.ts
+        fi
+        read -r -a control_tests <<< "$CONTROL_TEST"
+        baseline_log="$RUNNER_TEMP/current-main-control.log"
+        pattern_args=()
+        if [ -n "$CONTROL_PATTERN" ]; then pattern_args+=(--test-name-pattern "$CONTROL_PATTERN"); fi
+        set +e
+        node --experimental-strip-types --test --test-reporter=tap "${pattern_args[@]}" "${control_tests[@]}" > "$baseline_log" 2>&1
+        baseline_status=$?
+        set -e
+        cat "$baseline_log"
+        test "$baseline_status" -eq 1
+        node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log = readFileSync(process.env.RUNNER_TEMP + '/current-main-control.log', 'utf8');
+        for (const [kind, expected] of [['pass', process.env.EXPECTED_CONTROL_PASSES], ['fail', process.env.EXPECTED_CONTROL_FAILURES]]) {
+          const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+          if (!found || found[1] !== expected) throw new Error('Unexpected control ' + kind + ': ' + found?.[1] + ' instead of ' + expected);
+        }
+        NODE
+      if: matrix.control_test != ''
+    - name: Verify detail identity and authored base independently
+      run: |
+        trap 'git restore --source=HEAD -- game-projects.ts' EXIT
+        for mode in id base; do
+          git restore --source=HEAD -- game-projects.ts
+          DETAIL_MODE="$mode" python - <<'PY'
+        from pathlib import Path
+        import os
+        p=Path('game-projects.ts');s=p.read_text()
+        old='const graph = await inspectLocalModuleGraph(dir, deps.entryScripts, deps.inlineScripts, allowedHosts, id, deps.inlineBaseUrl);'
+        assert s.count(old)==1
+        new='const graph = await inspectLocalModuleGraph(dir, deps.entryScripts, deps.inlineScripts, allowedHosts'+(', id'if os.environ['DETAIL_MODE']=='base'else'')+');'
+        p.write_text(s.replace(old,new))
+        PY
+          if [ "$mode" = id ]; then
+            pattern='^detail identifies unused starter logic behind an encoded custom entry$'
+            expected='the encoded custom entry does not use the unchanged kit logic'
+          else
+            pattern='^detail follows the authored inline base when identifying active starter logic$'
+            expected='the authored inline base resolves the actual kit logic import'
+          fi
+          log="$RUNNER_TEMP/detail-context-$mode-control.log"
+          set +e
+          node --experimental-strip-types --test --test-reporter=tap --test-name-pattern "$pattern" tests/game-module-urls.test.ts > "$log" 2>&1
+          control_status=$?
+          set -e
+          cat "$log"
+          test "$control_status" -eq 1
+          CONTROL_LOG="$log" EXPECTED_MESSAGE="$expected" node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log=readFileSync(process.env.CONTROL_LOG,'utf8');
+        for(const [kind,expected]of [['tests',1],['pass',0],['fail',1],['cancelled',0],['skipped',0]]){
+         const found=log.match(new RegExp('^# '+kind+' ([0-9]+)$','m'));
+         if(!found||Number(found[1])!==expected)throw Error('Unexpected detail control '+kind);
+        }
+        if([...log.matchAll(/^  code: 'ERR_ASSERTION'$/gm)].length!==1||!log.includes(process.env.EXPECTED_MESSAGE))throw Error('Detail control must reach its exact public behavior assertion');
+        NODE
+        done
+        printf 'DETAIL_CONTEXT_CONTROLS_REPRODUCED=true\n'
+    - name: Verify exact tracked source stayed unchanged
+      if: always()
+      env:
+        EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+        EXPECTED_SOURCE_TREE: ${{ matrix.tree }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+        git diff --exit-code
+        git diff --cached --exit-code
+        printf 'SOURCE_UNCHANGED=true\n'
+'on':
+  push:
+    branches:
+    - validation/pr95-detail-20261202
