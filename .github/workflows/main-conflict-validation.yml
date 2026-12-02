@@ -11,27 +11,99 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 4
       matrix:
         include:
           - pr: 128
-            sha: '87ed8992e3427f9e36585616c776828a016e120d'
-            tree: '99f9fd03abf3fe3fcb956c723157319375cf6119'
-            parents: '54b53aeadf26c3a3689689afa81eab47b428d934 77c18c7635dbd5082f54f390534b47ef68ce747f'
+            sha: '3651436c915ecc141b55d7b03e96346126c6be57'
+            tree: '005399dbb5097e1a13931fe3552d0782f38cbf93'
+            parents: '54b53aeadf26c3a3689689afa81eab47b428d934 e9da6ffc7433ff27e8b24adc80d397da05360b97'
             tests: 'tests/trigger-concurrency.test.ts tests/triggers.test.ts'
             production_file: 'gateway/triggers.ts'
             control_test: 'tests/trigger-concurrency.test.ts'
             control_pass: 3
             control_fail: 4
           - pr: 108
-            sha: 'cec72354910153cb7860e48a549b74229f35e27a'
-            tree: '8650fa5a515b518d6bdda6bee884c7ea0543d748'
-            parents: '92b0689f1618be304295b76576341504c41d0a57 77c18c7635dbd5082f54f390534b47ef68ce747f'
+            sha: 'f8f8fa8d894cdd0643094867de8969537729ef9c'
+            tree: '1c88005432089a4ce6385dbbbdb5016fc77efd10'
+            parents: '92b0689f1618be304295b76576341504c41d0a57 e9da6ffc7433ff27e8b24adc80d397da05360b97'
             tests: 'tests/glb-meshopt-publish.test.ts tests/web-publish.test.ts'
             production_file: 'gateway/glb-optimize.ts'
             control_test: 'tests/glb-meshopt-publish.test.ts'
             control_pass: 2
             control_fail: 10
+          - pr: 94
+            sha: '7b7759074bb898ba911308ce6c4b5ea01963ca96'
+            tree: '71f2323951fb1bc5a47945a905267821939bd5ae'
+            parents: '3b1310009002bc4178815cbc3fe87186ad3d97d2 e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/provider-dns-cancellation.test.ts tests/gateway.test.ts'
+            production_file: 'gateway/network.ts'
+            control_test: 'tests/provider-dns-cancellation.test.ts'
+            control_pass: 2
+            control_fail: 4
+          - pr: 113
+            sha: 'fc276722b9c6275ed2205abbeafde7ff1dfe0a7e'
+            tree: '0c07a37cee4db00ce0165cf466dd3188185508a8'
+            parents: 'c6322b1f131531e2660ada659b0e94cfced507ab e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/resumable-checkpoint-verification.test.ts tests/gateway.test.ts'
+            production_file: 'gateway/resumable-download.ts'
+            control_test: 'tests/resumable-checkpoint-verification.test.ts'
+            control_pass: 3
+            control_fail: 3
+          - pr: 116
+            sha: 'df42092b8016bc95d3f2439cc138af83286ad925'
+            tree: 'b8d8dc592d77d2e41d73fc2786fd171f70333a5b'
+            parents: '6f3f9a7f5ddb82ded45843945f7cb2adc7b16ed1 e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/mcp-token-persistence.test.ts tests/mcp-http.test.ts'
+            production_file: 'gateway/mcp-http.ts'
+            control_test: 'tests/mcp-token-persistence.test.ts'
+            control_pass: 1
+            control_fail: 4
+          - pr: 100
+            sha: '6f0d2d890e5b260e7bd3e23abbabc8e64ca8822e'
+            tree: '9c9d7f9d05ae67978d590a7f5c89ed68daa14e3b'
+            parents: '3655aff98dcd848d5988c86c15d7bbec820bfe8e e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/game-room-expiry.test.ts tests/game-projects.test.ts tests/local-game-preview.test.ts tests/game-tuning.test.ts'
+            production_file: 'game-projects.ts'
+            control_test: 'tests/game-room-expiry.test.ts'
+            control_pass: 1
+            control_fail: 1
+          - pr: 92
+            sha: 'd9cfcb362523db1b3d02aa613b2a7d9ba19bcb68'
+            tree: '429639fc6fc700410d7e5eec09ca630618daca33'
+            parents: '675029f6fb3fd2a630001acf510c782ae28cb261 e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/game-validation-players.test.ts tests/game-projects.test.ts tests/game-tuning.test.ts'
+            production_file: 'game-projects.ts'
+            control_test: 'tests/game-validation-players.test.ts'
+            control_pass: 3
+            control_fail: 3
+          - pr: 86
+            sha: 'd4e24117a2d544ed5cac457b831e8a4cf05dcde6'
+            tree: 'aa4b75b7d46255be62c7d0f475317c01e9bcb84f'
+            parents: '3f5e29c4831be7aa38bd69a2776cba7dfe2a7f69 e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/game-room-backpressure.test.ts tests/game-projects.test.ts tests/local-game-preview.test.ts tests/game-tuning.test.ts'
+            production_file: 'game-projects.ts'
+            control_test: 'tests/game-room-backpressure.test.ts'
+            control_pass: 2
+            control_fail: 2
+          - pr: 125
+            sha: 'be22e5458bce2bde84ae42871ea8ba58d4d62cdd'
+            tree: '2ef50ba8f0ba0904565a79706f827fe8c36f5c8c'
+            parents: 'fb121bade4a86612e2c7bcf2c0028ade09b33f4e e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/performance-lifecycle.test.ts'
+            production_file: 'editor-server.ts'
+            control_test: 'tests/performance-lifecycle.test.ts'
+            control_pass: 4
+            control_fail: 1
+          - pr: 121
+            sha: '9c09ba2ea9766794093ad941fa0f0fa5f754e600'
+            tree: '8a3fbb38e71372007d0dbb5e639849643ed20bdd'
+            parents: 'f7b3c1e520a34a58c24be37c5a18846102704172 e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/zip.test.ts tests/project-archive.test.ts tests/hosted-game-templates.test.ts'
+            production_file: ''
+            control_test: ''
+            control_pass: 0
+            control_fail: 0
     env:
       OPENMOTION_TELEMETRY: '0'
       OPENMOTION_AUTO_UPDATE: '0'
@@ -99,6 +171,11 @@ jobs:
         run: npm run typecheck:studio
       - name: Build Studio
         run: npm run build:studio
+      - name: Verify upstream ZIP implementation is unchanged
+        if: matrix.pr == 121
+        run: |
+          git show 'e9da6ffc7433ff27e8b24adc80d397da05360b97:scripts/zip.mjs' | cmp - scripts/zip.mjs
+          printf 'UPSTREAM_ZIP_SOURCE_PRESERVED=true\n'
       - name: Run contribution and existing regressions
         env:
           REGRESSION_FILES: ${{ matrix.tests }}
@@ -109,8 +186,9 @@ jobs:
         if: matrix.pr == 108
         run: node --experimental-strip-types --test --test-name-pattern '^Option B \+ H4:' tests/game-harness-generalization.test.ts
       - name: Verify current main still reproduces the fixed behavior
+        if: matrix.control_test != ''
         env:
-          BASELINE_SOURCE_SHA: '77c18c7635dbd5082f54f390534b47ef68ce747f'
+          BASELINE_SOURCE_SHA: 'e9da6ffc7433ff27e8b24adc80d397da05360b97'
           PRODUCTION_FILE: ${{ matrix.production_file }}
           CONTROL_TEST: ${{ matrix.control_test }}
           EXPECTED_CONTROL_PASSES: ${{ matrix.control_pass }}
