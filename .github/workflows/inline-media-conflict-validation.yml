@@ -1,0 +1,154 @@
+name: Validate inline and media conflict resolutions
+on:
+  push:
+    branches: [validation/inline-media-conflicts-20261202]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify PR ${{ matrix.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: 103
+            sha: 'd8472edac14f25970b1465fed37d3dd9c5f3c874'
+            tree: '77d6f1f67b8595ed7a25cec0f9ec966856370603'
+            parents: 'a0695d1d2e2877acf17db3793fa63fc7cc13562b e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/game-inline-scripts.test.ts tests/game-projects.test.ts tests/game-tuning.test.ts'
+            production_files: 'game-projects.ts'
+            control_test: 'tests/game-inline-scripts.test.ts'
+            control_pattern: ''
+            control_pass: 2
+            control_fail: 4
+          - pr: 99
+            sha: '584351abbe3296100fb0abed05e49c0a77845123'
+            tree: 'cd5a5fb1d385bae91ed477e11fc818f743a64d3b'
+            parents: '1677e9f5f380cc153d1bb7d395ab583e8ed90e35 e9da6ffc7433ff27e8b24adc80d397da05360b97'
+            tests: 'tests/hosted-template-catalog.test.ts tests/hosted-game-templates.test.ts'
+            production_files: 'shared/repository-media.ts shared/hosted-game-templates.ts shared/hosted-template-catalog.ts'
+            control_test: 'tests/media-transfer.test.ts'
+            control_pattern: '^(rejected media HTTP responses|media HTTP diagnostics|successful media bodies|hosted catalog status failures|Git LFS batch status failures)'
+            control_pass: 1
+            control_fail: 4
+    env:
+      OPENMOTION_TELEMETRY: '0'
+      OPENMOTION_AUTO_UPDATE: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Checkout exact contribution commit
+        uses: actions/checkout@v6.0.2
+        with:
+          repository: Afloat16/opengame
+          ref: ${{ matrix.sha }}
+          fetch-depth: 3
+          lfs: false
+          persist-credentials: false
+      - name: Verify source identity
+        env:
+          EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+          EXPECTED_SOURCE_TREE: ${{ matrix.tree }}
+          EXPECTED_SOURCE_PARENTS: ${{ matrix.parents }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+          test "$(git show -s --format=%P HEAD)" = "$EXPECTED_SOURCE_PARENTS"
+          test "$(git show -s --format='%an <%ae>' HEAD)" = 'Afloat <ShuffleMonkey@163.com>'
+          git show --no-patch --format=fuller HEAD
+      - name: Setup repository-pinned Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '26.11.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Install integration media tools
+        run: |
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            if ! sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg; then
+              sudo apt-get "${apt_options[@]}" update
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
+            fi
+          fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Check source policy and suite registration
+        run: |
+          npm run templates:check -- --final-tree
+          npm run storage:check -- --final-tree
+          node --test tests/repository-storage.test.ts tests/media-transfer.test.ts
+          node --test tests/template-library.test.ts tests/ci-scope.test.mjs
+          node --test tests/publish-template-catalog.test.mjs
+          node --test --test-skip-pattern='^the scanner opens the nested application' tests/release-scan.test.mjs
+      - name: Scan exact tracked source
+        run: |
+          node .github/scripts/motion-scan.mjs install "$RUNNER_TEMP/scanner"
+          node .github/scripts/motion-scan.mjs source . "$RUNNER_TEMP/source-scan.json" "$RUNNER_TEMP/scanner/gitleaks"
+      - name: Check source
+        run: |
+          npm run check
+          npm run design:test
+          npm run models:test
+          node --test tests/source-build-state.test.ts
+      - name: Check backend types
+        run: npm run typecheck:backend
+      - name: Check Studio types
+        run: npm run typecheck:studio
+      - name: Build Studio
+        run: npm run build:studio
+      - name: Run contribution and existing regressions
+        env:
+          REGRESSION_FILES: ${{ matrix.tests }}
+        run: |
+          read -r -a regression_files <<< "$REGRESSION_FILES"
+          node --experimental-strip-types --test "${regression_files[@]}"
+      - name: Run complete H1 inline validation integration
+        if: matrix.pr == 103
+        run: node --experimental-strip-types --test --test-name-pattern '^H1:' tests/game-harness-generalization.test.ts
+      - name: Verify current main still reproduces the fixed behavior
+        env:
+          BASELINE_SOURCE_SHA: 'e9da6ffc7433ff27e8b24adc80d397da05360b97'
+          PRODUCTION_FILES: ${{ matrix.production_files }}
+          CONTROL_TEST: ${{ matrix.control_test }}
+          CONTROL_PATTERN: ${{ matrix.control_pattern }}
+          EXPECTED_CONTROL_PASSES: ${{ matrix.control_pass }}
+          EXPECTED_CONTROL_FAILURES: ${{ matrix.control_fail }}
+        run: |
+          read -r -a production_files <<< "$PRODUCTION_FILES"
+          trap 'git restore --source=HEAD -- "${production_files[@]}"' EXIT
+          for production_file in "${production_files[@]}"; do
+            git show "$BASELINE_SOURCE_SHA:$production_file" > "$production_file"
+          done
+          baseline_log="$RUNNER_TEMP/current-main-control.log"
+          pattern_args=()
+          if [ -n "$CONTROL_PATTERN" ]; then pattern_args+=(--test-name-pattern "$CONTROL_PATTERN"); fi
+          set +e
+          node --experimental-strip-types --test --test-reporter=tap "${pattern_args[@]}" "$CONTROL_TEST" > "$baseline_log" 2>&1
+          baseline_status=$?
+          set -e
+          cat "$baseline_log"
+          test "$baseline_status" -eq 1
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const log = readFileSync(process.env.RUNNER_TEMP + '/current-main-control.log', 'utf8');
+          for (const [kind, expected] of [['pass', process.env.EXPECTED_CONTROL_PASSES], ['fail', process.env.EXPECTED_CONTROL_FAILURES]]) {
+            const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+            if (!found || found[1] !== expected) throw new Error('Unexpected control ' + kind + ': ' + found?.[1] + ' instead of ' + expected);
+          }
+          NODE
+      - name: Verify exact tracked source stayed unchanged
+        if: always()
+        env:
+          EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+          EXPECTED_SOURCE_TREE: ${{ matrix.tree }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+          printf 'SOURCE_UNCHANGED=true\n'
