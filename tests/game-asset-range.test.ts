@@ -128,7 +128,7 @@ test('headless game runs permit HEAD and range reads only within their own game'
   const replies: Record<string, Awaited<ReturnType<typeof readUrl>>> = {};
   let closed = false;
   const page = {
-    on() {}, async setRequestInterception() {}, async evaluateOnNewDocument() {},
+    on() {}, async setViewport() {}, async setRequestInterception() {}, async evaluateOnNewDocument() {},
     async goto(entryUrl: string) {
       const asset = new URL('./video.mp4', entryUrl);
       replies.head = await readUrl(asset, 'HEAD', { Range: 'bytes=2-5' });
