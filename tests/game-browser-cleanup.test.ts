@@ -58,17 +58,26 @@ test('profile cleanup failures do not permanently block later game browser runs'
     for (const profile of profiles) await originalRm(profile, { recursive: true, force: true });
   });
 
-  await assert.rejects(service.playtest(id, { durationMs: 0 }), /Controlled profile cleanup failure/);
+  await assert.rejects(service.playtest(id, { durationMs: 0 }), /Controlled browser launch failure/);
+  assert.equal(failCleanup, false, 'the injected profile cleanup failure must be exercised');
+  assert.ok(profiles.size > 0, 'a real browser profile must reach cleanup');
   await assert.rejects(service.playtest(id, { durationMs: 0 }), /Controlled browser launch failure/);
   await assert.rejects(service.captureCover(id, { delayMs: 0 }), /Controlled browser launch failure/);
 });
 
-test('an unfinished browser run still excludes concurrent runs and releases after failure', { timeout: 5000 }, async t => {
+test('a full browser queue rejects concurrent runs and releases after failure', { timeout: 5000 }, async t => {
   const { service, id, stub } = await fixture(t);
+  service.browserQueueMaxWaiting = 0;
   const first = service.playtest(id, { durationMs: 0 });
   await stub.entered.promise;
   try {
-    await assert.rejects(service.captureCover(id, { delayMs: 0 }), /already active/);
+    await assert.rejects(service.captureCover(id, { delayMs: 0 }), (error: any) => {
+      assert.match(error.message, /Headless browser queue is full/);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, 'GAME_BROWSER_BUSY');
+      assert.equal(error.applied, false);
+      return true;
+    });
   } finally {
     stub.release.resolve();
     await assert.rejects(first, /Controlled browser launch failure/);
