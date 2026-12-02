@@ -36,17 +36,33 @@ async function fixture(t: TestContext) {
     sendAction: async (_action: unknown) => {},
     runSelfTests: async () => ({ logic: true }),
   };
+  const element = {
+    style: {}, tagName: 'CANVAS', parentElement: null,
+    getBoundingClientRect: () => ({ width: 1280, height: 720, left: 0, right: 1280 }),
+    getAttribute: () => null, setAttribute() {}, removeAttribute() {},
+  };
   const context = vm.createContext({
     window: { __omGame: hooks, __openmotionGameProbe: { frames: 10, roomJoined: false, playerCount: 1, joinedAtMs: null } },
     innerWidth: 1280, innerHeight: 720,
-    document: { documentElement: { scrollWidth: 390 }, body: { scrollWidth: 390 }, querySelector: () => null, querySelectorAll: () => [] },
+    document: {
+      documentElement: { scrollWidth: 390 }, body: { scrollWidth: 390 },
+      querySelector: (selector: string) => selector === '#game' ? element : null,
+      querySelectorAll: (selector: string) => selector.includes('canvas') ? [element] : [],
+    },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
     requestAnimationFrame: (callback: () => void) => queueMicrotask(callback),
   });
-  const element = { style: {}, getAttribute: () => null, setAttribute() {}, removeAttribute() {} };
   const target = {
     evaluate: async (callback: (element: unknown, value?: unknown) => unknown, value?: unknown) => callback(element, value),
     screenshot: async ({ path: filename }: { path: string }) => writeFile(filename, 'controlled screenshot'),
+    async dispose() {},
   };
+  const handle = (value: any): any => ({
+    async jsonValue() { return value; },
+    asElement() { return value === element ? target : null; },
+    async getProperty(name: string) { return handle(value[name]); },
+    async dispose() {},
+  });
   const page = {
     on() {}, async setRequestInterception() {}, async evaluateOnNewDocument() {}, async goto() {}, async waitForSelector() {},
     async evaluate(callback: string | Function, ...args: unknown[]) {
@@ -54,9 +70,13 @@ async function fixture(t: TestContext) {
       return vm.runInContext(typeof callback === 'string' ? callback : `(${callback.toString()})(...args)`, context);
     },
     async waitForFunction(callback: string | Function, _options?: unknown, ...args: unknown[]) {
-      assert.ok(await this.evaluate(callback, ...args), 'the controlled game must pass startup before testing hooks');
+      const value = await this.evaluate(callback, ...args);
+      assert.ok(value, 'the controlled game must pass startup before testing hooks');
+      return handle(value);
     },
     async $(selector: string) { return selector === 'canvas' ? target : null; },
+    async evaluateHandle(callback: Function, ...args: unknown[]) { return handle(await this.evaluate(callback, ...args)); },
+    async screenshot() { return Buffer.from('controlled screenshot'); },
     async setViewport(size: { width: number; height: number }) { context.innerWidth = size.width; context.innerHeight = size.height; },
   };
   stub.configure({ async createBrowserContext() { return { async newPage() { return page; } }; }, async close() { closed++; } });
@@ -167,5 +187,35 @@ test('self-test timeouts and rejections remain failed assertions and clear their
   const result = await app.service.playtest(app.id, { durationMs: 0, scripts: [[]], waitForReadyMs: 0 });
   assert.match(result.clients[0].selfTests?.__error, /Controlled hook rejection/);
   assert.equal(result.clients[0].assertions.find(row => row.name === 'selfTest')?.passed, false);
+  assert.equal(clock.active.size, 0);
+});
+
+test('a pending startup action times out and releases the browser for a later playtest', { timeout: 5000 }, async t => {
+  const app = await fixture(t), clock = deadlines(t);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let phase = 'menu', tick = 0;
+  app.hooks.start = undefined as any;
+  app.hooks.getState = () => ({ phase, tick });
+  app.hooks.sendAction = async action => {
+    assert.equal((action as { type: string }).type, 'start');
+    entered.resolve();
+    await release.promise;
+  };
+  const pending = app.service.playtest(app.id, { durationMs: 0, scripts: [[]], waitForReadyMs: 0 });
+  const outcome = pending.then(() => null, error => error);
+  try {
+    await entered.promise;
+    clock.expire();
+    assert.match(String(await outcome), /sendAction\(start\).*timed out after 10000ms/);
+    assert.equal(app.closed(), 1);
+    assert.equal(clock.active.size, 0);
+  } finally {
+    release.resolve();
+    await outcome;
+  }
+  app.hooks.start = () => { phase = 'playing'; tick++; };
+  app.hooks.sendAction = async () => {};
+  await app.service.playtest(app.id, { durationMs: 0, scripts: [[]], waitForReadyMs: 0 });
+  assert.equal(app.closed(), 2);
   assert.equal(clock.active.size, 0);
 });
