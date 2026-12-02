@@ -47,13 +47,26 @@ test('game ZIP exports use their 64 MiB budget while cloud publication retains 5
   await assert.rejects(service.exportZip(game.id), /Game export exceeds 64 MiB limit/);
 });
 
-test('single HTML sources honor an explicitly larger bundle budget', async t => {
-  const root = await directory(t), sourcePath = path.join(root, 'large.html');
-  await sparseFile(sourcePath, MAX_PUBLISH_BYTES + 1);
-  const input = { dataDirectory: root, kind: 'game' as const, targetId: 'large', sourcePath, entryPath: 'index.html' };
+for (const kind of ['game', 'design'] as const) {
+  test(`single HTML ${kind} sources honor an explicitly larger bundle budget`, async t => {
+    const root = await directory(t), sourcePath = path.join(root, 'large.html');
+    await sparseFile(sourcePath, MAX_PUBLISH_BYTES + 1);
+    const input = { dataDirectory: root, kind, targetId: 'large', sourcePath, entryPath: 'index.html' };
+    const bundle = await buildPublishBundle({ ...input, maxBytes: 64 * MiB });
+    assert.equal(bundle.totalBytes, MAX_PUBLISH_BYTES + 1);
+    assert.equal(bundle.files.length, 1);
+    await assert.rejects(buildPublishBundle(input), /exceeds 50 MiB limit/);
+  });
+}
+
+test('design directories honor an explicitly larger collection budget', async t => {
+  const root = await directory(t);
+  await writeFile(path.join(root, 'index.html'), '<h1>Design</h1>');
+  await sparseFile(path.join(root, 'asset.bin'), MAX_PUBLISH_BYTES + 1);
+  const input = { dataDirectory: root, kind: 'design' as const, targetId: 'large-design', sourcePath: root, entryPath: 'index.html' };
   const bundle = await buildPublishBundle({ ...input, maxBytes: 64 * MiB });
-  assert.equal(bundle.totalBytes, MAX_PUBLISH_BYTES + 1);
-  assert.equal(bundle.files.length, 1);
+  assert.equal(bundle.totalBytes, MAX_PUBLISH_BYTES + 1 + Buffer.byteLength('<h1>Design</h1>'));
+  assert.equal(bundle.files.length, 2);
   await assert.rejects(buildPublishBundle(input), /exceeds 50 MiB limit/);
 });
 
