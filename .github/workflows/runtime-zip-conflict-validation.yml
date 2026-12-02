@@ -1,0 +1,213 @@
+name: Validate runtime limits and ZIP compatibility resolutions
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify PR ${{ matrix.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+        - pr: 97
+          sha: 389fb87f7630910a33bd1cad42b76c8f01e23fb1
+          tree: 6599ab8f9730f4641b1f1311dc4f86c9c1bc99a5
+          parents: f66ca6b30e579c9a13f6319105ecf37489ab4d50 e9da6ffc7433ff27e8b24adc80d397da05360b97
+          tests: tests/game-runtime-json-limits.test.ts tests/game-projects.test.ts tests/game-tuning.test.ts
+          production_files: game-projects.ts
+          control_test: tests/game-runtime-json-limits.test.ts
+          control_pattern: ''
+          control_pass: 4
+          control_fail: 3
+          http_fixture: true
+        - pr: 89
+          sha: f40e0e4a4947ab5928379ca7d37ee60fe03d37eb
+          tree: 3a15077a3cc7e6e1f31ad742decc7b4ddc6c70e7
+          parents: 50d5285d5f8cc38f1a5544fde21abee1738c080f e9da6ffc7433ff27e8b24adc80d397da05360b97
+          tests: tests/game-export-launcher.test.ts tests/project-archive.test.ts tests/hosted-game-templates.test.ts tests/game-projects.test.ts tests/game-tuning.test.ts
+          production_files: game-projects.ts scripts/zip.mjs
+          control_test: tests/game-export-launcher.test.ts
+          control_pattern: ''
+          control_pass: 1
+          control_fail: 3
+          http_fixture: true
+        - pr: 71
+          sha: f29e84dda4e2a63e772f949d55b1f4bff64f89f9
+          tree: 748ca093396490e800cdb5d6842e3af51c085914
+          parents: 973ead8d275dbac247690f93b48bcdc01bfd5cb8 e9da6ffc7433ff27e8b24adc80d397da05360b97
+          tests: tests/game-template-index-retry.test.ts tests/hosted-game-templates.test.ts
+          production_files: ''
+          control_test: ''
+          control_pattern: ''
+          control_pass: 0
+          control_fail: 0
+          http_fixture: false
+    env:
+      OPENMOTION_TELEMETRY: '0'
+      OPENMOTION_AUTO_UPDATE: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+    - name: Checkout exact contribution commit
+      uses: actions/checkout@v6.0.2
+      with:
+        repository: Afloat16/opengame
+        ref: ${{ matrix.sha }}
+        fetch-depth: 3
+        lfs: false
+        persist-credentials: false
+    - name: Verify source identity
+      env:
+        EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+        EXPECTED_SOURCE_TREE: ${{ matrix.tree }}
+        EXPECTED_SOURCE_PARENTS: ${{ matrix.parents }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+        test "$(git show -s --format=%P HEAD)" = "$EXPECTED_SOURCE_PARENTS"
+        test "$(git show -s --format='%an <%ae>' HEAD)" = 'Afloat <ShuffleMonkey@163.com>'
+        git show --no-patch --format=fuller HEAD
+    - name: Setup repository-pinned Node
+      uses: actions/setup-node@v6
+      with:
+        node-version: 26.11.1
+        cache: npm
+        cache-dependency-path: package-lock.json
+    - name: Install locked dependencies
+      run: npm ci --no-audit --no-fund
+    - name: Install integration media tools
+      run: |
+        if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          if ! sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg; then
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
+          fi
+        fi
+        ffmpeg -version
+        ffprobe -version
+
+        if ! command -v unzip >/dev/null; then sudo apt-get install -y --no-install-recommends unzip; fi
+        unzip -v
+    - name: Check source policy and suite registration
+      run: |
+        npm run templates:check -- --final-tree
+        npm run storage:check -- --final-tree
+        node --test tests/repository-storage.test.ts tests/media-transfer.test.ts
+        node --test tests/template-library.test.ts tests/ci-scope.test.mjs
+        node --test tests/publish-template-catalog.test.mjs
+        node --test --test-skip-pattern='^the scanner opens the nested application' tests/release-scan.test.mjs
+    - name: Scan exact tracked source
+      run: |
+        node .github/scripts/motion-scan.mjs install "$RUNNER_TEMP/scanner"
+        node .github/scripts/motion-scan.mjs source . "$RUNNER_TEMP/source-scan.json" "$RUNNER_TEMP/scanner/gitleaks"
+    - name: Check source
+      run: |
+        npm run check
+        npm run design:test
+        npm run models:test
+        node --test tests/source-build-state.test.ts
+    - name: Check backend types
+      run: npm run typecheck:backend
+    - name: Check Studio types
+      run: npm run typecheck:studio
+    - name: Build Studio
+      run: npm run build:studio
+    - name: Verify upstream HTTP response fixture compatibility
+      if: matrix.http_fixture
+      env:
+        BASELINE_SOURCE_SHA: e9da6ffc7433ff27e8b24adc80d397da05360b97
+      run: |
+        fixture_files=(game-projects.ts tests/game-projects.test.ts)
+        trap 'git restore --source=HEAD -- "${fixture_files[@]}"' EXIT
+        git show "$BASELINE_SOURCE_SHA:server.ts" | cmp - server.ts
+        for fixture_file in "${fixture_files[@]}"; do
+          git show "$BASELINE_SOURCE_SHA:$fixture_file" > "$fixture_file"
+        done
+        set +e
+        node --experimental-strip-types --test --test-reporter=tap --test-name-pattern '^mounted game HTTP adapters block multiplayer authoring while preserving local play$' tests/game-projects.test.ts > "$RUNNER_TEMP/http-fixture-original.log" 2>&1
+        fixture_status=$?
+        set -e
+        cat "$RUNNER_TEMP/http-fixture-original.log"
+        test "$fixture_status" -eq 1
+        node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log = readFileSync(process.env.RUNNER_TEMP + '/http-fixture-original.log', 'utf8');
+        if (!log.includes('res.once is not a function')) throw Error('The expected original fixture error was not reproduced');
+        for (const [kind, expected] of [['tests', 1], ['pass', 0], ['fail', 1], ['cancelled', 0], ['skipped', 0]]) {
+          const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+          if (!found || Number(found[1]) !== expected) throw Error('Unexpected original fixture ' + kind);
+        }
+        NODE
+        printf 'HTTP_FIXTURE_MAIN_REPRODUCED=true\n'
+        git restore --source=HEAD -- tests/game-projects.test.ts
+        node --experimental-strip-types --test --test-reporter=tap --test-name-pattern '^mounted game HTTP adapters block multiplayer authoring while preserving local play$' tests/game-projects.test.ts > "$RUNNER_TEMP/http-fixture-adapted.log" 2>&1
+        cat "$RUNNER_TEMP/http-fixture-adapted.log"
+        node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log = readFileSync(process.env.RUNNER_TEMP + '/http-fixture-adapted.log', 'utf8');
+        for (const [kind, expected] of [['tests', 1], ['pass', 1], ['fail', 0], ['cancelled', 0], ['skipped', 0]]) {
+          const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+          if (!found || Number(found[1]) !== expected) throw Error('Unexpected adapted fixture ' + kind);
+        }
+        NODE
+        printf 'HTTP_FIXTURE_MAIN_ADAPTED=true\n'
+    - name: Verify upstream index retry implementation is unchanged
+      if: matrix.pr == 71
+      run: |
+        git show e9da6ffc7433ff27e8b24adc80d397da05360b97:shared/hosted-game-templates.ts | cmp - shared/hosted-game-templates.ts
+        printf 'UPSTREAM_INDEX_SOURCE_PRESERVED=true\n'
+    - name: Run contribution and existing regressions
+      env:
+        REGRESSION_FILES: ${{ matrix.tests }}
+      run: |
+        read -r -a regression_files <<< "$REGRESSION_FILES"
+        node --experimental-strip-types --test "${regression_files[@]}"
+    - name: Verify current main still reproduces the fixed behavior
+      env:
+        BASELINE_SOURCE_SHA: e9da6ffc7433ff27e8b24adc80d397da05360b97
+        PRODUCTION_FILES: ${{ matrix.production_files }}
+        CONTROL_TEST: ${{ matrix.control_test }}
+        CONTROL_PATTERN: ${{ matrix.control_pattern }}
+        EXPECTED_CONTROL_PASSES: ${{ matrix.control_pass }}
+        EXPECTED_CONTROL_FAILURES: ${{ matrix.control_fail }}
+      run: |
+        read -r -a production_files <<< "$PRODUCTION_FILES"
+        trap 'git restore --source=HEAD -- "${production_files[@]}"' EXIT
+        for production_file in "${production_files[@]}"; do
+          git show "$BASELINE_SOURCE_SHA:$production_file" > "$production_file"
+        done
+        baseline_log="$RUNNER_TEMP/current-main-control.log"
+        pattern_args=()
+        if [ -n "$CONTROL_PATTERN" ]; then pattern_args+=(--test-name-pattern "$CONTROL_PATTERN"); fi
+        set +e
+        node --experimental-strip-types --test --test-reporter=tap "${pattern_args[@]}" "$CONTROL_TEST" > "$baseline_log" 2>&1
+        baseline_status=$?
+        set -e
+        cat "$baseline_log"
+        test "$baseline_status" -eq 1
+        node --input-type=module <<'NODE'
+        import { readFileSync } from 'node:fs';
+        const log = readFileSync(process.env.RUNNER_TEMP + '/current-main-control.log', 'utf8');
+        for (const [kind, expected] of [['pass', process.env.EXPECTED_CONTROL_PASSES], ['fail', process.env.EXPECTED_CONTROL_FAILURES]]) {
+          const found = log.match(new RegExp('^# ' + kind + ' ([0-9]+)$', 'm'));
+          if (!found || found[1] !== expected) throw new Error('Unexpected control ' + kind + ': ' + found?.[1] + ' instead of ' + expected);
+        }
+        NODE
+      if: matrix.control_test != ''
+    - name: Verify exact tracked source stayed unchanged
+      if: always()
+      env:
+        EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+        EXPECTED_SOURCE_TREE: ${{ matrix.tree }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+        git diff --exit-code
+        git diff --cached --exit-code
+        printf 'SOURCE_UNCHANGED=true\n'
+'on':
+  push:
+    branches:
+    - validation/runtime-zip-conflicts-20261202
