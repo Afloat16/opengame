@@ -10,6 +10,7 @@ import { projectManagementTool } from './project-management.ts';
 import { assetLibraryTool, workspaceAssetUseTool } from './asset-tools.ts';
 import { capabilityMetaTools } from './capability-tools.ts';
 import { designTools } from './design-tools.ts';
+import { OPENDESIGN_KERNEL_TOOLS, isKernelToolName, opendesignAutomationTool } from './opendesign-kernel-tools.ts';
 import { providerSetupEntries } from './workspace-url.ts';
 import { canvasPresets } from './composition-canvas.ts';
 const providerEntry = { enum: [...providerSetupEntries], description: 'Optional entry reason when target=providers (for example agent_media_signed_out, agent_media_upgrade_free, agent_media_upgrade_go, agent_media_balance_low, agent_media_key_rejected, agent_media_handbook); defaults to agent_providers.' } as const;
@@ -45,7 +46,7 @@ export const phase1Tools = [
   { name: 'openmotion_list_templates', title: 'OpenMotion · List Templates', description: 'Index templates from the loaded local repository; NPM installations without repository catalog files read the latest OpenMotion hosted `main` catalog, while explicit CMS mode uses the configured publication. Returns source, indexPath (local JSONL, one summary per template), total and catalogVersion, not search results. Read or grep/jq the file to select a template, then call openmotion_get_template. Rows with shortForm=true are portrait works or original short video posts. Repository summaries include localSource paths and hosted entries do not expose local paths. No query or pagination arguments. ' + templateDiscoveryGuide, inputSchema: object({}), annotations: { ...read, openWorldHint: true } },
   { name: 'openmotion_get_template', title: 'OpenMotion · Get Template', description: 'Read one exact template ID and its TEMPLATE.md guidance. Library Skill IDs are rejected; read them with openmotion_get_skill. Repository entries include localSource absolute paths and local motionDocument content; hosted catalog entries return motionDocument without localSource paths. Built-in examples resolve locally without a catalog request. Guidance-only examples remain distinct from editable Studio projects. Follow the returned workflowGuide: template means openmotion_create_project with projectType=template copies the editable project via openmotion-video\'s template-to-video workflow; recreate means openmotion-video\'s recreate workflow rebuilds from the guidance package and its linked reference video. An explicit guideDraft can instead create this entry’s declared title/accent motion example; this does not reconstruct its reference film or change the default workflowGuide. Known IDs do not require listing first.', inputSchema: object({ templateId: id, copyAttemptId: { type: 'string', pattern: copyAttemptPattern, description: 'Optional original copy UUID from the copied instruction. Preserve it on retries; never generate or infer it.' }, templateEntry: { enum: templateEntries, description: 'Optional original template copy surface. Pass only the value explicitly supplied in the instruction.' } }, ['templateId']), annotations: { ...read, openWorldHint: true } },
   { name: 'openmotion_list_skills', title: 'OpenMotion · List Skills', description: 'Index every library video Skill (for example de-AI copy, growth teardown, long-to-short), whether or not it is installed locally, to find a technique by scenario. Repository checkouts read library/skills; NPM installations without the repository read the latest hosted `main` catalog; CMS mode returns no Skills. Returns source, indexPath (local JSONL, one row per Skill with skillId, title, description, tags and optional repository/license/localSource), total and skillVersion, not search results. Read or grep/jq the file, then call openmotion_get_skill. No query or pagination arguments. ' + skillDiscoveryGuide, inputSchema: object({}), annotations: { ...read, openWorldHint: true } },
-  { name: 'openmotion_get_skill', title: 'OpenMotion · Get Skill', description: 'Read one exact library Skill ID. Returns the complete SKILL.md in instructions and motionDocument.content plus a relative file inventory. Repository entries include the absolute localSource directory; hosted entries list objects[] with path, bytes, sha256 and a content-addressed URL instead of local paths, so download only the files SKILL.md references and verify them. Follow the instructions and create a natural_language project when needed; a Skill is not a template and cannot be applied or copied as one. Known IDs do not require listing first.', inputSchema: object({ skillId: id }, ['skillId']), annotations: { ...read, openWorldHint: true } },
+  { name: 'openmotion_get_skill', title: 'OpenMotion · Get Skill', description: 'Read one exact library Skill ID (or built-in domain workflow Skill ID such as openmotion-game, openmotion-video, openmotion-design, openmotion-media). Returns the complete SKILL.md in instructions and motionDocument.content plus a relative file inventory. For additional workflow subsections read MCP resource openmotion://workflow/<domain>/<section>. Repository entries include the absolute localSource directory; hosted entries list objects[] with path, bytes, sha256 and a content-addressed URL instead of local paths, so download only the files SKILL.md references and verify them. Follow the instructions and create a natural_language project when needed; a Skill is not a template and cannot be applied or copied as one. Known IDs do not require listing first.', inputSchema: object({ skillId: id }, ['skillId']), annotations: { ...read, openWorldHint: true } },
   { name: 'openmotion_create_project', title: 'OpenMotion · Create Project', description: 'Create an independent editable native OpenMotion project from a prompt, an editable template ID or reference-video ID. The host Agent authors the film; creation does not generate a finished video. Persist requirements, namingLanguage and source, return project/session IDs and the initial content version. A requestId is required for safe retries.',
     inputSchema: object({ requestId: id, projectType: { enum: ['natural_language', 'template', 'reference_video'] }, title: { type: 'string', minLength: 1, maxLength: 100 }, requirements: text, namingLanguage: { type: 'string', minLength: 2, maxLength: 50, description: 'BCP 47 language for newly assigned asset names. Choose explicit user preference, otherwise initial brief language, otherwise interface language. Saved once; existing meaningful names remain unchanged.' },
       sessionId: projectId, templateId: id, guideDraft: { ...templateGuideDraftSchema, description: 'Optional title and accent for this catalog entry’s own authored motion-guide example. Creates that canvas example with native Variables, not a reconstruction of its reference film. Requires projectType=template and templateId.' }, referenceVideoId: id, referenceUrl: { type: 'string', maxLength: 2000 } }, ['requestId', 'projectType', 'title', 'requirements']), annotations: write },
@@ -60,9 +61,9 @@ export const phase1Tools = [
       namingLanguage: { type: 'string', minLength: 2, maxLength: 50, description: 'Set a missing project naming language; change an existing value only on explicit user request. Does not translate existing names.' },
       assetNames: { type: 'array', maxItems: 100, items: object({ path: { type: 'string', minLength: 1, maxLength: 240 }, name: { type: 'string', minLength: 1, maxLength: 200 } }, ['path', 'name']), description: 'Metadata-only display names for existing media or fonts. Paths, IDs and composition references stay unchanged. Explicit renames or missing-name repairs only.' },
       files: { type: 'array', maxItems: 100, items: object({ path: { type: 'string', minLength: 1, maxLength: 240 }, content: { type: 'string' } }, ['path', 'content']) } }, ['projectId', 'requestId', 'expectedRevision', 'expectedVersionId']), annotations: write },
-  { name: 'openmotion_export_request', title: 'OpenMotion · Export Request', description: 'Queue a background MP4 of the explicit project version and immutable source/media snapshot. Optional compositionPath exports an existing scene instead of index.html. Automatically lint and fully technically verify the result. Return jobId; read progress/results with openmotion_get_project exportJobId. Export does not open the editor or complete an outstanding editable-preview handoff; follow openmotion_open_preview separately for creation/edit delivery. Repeated requestId returns the original task. action=record_review only records actual playback/visual/audio evidence for an existing job; it never starts another render.',
+  { name: 'openmotion_export_request', title: 'OpenMotion · Export Request', description: 'Queue a background MP4 of the explicit project version and immutable source/media snapshot. Optional compositionPath exports an existing scene instead of index.html. Automatically lint and fully technically verify the result. Return jobId; read progress/results with openmotion_get_project exportJobId. On failure, compare exportJob.error and lintFindings with the failed source. Repair confirmed causes against the latest revision/version and retry the saved version once with a fresh requestId and the original options. Report unresolved errors. Export does not open the editor or complete an outstanding editable-preview handoff; follow openmotion_open_preview separately for creation/edit delivery. Repeated requestId returns the original task. action=record_review only records actual playback/visual/audio evidence for an existing job; it never starts another render.',
     inputSchema: object({ action: { enum: ['request', 'record_review'] }, projectId, requestId: id, workId, expectedRevision: revision, versionId: id, jobId: id,
-      compositionPath: { type: 'string', minLength: 1, maxLength: 240, description: 'Optional existing HTML composition to export; defaults to index.html. Uses the same immutable project snapshot and native render engine.' }, audio: { enum: ['required', 'silent', 'optional'] }, review }, ['projectId', 'requestId']), annotations: write },
+      compositionPath: { type: 'string', minLength: 1, maxLength: 240, description: 'Optional existing HTML composition to export; defaults to index.html. Uses the same immutable project snapshot and native render engine.' }, audio: { enum: ['required', 'silent', 'optional'], default: 'optional', description: 'Omit when sound is unspecified. Require an audio track only for an explicit soundtrack or audio-preservation requirement.' }, review }, ['projectId', 'requestId']), annotations: write },
   { name: 'openmotion_list_versions', title: 'OpenMotion · List Versions', description: 'List consistent project content snapshots, not individual file save counts. Return current-version identity and five snapshots per page with a cursor for older pages, including stable IDs, vN labels, source, summary and restorability. Five is a page size, not a retention limit.',
     inputSchema: object({ projectId, cursor: { type: 'string', maxLength: 2000 } }, ['projectId']), annotations: read },
   { name: 'openmotion_restore_version', title: 'OpenMotion · Restore Version', description: 'Restore the explicitly selected project snapshot as a NEW version. Restoring v3 while current is v5 produces v6 with v3 content; v4 and v5 remain. Check current version/revision, restore native source, styles, timing and retained media together, and reject missing historical resources without changing the current project. Returns the same previewHandoff as a source edit; explicit background requests use presentation=background.',
@@ -73,9 +74,18 @@ export const phase1Tools = [
 ];
 
 // Increment for incompatible request/response semantics; optional fields and new Tools are additive.
-export const phase1McpCapabilities = { protocol: 1, tools: phase1Tools.map(tool => tool.name) };
+export const phase1McpCapabilities = {
+  protocol: 1,
+  tools: phase1Tools.map(tool => tool.name),
+  kernelVersion: 2,
+  kernelTools: [...OPENDESIGN_KERNEL_TOOLS.map(tool => tool.name), opendesignAutomationTool.name],
+};
 
-export function phase1TransportTool(health: { mcp?: { protocol?: unknown; tools?: unknown } }, tool?: string): string | undefined {
+export function phase1TransportTool(health: { mcp?: { protocol?: unknown; tools?: unknown; kernelTools?: unknown } }, tool?: string): string | undefined {
+  if (isKernelToolName(tool)) {
+    if (health.mcp?.protocol !== phase1McpCapabilities.protocol || !Array.isArray(health.mcp.kernelTools)) return;
+    return (health.mcp.kernelTools as unknown[]).includes(tool) ? tool : undefined;
+  }
   const name = publicToolName(tool);
   if (typeof name !== 'string' || !phase1McpCapabilities.tools.includes(name)
     || health.mcp?.protocol !== phase1McpCapabilities.protocol || !Array.isArray(health.mcp.tools)) return;
@@ -96,12 +106,21 @@ function allowsNullValue(schema: any): boolean {
   return Array.isArray(schema.type) && schema.type.includes('null');
 }
 
+function expectsNestedScriptRoutes(propSchema: any): boolean {
+  if (!propSchema || typeof propSchema !== 'object') return false;
+  if (propSchema.type === 'array' && propSchema.items?.type === 'array') return true;
+  if (Array.isArray(propSchema.oneOf)) {
+    return propSchema.oneOf.some((variant: any) => variant?.type === 'array' && Array.isArray(variant.items?.oneOf));
+  }
+  return false;
+}
+
 export function normalizeToolInput<T = unknown>(schema: any, value: T): T {
   if (!schema || typeof schema !== 'object' || value === null || value === undefined) return value;
   if (schema.oneOf) {
     if (typeof value !== 'object' || Array.isArray(value)) return value;
     const variants: any[] = schema.oneOf;
-    const discriminator = ['action', 'command', 'operation'].find(key =>
+    const discriminator = ['action', 'command', 'operation', 'type'].find(key =>
       variants.every(variant => variant.properties?.[key]?.enum?.length === 1));
     if (!discriminator) return value;
     const rawCommand = (value as Record<string, unknown>)[discriminator];
@@ -111,7 +130,15 @@ export function normalizeToolInput<T = unknown>(schema: any, value: T): T {
     const adjusted = typeof rawCommand === 'string' && command !== rawCommand
       ? Object.defineProperty({ ...value }, discriminator, { value: command, enumerable: true, writable: true, configurable: true })
       : value;
-    return normalizeToolInput(selected, adjusted) as T;
+    const effective = schema.type === 'object' && schema.properties
+      ? {
+        ...schema,
+        oneOf: undefined,
+        properties: { ...schema.properties, ...(selected.properties ?? {}) },
+        required: [...(schema.required ?? []), ...(selected.required ?? [])],
+      }
+      : selected;
+    return normalizeToolInput(effective, adjusted) as T;
   }
   if (schema.type === 'string' || Array.isArray(schema.enum)) {
     if (typeof value !== 'string') return value;
@@ -128,25 +155,39 @@ export function normalizeToolInput<T = unknown>(schema: any, value: T): T {
     if (typeof value !== 'object' || Array.isArray(value)) return value;
     const required = new Set<string>(Array.isArray(schema.required) ? schema.required : []);
     const out: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    for (const [key, rawChild] of Object.entries(value as Record<string, unknown>)) {
       const hasKnown = Boolean(schema.properties && Object.hasOwn(schema.properties, key));
       const propSchema = hasKnown
         ? schema.properties[key]
         : (schema.additionalProperties && typeof schema.additionalProperties === 'object' ? schema.additionalProperties : undefined);
       if (!hasKnown && !propSchema) {
         // Preserve unknown and prototype-named own keys so validateInput rejects them.
-        Object.defineProperty(out, key, { value: child, enumerable: true, writable: true, configurable: true });
+        Object.defineProperty(out, key, { value: rawChild, enumerable: true, writable: true, configurable: true });
         continue;
       }
+      // Wrap single-player 1D action/step arrays into canonical 2D per-client/per-player routes before validation.
+      const obj = value as Record<string, unknown>;
+      const singleParticipant = (obj.clients === undefined || obj.clients === 1)
+        && (obj.players === undefined || obj.players === 1);
+      const child = key === 'scripts'
+        && singleParticipant
+        && Array.isArray(rawChild)
+        && rawChild.length > 0
+        && rawChild.every(item => item !== null && typeof item === 'object' && !Array.isArray(item))
+        && expectsNestedScriptRoutes(propSchema)
+        ? [rawChild]
+        : rawChild;
       const isRequired = required.has(key);
-      if ((child === null || child === undefined) && !isRequired && !allowsNullValue(propSchema)) continue;
+      // Preserve explicit null on dryRun so invalid billing-guard inputs fail validation instead of running live.
+      const stripOptionalNull = key !== 'dryRun';
+      if ((child === undefined || (child === null && stripOptionalNull)) && !isRequired && !allowsNullValue(propSchema)) continue;
       if (!isRequired && typeof child === 'string' && child.trim() === ''
         && ((propSchema?.type === 'string' && ((propSchema.minLength ?? 0) >= 1 || propSchema.pattern))
           || (Array.isArray(propSchema?.enum) && !propSchema.enum.includes('')))) {
         continue;
       }
       const normalized = normalizeToolInput(propSchema, child);
-      if (!isRequired && (normalized === null || normalized === undefined) && !allowsNullValue(propSchema)) continue;
+      if (!isRequired && (normalized === undefined || (normalized === null && stripOptionalNull)) && !allowsNullValue(propSchema)) continue;
       Object.defineProperty(out, key, { value: normalized, enumerable: true, writable: true, configurable: true });
     }
     return out as T;
@@ -177,7 +218,7 @@ export function validateInput(schema: any, value: any, field = 'arguments', know
     });
     const valid = failures.filter(error => !error).length;
     if (valid !== 1) {
-      const discriminator = ['action', 'command', 'operation'].find(key =>
+      const discriminator = ['action', 'command', 'operation', 'type'].find(key =>
         variants.every(variant => variant.properties?.[key]?.enum?.length === 1));
       const allowedCommands = discriminator ? variants.map(v => v.properties[discriminator].enum[0]).join(', ') : '';
       const message = allowedCommands
@@ -200,7 +241,10 @@ export function validateInput(schema: any, value: any, field = 'arguments', know
     }
   }
   if (schema.enum && !schema.enum.includes(value)) {
-    throw new ToolInputError(`${field} must be one of [${schema.enum.join(', ')}]`, knownField, 'invalid_enum');
+    const detail = typeof schema.description === 'string' && schema.description.trim()
+      ? `. ${schema.description.trim()}`
+      : '';
+    throw new ToolInputError(`${field} must be one of [${schema.enum.join(', ')}]${detail}`, knownField, 'invalid_enum');
   }
   if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ToolInputError(field + ' must be an object', knownField, 'invalid_type');
