@@ -4,9 +4,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { GameProjects, gameHttp } from '../game-projects.ts';
+import { GameProjects, gameHttp, starterLogic } from '../game-projects.ts';
 
-async function fixture(t: TestContext, files: { path: string; content: string }[], entrySrc = './src/main.js', options: { baseHref?: string; inlineSource?: string } = {}) {
+async function fixture(t: TestContext, files: { path: string; content: string }[], entrySrc = './src/main.js', options: { baseHref?: string; inlineSource?: string; starterKit?: boolean } = {}) {
   const entry = (options.baseHref === undefined ? '' : `<base href="${options.baseHref}">`) + '<canvas></canvas>'
     + (entrySrc ? `<script type="module" src="${entrySrc}"></script>` : '')
     + (options.inlineSource ? `<script type="module">${options.inlineSource}</script>` : '');
@@ -36,6 +36,12 @@ async function fixture(t: TestContext, files: { path: string; content: string }[
       } };
     };
   `);
+  if (options.starterKit) {
+    const kit = path.join(service.kits, 'arcade-2d');
+    await mkdir(kit, { recursive: true });
+    await writeFile(path.join(kit, 'index.html'), entry);
+    await writeFile(path.join(kit, 'logic.js'), starterLogic);
+  }
   const { game } = await service.create({ prompt: 'Module URLs', multiplayer: false, genre: 'racing', style: null, setting: null });
   await service.write(game.id, [{ path: 'index.html', content: entry }, ...files]);
   return { workspace, service, id: game.id };
@@ -266,4 +272,23 @@ test('root-relative module URLs inspect the same game files as the HTTP route', 
     assert.equal(rejected.passed, false);
     assert.ok(rejected.diagnostics.some(row => row.path === 'src/main.js' && /Imported module not readable/.test(row.message)));
   }
+});
+
+test('detail identifies unused starter logic behind an encoded custom entry', async t => {
+  const { service, id } = await fixture(t, [
+    { path: 'src/nested/module.js', content: 'export const customGame = true;' },
+  ], './src/nested%2Fmodule.js', { starterKit: true });
+  assert.equal((await service.read(id, 'logic.js')).content, starterLogic);
+  assert.equal((await service.detail(id)).hasLogicModule, false, 'the encoded custom entry does not use the unchanged kit logic');
+  assert.equal((await service.validate(id)).passed, true);
+});
+
+test('detail follows the authored inline base when identifying active starter logic', async t => {
+  const { service, id } = await fixture(t, [
+    { path: 'src/standalone.js', content: 'export const customGame = true;' },
+  ], './standalone.js', {
+    starterKit: true, baseHref: './src/nested%2Fbase.html', inlineSource: 'import "../logic.js";',
+  });
+  assert.equal((await service.read(id, 'logic.js')).content, starterLogic);
+  assert.equal((await service.detail(id)).hasLogicModule, true, 'the authored inline base resolves the actual kit logic import');
 });
