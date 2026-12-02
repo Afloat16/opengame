@@ -335,3 +335,33 @@ test('capability-center handbook documents live sound-effects, 3d-asset (.glb), 
   assert.match(faq![1], /elevenlabs-sound-v3/);
   assert.match(faq![1], /requestId/);
 });
+
+test('export handbook localizes the guarded recovery example', () => {
+  const entry = mcpCapabilities.find(item => item.id === 'export')!;
+  assert.match(entry.prompt, /compare exportJob\.error with any lintFindings and the source/);
+  assert.match(entry.prompt, /diagnostics are unavailable, use the original error/);
+  assert.match(entry.prompt, /expectedRevision and expectedVersionId/);
+  assert.match(entry.prompt, /Retry once .*new requestId/);
+  const translations = JSON.parse(readFileSync(new URL('../studio/src/i18n/mcp-ui.json', import.meta.url), 'utf8'));
+  for (const locale of Object.values(translations) as Record<string, string>[]) {
+    assert.ok(locale[entry.description]);
+    assert.match(locale[entry.prompt], /openmotion_edit_project .*expectedRevision, expectedVersionId/);
+  }
+});
+
+test('MCP handbook documents Codex bounded pause, cross-host opt-in, and recovery guidance', () => {
+  const faq = mcpFaq.find(([question]) => question === 'When is local Codex image generation paused or skipped across hosts, and how do I recover?');
+  assert.ok(faq, 'Codex pause and cross-host opt-in FAQ should be present');
+  const answer = faq![1];
+  assert.match(answer, /providers\.codex\.enabled=true/);
+  assert.match(answer, /model="codex:image-generation"/);
+  assert.match(answer, /CODEX_IMAGE_CIRCUIT_OPEN/);
+  assert.match(answer, /codex_proxy_auth_required, codex_auth_required, codex_forbidden or codex_tool_unsupported/);
+  assert.match(answer, /codex_network_error or codex_sandbox_error/);
+  assert.match(answer, /codexRecovery/);
+  assert.match(answer, /openmotion_media_use action=inspect/);
+  assert.match(answer, /openmotion_job_manage \/ openmotion_assets_use action=status/);
+  assert.match(answer, /openmotion_capability_run/);
+  assert.match(answer, /retry_save/);
+  assert.match(answer, /recheck or save providers in Model providers/i);
+});
