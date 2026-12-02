@@ -65,3 +65,11 @@ test('ZIP callers without mode metadata retain their ordinary file attributes an
   assert.deepEqual(zipAttributes(archive).get('notes.txt'), { host: 0, mode: 0 });
   assert.deepEqual(readProjectZip(archive).get('notes.txt'), contents);
 });
+
+test('deflated ZIP entries retain executable attributes and original bytes', () => {
+  const contents = Buffer.from('#!/bin/bash\necho portable\n'.repeat(100));
+  const archive = zip([{ name: 'Start-Mac.command', data: contents, mode: 0o100755 }], { deflate: true });
+  assert.equal(archive.readUInt16LE(8), 8, 'the compressed writer path must be exercised');
+  assert.deepEqual(zipAttributes(archive).get('Start-Mac.command'), { host: 3, mode: 0o100755 });
+  assert.deepEqual(readProjectZip(archive).get('Start-Mac.command'), contents);
+});
