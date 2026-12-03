@@ -12,6 +12,7 @@ export type AttributionContext = {
   studioId?: string;
   modality?: AttributionModality;
   entryFrom?: ProviderSetupEntry;
+  gameId?: string;
 };
 export type EntryAttribution = {
   hookId: EntitlementHookId;
@@ -19,6 +20,7 @@ export type EntryAttribution = {
   studioId?: string;
   modality?: AttributionModality;
   entryFrom?: ProviderSetupEntry;
+  gameId?: string;
 };
 export type ConsumedAttribution = EntryAttribution;
 type PendingAttribution = EntryAttribution & { expiresAt: number };
@@ -38,6 +40,7 @@ export function setPendingAttribution(
     ...(context?.studioId ? { studioId: context.studioId } : {}),
     ...(context?.modality ? { modality: context.modality } : {}),
     ...(context?.entryFrom ? { entryFrom: context.entryFrom } : {}),
+    ...(context?.gameId ? { gameId: context.gameId } : {}),
     expiresAt: Date.now() + PENDING_TTL_MS,
   });
 }
@@ -52,6 +55,7 @@ export function consumePendingAttribution(kind: AttributionKind, fallbackHookId:
       ...(entry.studioId ? { studioId: entry.studioId } : {}),
       ...(entry.modality ? { modality: entry.modality } : {}),
       ...(entry.entryFrom ? { entryFrom: entry.entryFrom } : {}),
+      ...(entry.gameId ? { gameId: entry.gameId } : {}),
     };
   }
   return { hookId: fallbackHookId, entryId: newTrackingId() };
@@ -72,6 +76,7 @@ export function resolveSettingsAttribution(attribution: EntryAttribution): Entry
     ...(studioId ? { studioId } : {}),
     ...(attribution.modality ? { modality: attribution.modality } : {}),
     ...(entryFrom ? { entryFrom } : {}),
+    ...(attribution.gameId ? { gameId: attribution.gameId } : {}),
   };
 }
 
@@ -127,18 +132,31 @@ export function refreshEntitlementAfterCheckout(
     });
 }
 
-/** Shared checkout-return listener for PricingEntry, BlackFridayTopBanner, and Studio gates. */
+type TrackingPageName = NonNullable<Fields<'entitlement_refresh_result'>['page_name']>;
+
+/**
+ * Arms one checkout return for a single touchpoint entry.
+ *
+ * State stays local to the hook call, so unmounting an entry (or hiding it inside a React
+ * `<Activity mode="hidden">` boundary along with its effects) cannot leave a stale refresh behind for
+ * another entry or a later test. A parent that stays mounted across route switches owns the listener
+ * for a child that lives inside `<Activity>`; the child then defers to it with `{ enabled: false }`
+ * instead of attaching a second listener for the same hook.
+ */
 export function useCheckoutReturnRefresh(
-  trackingPage: NonNullable<Fields<'entitlement_refresh_result'>['page_name']>,
+  trackingPage: TrackingPageName,
   hookId: EntitlementHookId,
   context?: AttributionContext,
+  options?: { enabled?: boolean },
 ) {
+  const enabled = options?.enabled ?? true;
   const pendingRef = useRef<{ entryId: string; prevPlanPromise: Promise<string | undefined> } | undefined>(undefined);
   const studioId = context?.studioId;
   const modality = context?.modality;
   const entryFrom = context?.entryFrom;
 
   useEffect(() => {
+    if (!enabled) return;
     const refreshContext: AttributionContext = {
       ...(studioId ? { studioId } : {}),
       ...(modality ? { modality } : {}),
@@ -173,9 +191,10 @@ export function useCheckoutReturnRefresh(
       document.removeEventListener('visibilitychange', onReturn);
       window.removeEventListener(UPGRADE_PLANS_OPENED_EVENT, onPlansOpened);
     };
-  }, [trackingPage, hookId, studioId, modality, entryFrom]);
+  }, [enabled, trackingPage, hookId, studioId, modality, entryFrom]);
 
   return useCallback((entryId: string) => {
+    if (!enabled) return;
     pendingRef.current = { entryId, prevPlanPromise: captureCurrentPlan() };
-  }, []);
+  }, [enabled]);
 }
