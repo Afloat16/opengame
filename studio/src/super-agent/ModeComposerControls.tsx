@@ -1,6 +1,5 @@
 import { Button } from 'open-design-ui/button';
-import { IconButton } from 'open-design-ui/icon-button';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   designScenarios,
   findDesignScenario,
@@ -15,7 +14,7 @@ import {
   type GameSetting,
   type GameStyle,
 } from '../../../shared/game-contract';
-import type { GatewayStatus, Modality, Model } from '../../../shared/gateway';
+import { isModelRunnableOnProvider, type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
 import type { SuperAgentContextTag, SuperAgentResourceAttachment } from '../../../shared/super-agent';
 import { Popover } from '../components/ui/Popover';
 import { Tooltip } from '../components/ui/Tooltip';
@@ -23,13 +22,13 @@ import { PlayableAdPreview } from './PlayableAdPreview';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import {
-  genreCovers,
-  genreHomeCovers,
+  genreFigures,
   genreLabels,
   settingCovers,
   settingLabels,
   styleCovers,
   styleLabels,
+  worldSettingLabels,
 } from '../motion/game/gameCatalog';
 import { providerRank, providerReady } from '../motion/imageMenuModels';
 import { ModelAvatar } from '../motion/settingsPrimitives';
@@ -145,7 +144,7 @@ export type ModeComposerOptions = {
   gameStyle: GameStyle | null;
   gameSetting: GameSetting | null;
   gameOrientation: 'landscape' | 'portrait' | null;
-  /** Portrait only: build a playable ad. */
+  /** Money-making game mode. Only portrait briefs use the playable-ad format. */
   gamePlayableAd: boolean;
   gameTemplate: GameCard | null;
 
@@ -177,7 +176,7 @@ export function isPlayableAd(options: Pick<ModeComposerOptions, 'gameOrientation
  * only an explicit portrait choice turns the playable ad on there, never the new-brief default.
  */
 export function withoutImplicitPlayableAd(options: ModeComposerOptions): ModeComposerOptions {
-  return options.gameOrientation === null && options.gamePlayableAd ? { ...options, gamePlayableAd: false } : options;
+  return options.gameOrientation !== 'portrait' && options.gamePlayableAd ? { ...options, gamePlayableAd: false } : options;
 }
 
 /** The layout a brief is built with: a playable ad is always portrait even before a layout is picked. */
@@ -633,6 +632,19 @@ export function buildModeHiddenDirective(
   if ((mode.id === 'motion' && options.motionEngine !== 'video-model') || (mode.id === 'media' && options.mediaSubMode === 'motion')) {
     return `Editable Motion graphics mode (aspect="${options.motionAspect}", duration="${options.motionDuration}", fps="${options.motionFps}", style="${MOTION_STYLE_LABELS[options.motionStyle]}"): read openmotion://workflow/production/start via openmotion_read_workflow if needed; if a motion-project is already attached or open in this conversation, inspect and edit that existing project directly via openmotion_edit_project instead of creating a duplicate, otherwise create via openmotion_create_project and edit HTML/CSS/GSAP files with openmotion_edit_project, and ensure openmotion_present_artifact(kind="motion-project", projectId=...) (or openmotion_open_preview) is presented so the Motion Studio Editor updates live in the Artifact Viewer.`;
   }
+  if (mode.id === 'game') {
+    const layout = effectiveGameOrientation(options);
+    const details = [
+      options.gameGenre ? `genre="${options.gameGenre}"` : '',
+      options.gameStyle ? `style="${options.gameStyle}"` : '',
+      options.gameSetting ? `setting="${options.gameSetting}"` : '',
+      layout ? `orientation="${layout}"` : '',
+      isPlayableAd(options)
+        ? 'formatHint="playable-ad (UI default, non-binding)"'
+        : 'goal=publishable mini-game with monetization potential',
+    ].filter(Boolean);
+    return `Game Studio mode${details.length ? ` (${details.join(', ')})` : ''}: prioritize the user's explicit request over neutral UI composer metadata—if the user is asking a question, comparing templates, inspecting local code, or asking to align before building, answer or inspect first without creating a game project. When building a new game (and no game-project is already attached), read openmotion://workflow/game/start via openmotion_read_workflow, create the workspace game via openmotion_game_create, write and verify its files, and finish by calling openmotion_present_artifact(kind="game-project", projectId=...) so the playable game opens in the Browser Artifact Viewer; if a game-project is already attached or open in this conversation, edit that existing game directly instead of creating a duplicate.`;
+  }
   if (mode.id === 'image') {
     const imageFilter = preferredImageModelFilters(options.imageScene, Boolean(extra?.hasInputImage));
     const effectiveModel = resolveEffectiveMediaModel(
@@ -972,7 +984,11 @@ export function formatModePromptPrefix(
     if (layout) {
       parts.push(`Layout: ${layout === 'portrait' ? 'Portrait (9:16)' : 'Landscape (16:9)'}`);
     }
-    parts.push(`Players: ${isPlayableAd(options) ? 'Playable ad' : 'Single player'}`);
+    parts.push('Players: Single player');
+    if (isPlayableAd(options)) parts.push('Format hint: Playable ad (UI default, non-binding)');
+    else if (layout === 'landscape' && options.gamePlayableAd && canChoosePlayableAd(options)) {
+      parts.push('Goal: Publishable mini-game with monetization potential (UI preference, non-binding)');
+    }
     if (options.gameTemplate) parts.push(`Template: ${options.gameTemplate.title}`);
   } else {
     parts.push(`Mode: ${mode.label}`);
@@ -1047,7 +1063,7 @@ export function buildModeContextTags(
     tags.push({ kind: 'mode', label: t('Game'), icon: 'gamepad-line', tone: 'agent' });
     if (options.gameGenre) tags.push({ kind: 'param', label: t(genreLabels[options.gameGenre]) });
     if (options.gameStyle) tags.push({ kind: 'param', label: t(styleLabels[options.gameStyle]) });
-    if (options.gameSetting) tags.push({ kind: 'param', label: t(settingLabels[options.gameSetting]) });
+    if (options.gameSetting) tags.push({ kind: 'param', label: t(worldSettingLabels[options.gameSetting]) });
     const layout = effectiveGameOrientation(options);
     if (layout) {
       tags.push({ kind: 'param', label: layout === 'portrait' ? '9:16' : '16:9' });
@@ -1477,7 +1493,7 @@ export function ModeComposerTopBar({
 
             {list.map(model => {
               const isSelected = modelsActive && selectedId === model.id;
-              const ready = providerReady(providers, model.provider);
+              const ready = isModelRunnableOnProvider(model, providers);
               return (
                 <Button
                   key={model.id}
@@ -3379,6 +3395,10 @@ export function ModeComposerTopBar({
   }
 
   if (modeId === 'game') {
+    const gameOrientation = effectiveGameOrientation(options);
+    const displayedOrientation = gameOrientation ?? options.gameTemplate?.orientation ?? 'landscape';
+    const isPortrait = displayedOrientation === 'portrait';
+    const orientationLabel = t(isPortrait ? 'Portrait' : 'Landscape');
     const renderGameArtPicker = ({
       menuKey,
       fallbackIcon,
@@ -3391,7 +3411,7 @@ export function ModeComposerTopBar({
       onSelect,
     }: {
       menuKey: 'game-genre' | 'game-style' | 'game-setting';
-      fallbackIcon: string;
+      fallbackIcon: (size: number) => ReactElement;
       label: string;
       clearLabel: string;
       selectedId: string | null;
@@ -3400,6 +3420,7 @@ export function ModeComposerTopBar({
       covers: Record<string, string | null>;
       onSelect: (id: string | null) => void;
     }) => {
+      const isWorldSetting = menuKey === 'game-setting';
       const selectedCover = selectedId ? covers[selectedId] : null;
       return (
         <Popover
@@ -3407,7 +3428,7 @@ export function ModeComposerTopBar({
           onOpenChange={next => setOpenMenu(next ? menuKey : null)}
           side="top"
           align="start"
-          aria-label={t(label)}
+          aria-label={label}
           className="om-sa-mode-popover"
           trigger={
             <Button
@@ -3420,12 +3441,10 @@ export function ModeComposerTopBar({
             >
               <span key={selectedId ?? 'any'} className="om-sa-pill-swap">
                 {selectedCover ? (
-                  <img className="om-sa-game-pill-thumb" src={selectedCover} alt="" />
-                ) : (
-                  <RemixIcon name={fallbackIcon} size={13} />
-                )}
+                  <img className="om-sa-game-pill-thumb" data-genre-figure={menuKey === 'game-genre' || undefined} src={selectedCover} alt="" decoding="async" />
+                ) : fallbackIcon(13)}
                 <span className="om-sa-composer-top-pill-label">
-                  {selectedId ? t(labels[selectedId]) : t(label)}
+                  {selectedId ? t(labels[selectedId]) : label}
                 </span>
               </span>
               <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
@@ -3434,7 +3453,7 @@ export function ModeComposerTopBar({
         >
           <div className="om-sa-mode-menu">
             <div className="om-sa-mode-menu-head">
-              <span className="om-sa-popover-label">{t(label)}</span>
+              <span className="om-sa-popover-label">{label}</span>
               {selectedId && (
                 <Button
                   variant="plain"
@@ -3445,11 +3464,11 @@ export function ModeComposerTopBar({
                     setOpenMenu(null);
                   }}
                 >
-                  {t(clearLabel)}
+                  {clearLabel}
                 </Button>
               )}
             </div>
-            <div className="om-sa-game-art-grid" role="group" aria-label={t(label)}>
+            <div className="om-sa-game-art-grid" data-layout={isWorldSetting ? 'list' : undefined} role="group" aria-label={label}>
               {items.map(id => {
                 const activeItem = selectedId === id;
                 const cover = covers[id];
@@ -3467,13 +3486,18 @@ export function ModeComposerTopBar({
                     }}
                   >
                     {cover ? (
-                      <img src={cover} alt="" />
+                      <img src={cover} data-genre-figure={menuKey === 'game-genre' || undefined} alt="" loading="lazy" decoding="async" />
                     ) : (
                       <span className="om-sa-game-art-fallback" aria-hidden="true">
-                        <RemixIcon name={fallbackIcon} size={18} />
+                        {fallbackIcon(18)}
                       </span>
                     )}
                     <span>{t(labels[id])}</span>
+                    {isWorldSetting && (
+                      <span className="om-sa-game-choice-check" aria-hidden="true">
+                        {activeItem && <RemixIcon name="check-line" size={15} />}
+                      </span>
+                    )}
                   </Button>
                 );
               })}
@@ -3483,43 +3507,24 @@ export function ModeComposerTopBar({
       );
     };
 
-    // While the Game Studio hero is on screen its genre figures pick the genre, so the composer only
-    // shows the picked genre as a removable chip.
-    const heroPicksGenre = !showPlayableAdSwitch;
     return (
-      <div className="om-sa-composer-top-bar" role="group" aria-label={t('Game studio options')} data-hero={heroPicksGenre || undefined}>
-        {heroPicksGenre ? (
-          options.gameGenre && (
-            <span className="om-sa-game-genre-chip">
-              {genreHomeCovers[options.gameGenre] && <img className="om-sa-game-pill-thumb" src={genreHomeCovers[options.gameGenre]!} alt="" />}
-              <span title={t(genreLabels[options.gameGenre])}>{t(genreLabels[options.gameGenre])}</span>
-              <IconButton
-                variant="plain"
-                type="button"
-                className="om-sa-chip-remove"
-                aria-label={t('Remove genre')}
-                disabled={disabled}
-                onClick={() => onChange({ gameGenre: null })}
-                icon={<RemixIcon name="close-line" size={12} />}
-              />
-            </span>
-          )
-        ) : renderGameArtPicker({
+      <div className="om-sa-composer-top-bar" role="group" aria-label={t('Game studio options')}>
+        {renderGameArtPicker({
           menuKey: 'game-genre',
-          fallbackIcon: 'gamepad-line',
-          label: 'Genre',
-          clearLabel: 'Any genre',
+          fallbackIcon: size => <RemixIcon name="stack-line" size={size} />,
+          label: t('Genre'),
+          clearLabel: t('Any genre'),
           selectedId: options.gameGenre,
           items: gameGenres,
           labels: genreLabels,
-          covers: genreCovers,
+          covers: genreFigures,
           onSelect: id => onChange({ gameGenre: id as GameGenre | null }),
         })}
         {renderGameArtPicker({
           menuKey: 'game-style',
-          fallbackIcon: 'brush-line',
-          label: 'Art style',
-          clearLabel: 'Any style',
+          fallbackIcon: size => <RemixIcon name="brush-line" size={size} />,
+          label: t('Art style'),
+          clearLabel: t('Any style'),
           selectedId: options.gameStyle,
           items: gameStyles,
           labels: styleLabels,
@@ -3528,12 +3533,12 @@ export function ModeComposerTopBar({
         })}
         {renderGameArtPicker({
           menuKey: 'game-setting',
-          fallbackIcon: 'landscape-line',
-          label: 'Setting',
-          clearLabel: 'Any setting',
+          fallbackIcon: size => <RemixIcon name="landscape-line" size={size} />,
+          label: t('Setting', undefined, 'game world'),
+          clearLabel: t('Any setting', undefined, 'game world'),
           selectedId: options.gameSetting,
           items: gameSettings,
-          labels: settingLabels,
+          labels: worldSettingLabels,
           covers: settingCovers,
           onSelect: id => onChange({ gameSetting: id as GameSetting | null }),
         })}
@@ -3549,30 +3554,18 @@ export function ModeComposerTopBar({
               variant="plain"
               type="button"
               className="om-sa-composer-top-pill"
-              data-active={Boolean(options.gameOrientation) || openMenu === 'game-orientation' || undefined}
+              data-active={Boolean(gameOrientation) || openMenu === 'game-orientation' || undefined}
               data-open={openMenu === 'game-orientation' || undefined}
+              aria-description={t('Screen layout')}
               aria-haspopup="listbox"
               aria-expanded={openMenu === 'game-orientation'}
               disabled={disabled}
             >
-              <span key={options.gameOrientation ?? 'any'} className="om-sa-pill-swap">
-                <RemixIcon
-                  name={
-                    options.gameOrientation === 'portrait'
-                      ? 'smartphone-line'
-                      : options.gameOrientation === 'landscape'
-                        ? 'computer-line'
-                        : 'layout-2-line'
-                  }
-                  size={13}
-                />
-                <span className="om-sa-composer-top-pill-label">
-                  {options.gameOrientation === 'portrait'
-                    ? t('Portrait')
-                    : options.gameOrientation === 'landscape'
-                      ? t('Landscape')
-                      : t('Screen layout')}
+              <span key={displayedOrientation} className="om-sa-pill-swap">
+                <span className="om-sa-pill-ratio-icon" aria-hidden="true">
+                  <span className="om-sa-ratio-glyph" data-ratio={isPortrait ? '9:16' : '16:9'} />
                 </span>
+                <span className="om-sa-composer-top-pill-label">{orientationLabel}</span>
               </span>
               <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
             </Button>
@@ -3587,11 +3580,11 @@ export function ModeComposerTopBar({
                   type="button"
                   className="om-sa-popover-pill"
                   onClick={() => {
-                    onChange({ gameOrientation: null, gamePlayableAd: false });
+                    onChange({ gameOrientation: null });
                     setOpenMenu(null);
                   }}
                 >
-                  {t('Any screen layout')}
+                  {t(isPlayableAd({ ...options, gameOrientation: null }) ? 'Reset' : 'Any screen layout')}
                 </Button>
               )}
             </div>
@@ -3610,7 +3603,7 @@ export function ModeComposerTopBar({
                   description: 'Mobile & one-thumb vertical play',
                 },
               ]).map(item => {
-                const selected = options.gameOrientation === item.id;
+                const selected = gameOrientation === item.id;
                 return (
                   <Button
                     key={item.id}
@@ -3621,10 +3614,7 @@ export function ModeComposerTopBar({
                     data-active={selected || undefined}
                     className="om-sa-game-choice-row"
                     onClick={() => {
-                      const nextOrientation = selected ? null : item.id;
-                      onChange(nextOrientation === 'portrait'
-                        ? { gameOrientation: 'portrait' }
-                        : { gameOrientation: nextOrientation, gamePlayableAd: false });
+                      if (!selected || !options.gamePlayableAd) onChange({ gameOrientation: selected ? null : item.id });
                       setOpenMenu(null);
                     }}
                   >
