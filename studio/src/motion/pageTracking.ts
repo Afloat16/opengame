@@ -2,7 +2,8 @@
 // same page_name + area + element convention as the template library, so the funnels read alike.
 // The pages call these and own no tracking code of their own; nothing here may throw into them.
 import { slug } from '../../../tracking/core.ts';
-import { providerSetupEntries, type EntitlementHookId, type ProviderSetupEntry } from '../../../tracking/events.ts';
+import { providerSetupEntries, type ProviderSetupEntry } from '../../../shared/workspace-url';
+import type { EntitlementHookId } from '../../../tracking/events.ts';
 import type { BrandKit } from '../../../shared/brand-kit';
 import type { AccountSummary } from '../../../shared/provider-directory';
 import type { CopyMethod } from '../utils/clipboard';
@@ -219,7 +220,7 @@ export function reportSettingsClick(area: SettingsClickArea, element: Click['ele
   send('ui_click', { ...settingsPage, area, element, ...rest, ...(entry ? { entry_from: entry } : {}), ...(provider ? providerFields(provider) : {}), ...slugField('agent_id', agent) });
 }
 export function reportEntitlementGateView(page: NonNullable<Fields<'surface_view'>['page_name']>, hookId: EntitlementHookId,
-  extra: Pick<Fields<'surface_view'>, 'publish_target' | 'studio_id' | 'modality' | 'entry_id' | 'campaign_id'> = {}) {
+  extra: Pick<Fields<'surface_view'>, 'publish_target' | 'studio_id' | 'modality' | 'entry_id' | 'campaign_id' | 'game_id'> = {}) {
   send('surface_view', { page_name: page, area: 'entitlement_gate', element: 'gate_card', hook_id: hookId, ...extra });
 }
 export function reportEntitlementModalView(page: NonNullable<Fields<'surface_view'>['page_name']>, hookId: EntitlementHookId,
@@ -233,7 +234,7 @@ export function reportEntitlementModalClick(page: NonNullable<Fields<'ui_click'>
   send('ui_click', { page_name: page, area: 'entitlement_modal', element, hook_id: hookId, ...extra });
 }
 export function reportEntitlementGateClick(page: NonNullable<Fields<'ui_click'>['page_name']>,
-  element: Extract<Click['element'], 'open_pricing' | 'start_sign_in'>,
+  element: Extract<Click['element'], 'open_pricing' | 'start_sign_in' | 'view_running_tasks' | 'view_billing'>,
   hookId: EntitlementHookId,
   extra: Pick<Click, 'entry_id' | 'studio_id' | 'modality' | 'campaign_id' | 'publish_target' | 'destination'> = {}) {
   send('ui_click', { page_name: page, area: 'entitlement_gate', element, hook_id: hookId, ...extra });
