@@ -1,0 +1,174 @@
+{
+  "main": "2fb2a8a468d278c0fa36c8246e9c6cca43cd8bfb",
+  "branch": "validation/main-sync-20261203",
+  "candidates": [
+    {
+      "pr": 104,
+      "sha": "4b669ef29a0edec7decd436f9e13fc3e6a0f1c57",
+      "tree": "3102e6a5e06916bd6cba4248e7abbda896915e0b",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/web-publish-pinned-assets.test.ts tests/game-publish-bundler.test.ts"
+    },
+    {
+      "pr": 136,
+      "sha": "9c38a2bdc788eb3078766ac8b0905477d7a27e01",
+      "tree": "dcd8a91a80839249bed57b6e77057c64d5ddc7c1",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-trailer-recovery.test.ts tests/process-lock.test.ts tests/game-skill-fusion-e2e.test.ts tests/game-compiled-template-and-gates.test.ts\nnode --experimental-strip-types --test --test-name-pattern=\"trailer\" tests/game-projects.test.ts"
+    },
+    {
+      "pr": 84,
+      "sha": "92027d2e4dee36626474526ed132cd0e2d69c4ac",
+      "tree": "1d6191fb21e96161d18896f0bdf4c43c3007c378",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-delete-preflight.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 85,
+      "sha": "a2f74f3595ade87114afb046bc7a65a1b8fa45cc",
+      "tree": "cebd065d64a12385140215c4ec27b84933c7d705",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-catalog-state.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 95,
+      "sha": "2e13fa514e79172675ab606c5fd5f4cb3b5a3137",
+      "tree": "da492c368942b7b9cf50d851d0dc9371d2016afb",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-module-urls.test.ts tests/game-compiled-template-and-gates.test.ts\nnode --test --test-name-pattern=\"^H1:\" tests/game-harness-generalization.test.ts"
+    },
+    {
+      "pr": 122,
+      "sha": "6a29e5fd09a8469af886b7635fa8c08c9839cde5",
+      "tree": "2332789a3685fccf5067422bbcb2d00ddaa35a2a",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/project-name.test.ts tests/project-archive.test.ts"
+    },
+    {
+      "pr": 134,
+      "sha": "2344332464dc1a298c6dc3dc563a034e19fe67cb",
+      "tree": "d8cc4b5a26667f16bd59d4dd9552e50f61746662",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/audio-waveform.test.ts tests/asset-library.test.ts"
+    },
+    {
+      "pr": 94,
+      "sha": "7b1f5106b379b4bb21f72a7eed03889ef0f7323e",
+      "tree": "091ad0f64a48f64ce6a63a392bb0a4fe9f25e060",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/provider-dns-cancellation.test.ts tests/native-runtime.test.ts"
+    },
+    {
+      "pr": 100,
+      "sha": "5b5ee190d6c05986eb0533ffeb97c003a619c56f",
+      "tree": "0c7a58d7f5a76f67d6927de04681415d9f39cb32",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-room-expiry.test.ts tests/native-runtime.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 97,
+      "sha": "c3f6e03489bdaa3a808ad55fc872c255f360e9e1",
+      "tree": "e3ea13602dbb129f7b57f8a8d4ccbd91e0e0072f",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-runtime-json-limits.test.ts tests/game-compiled-template-and-gates.test.ts\nnpm run test:studio -- studio/src/motion/game/gameFeedEngine.test.ts --maxWorkers=2"
+    },
+    {
+      "pr": 70,
+      "sha": "f32ec6a7970ad8eb87c8ab8c01efb8886b6f68c1",
+      "tree": "e45d0c10e7fce5a6ae5f8d66d3b8b94f90cc36ab",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-mutation-lock.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 74,
+      "sha": "74b6d8639b883997913a8237e45a79e290babf18",
+      "tree": "04d896462485d1282e0c218b9d312ce2a1ba7172",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-asset-range.test.ts tests/http-byte-range.test.ts tests/local-game-preview.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 76,
+      "sha": "f28c97a8fcd72bdc362910cda03a368fe4d2f388",
+      "tree": "e952fd9812a0ff41e5f17ced7d4f8eaf3b8bd1fb",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-runtime-exports.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 79,
+      "sha": "49355bcab1105a2c340f0926727f70f55aec46b7",
+      "tree": "e42ece91637336b346605de55efdd926fc3868cd",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-room-shutdown.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 82,
+      "sha": "7b294f57bb2989cadca59a548c47254c9b72690c",
+      "tree": "624760f4fac53869790d5384cf9268ff53f52ab9",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-file-read.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 88,
+      "sha": "09f81a443f5ee0325606ef6f05a913fb5b09269c",
+      "tree": "ea28f53ac068753a4828ee3e266877449120db90",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-export-budget.test.ts tests/game-publish-bundler.test.ts"
+    },
+    {
+      "pr": 89,
+      "sha": "1339fb0e2020ccfd893ae3437521814b5fd46b89",
+      "tree": "16ddd1dfc53697b8e079dbecd375dcfb1a6ec54b",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-export-launcher.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 90,
+      "sha": "bbc6e8b8e38e02c6fc98f238bfb3e65d48f1233d",
+      "tree": "99b5d415680ce1be622d01d46110d2a80173b06d",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-browser-hooks.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 98,
+      "sha": "d21af6d8bdccb45f350c05aa22f73106e108a14d",
+      "tree": "d2910bc4797e11c78ca38d8dfd2f72b76267ac3c",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/wechat-package-files.test.ts tests/wechat-minigame.test.ts"
+    },
+    {
+      "pr": 103,
+      "sha": "9780795a7b8f7b14b8b764e35e678f6de0d29e9e",
+      "tree": "badec5eb25fc589faa7bb148975f62b3b3762edf",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-inline-scripts.test.ts tests/game-compiled-template-and-gates.test.ts\nnode --test --test-name-pattern=\"^H1:\" tests/game-harness-generalization.test.ts"
+    },
+    {
+      "pr": 108,
+      "sha": "01917618fdc215d6502a216846bcfbf3ddcf4fb0",
+      "tree": "d4ba5e5b3bc1d587621f40323d561530216e0051",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/glb-meshopt-publish.test.ts"
+    },
+    {
+      "pr": 110,
+      "sha": "571745438dc91b7a0afa6f9d9fab9c2c8a99a71d",
+      "tree": "8bcd5dcfb055c641326ebe78b79bee25ec5a0332",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/transcript-cue-entities.test.ts"
+    },
+    {
+      "pr": 113,
+      "sha": "860fe4334747d6ff24183c9ac9620ea15cadafcb",
+      "tree": "4278a98cf6cfb2cb9ab1b54ae0d3ff395e4eec32",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/resumable-checkpoint-verification.test.ts"
+    },
+    {
+      "pr": 114,
+      "sha": "73847110883fede61cf7c02f3d4e93c3700ec4ea",
+      "tree": "1aa06e8348fe1eea41ceb1ff2636113a8845f0e3",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/glb-animation-bounds.test.ts"
+    },
+    {
+      "pr": 116,
+      "sha": "f6d126d29c87ef1ba9d764850a8239b302065783",
+      "tree": "5d0e872e007ff60cc5fb7f0354fd0a5566045b19",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/mcp-token-persistence.test.ts tests/mcp-http.test.ts"
+    },
+    {
+      "pr": 117,
+      "sha": "48b92e30f91c15c2ddda520e6948c0c59dabcb51",
+      "tree": "4f09609aba86b3bd92b4803034dce2fff0b0b13a",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/game-simulation-summary.test.ts tests/game-compiled-template-and-gates.test.ts"
+    },
+    {
+      "pr": 120,
+      "sha": "1513d7e88a810518a32f3c96874fee47d291a76b",
+      "tree": "84d9d00340d3fedcd7e8f1393201bb4159382b34",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/web-publish-refresh.test.ts tests/web-publish.test.ts"
+    },
+    {
+      "pr": 124,
+      "sha": "239d87523ea324db91b8d0e063ecce84c9fcbfba",
+      "tree": "ad39ac374226b7862973031e48d202addb4091d1",
+      "commands": "node --test tests/ci-scope.test.mjs\nnode --experimental-strip-types --test tests/transcript-line-endings.test.ts"
+    }
+  ]
+}
