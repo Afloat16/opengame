@@ -1,0 +1,402 @@
+name: OpenGame current-main integration validation
+'on':
+  push:
+    branches:
+    - validation/main-sync-20261204
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: opengame-main-sync-20261204
+  cancel-in-progress: true
+jobs:
+  candidate:
+    name: PR ${{ matrix.pr }} exact merged source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+        - pr: 70
+          sha: 8ccc15212e4340b9aafc1839d6ef434d8c5d280d
+          tree: 65f7f02bb83c617a7eb1443128bbbec6c865c614
+          old_head: f32ec6a7970ad8eb87c8ab8c01efb8886b6f68c1
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-mutation-lock.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 74
+          sha: 534b1cb144eb0fcf1cd7495ec5918ad7a98e5d3d
+          tree: ddb494d402571ef4d59b77bf8d55992947947eec
+          old_head: 74b6d8639b883997913a8237e45a79e290babf18
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-asset-range.test.ts tests/http-byte-range.test.ts tests/local-game-preview.test.ts
+            tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 76
+          sha: b28da8f3d8878a4d7c9f37bcbc695f7defe3d9b6
+          tree: ecbc6fdfabdaf5121ac184f374f7a0ced417522d
+          old_head: f28c97a8fcd72bdc362910cda03a368fe4d2f388
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-runtime-exports.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 79
+          sha: a2184505db929c45df5be5f32cfdb8387326ca93
+          tree: 50aeda5d0aa63a7f0c14f1104ed830de305b0747
+          old_head: 49355bcab1105a2c340f0926727f70f55aec46b7
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-room-shutdown.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 82
+          sha: 45fc22301fe5c9c1ad744053982e3222b49cdfbc
+          tree: d813e546b9a67659c578010a151e8f3023c677db
+          old_head: 7b294f57bb2989cadca59a548c47254c9b72690c
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-file-read.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 84
+          sha: ce3be0384f2eba96cb9a47914d1952ded6337185
+          tree: 4007dfc10f91f8711d41ad4de3339fb18ae1e9f7
+          old_head: 92027d2e4dee36626474526ed132cd0e2d69c4ac
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-delete-preflight.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 85
+          sha: 88fd435eb3848ccd8fc6ed54c5ac3dfc20c899e0
+          tree: fbedd52705a6eea328a8836580a172c53cf3b11b
+          old_head: a2f74f3595ade87114afb046bc7a65a1b8fa45cc
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-catalog-state.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 87
+          sha: ac3c299add71f8491ae24f0bdafb3cda502b010c
+          tree: a18caf7ca6e20afaf0158e10b834b438e3f5c540
+          old_head: 9dd88439fab6d34fd4b1fd874145d71707597d64
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-browser-cleanup.test.ts tests/game-projects.test.ts tests/game-playtest-reliability.test.ts
+            tests/game-tuning.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 88
+          sha: 30149f1796bc87cd74f21e45b1ce444cd81eea0c
+          tree: c8191aba6b3cff104e04dcb6dbff1c233c93faeb
+          old_head: 09f81a443f5ee0325606ef6f05a913fb5b09269c
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-export-budget.test.ts tests/game-publish-bundler.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 89
+          sha: d91115214b9ad560e7384abd46b725429a522e75
+          tree: b87e8e391873d0a77c84cac629ebd92a1158a7c6
+          old_head: 1339fb0e2020ccfd893ae3437521814b5fd46b89
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-export-launcher.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 90
+          sha: 800d04c230b400aaa730c1502850e59ce71fc10e
+          tree: 8a496427e943e3c1065522960a9139653804f455
+          old_head: bbc6e8b8e38e02c6fc98f238bfb3e65d48f1233d
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-browser-hooks.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 94
+          sha: e197538ce62a241dad0271833f8c77dddb81e570
+          tree: 5a93d8fc5a1e62aef3f13a0ae9646378fdf9cc21
+          old_head: 7b1f5106b379b4bb21f72a7eed03889ef0f7323e
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/provider-dns-cancellation.test.ts tests/native-runtime.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 95
+          sha: 73375265784d590c0020e633db689e3559b062e0
+          tree: 405ad361142a334671b3987e2fe804b7e4641330
+          old_head: 2e13fa514e79172675ab606c5fd5f4cb3b5a3137
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-module-urls.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --test --test-name-pattern="^H1:" tests/game-harness-generalization.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 97
+          sha: 90a62924e09f52304f6e1ce6c79739e91cfebf08
+          tree: 9dc3c5e3b725955d34bb94956318d93859a95884
+          old_head: c3f6e03489bdaa3a808ad55fc872c255f360e9e1
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-runtime-json-limits.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            npm run test:studio -- studio/src/motion/game/gameFeedEngine.test.ts --maxWorkers=2
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 98
+          sha: c2726d128483f817369c5fe60dc547104c459b4a
+          tree: d0801f69c904cac704376196f1fd7370ebb91a5a
+          old_head: d21af6d8bdccb45f350c05aa22f73106e108a14d
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/wechat-package-files.test.ts tests/wechat-minigame.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 100
+          sha: 0b04b48b765af1c294ea15bb9df12f7a0247e244
+          tree: 977d8960d5038cf051aec7e2f246a2065a3d802f
+          old_head: 5b5ee190d6c05986eb0533ffeb97c003a619c56f
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-room-expiry.test.ts tests/native-runtime.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 103
+          sha: f3cb6c28dd1b2a888d46f71cda8aad03c8890463
+          tree: b5c0ea509b60ed9661b09cf296ec42cc62aead6e
+          old_head: 9780795a7b8f7b14b8b764e35e678f6de0d29e9e
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-inline-scripts.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --test --test-name-pattern="^H1:" tests/game-harness-generalization.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 104
+          sha: 96d06190f67c6ec834fe62dbbc44369561de19b7
+          tree: 1063b41711e645909a1e57c85235b13931a95906
+          old_head: 4b669ef29a0edec7decd436f9e13fc3e6a0f1c57
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/web-publish-pinned-assets.test.ts tests/game-publish-bundler.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 108
+          sha: b8b2ce3d50c5c9d33b910f0620429f2e9494dcb4
+          tree: 945fd0ded9fd9daee55df6361bc4c9b6024981af
+          old_head: 01917618fdc215d6502a216846bcfbf3ddcf4fb0
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/glb-meshopt-publish.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 110
+          sha: 35185d59bc6acbcf0cf9552cec8702ae95e24148
+          tree: fd69766f10e74e4d9d3b0edc9cd7ff835fff5a29
+          old_head: 571745438dc91b7a0afa6f9d9fab9c2c8a99a71d
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/transcript-cue-entities.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 113
+          sha: d723177d6e48f28215dd84946deba060bc3b2c70
+          tree: bbf52516105ebb869a03014d16543c9f25f12b22
+          old_head: 860fe4334747d6ff24183c9ac9620ea15cadafcb
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/resumable-checkpoint-verification.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 114
+          sha: d4eef2cb266b172126436a30ff8e0dad9f6468c8
+          tree: 814b5f825c1da142da7e0ed11e17af5406a24ebc
+          old_head: 73847110883fede61cf7c02f3d4e93c3700ec4ea
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/glb-animation-bounds.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 116
+          sha: d479c86e219c5ee28adaaf5daa0ebccc6e3d086d
+          tree: 8e43049ff71242492f7e11a79679ec66ce99e798
+          old_head: f6d126d29c87ef1ba9d764850a8239b302065783
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/mcp-token-persistence.test.ts tests/mcp-http.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 117
+          sha: f54b51e73e996a9053b89ef1b674052d5913a5e1
+          tree: f5e7e4cccd6b116712cd85ffc31497f7d8b7baea
+          old_head: 48b92e30f91c15c2ddda520e6948c0c59dabcb51
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-simulation-summary.test.ts tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 120
+          sha: 04d9f9e4c06fbf5df6d5307de659a3afbc8c82de
+          tree: bd308ada747d18204b6c8c6b1dba1832fd845417
+          old_head: 1513d7e88a810518a32f3c96874fee47d291a76b
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/web-publish-refresh.test.ts tests/web-publish.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 121
+          sha: 37629cb3068f39bdfeb3e892c836dec65ad9c21e
+          tree: c0466a6f3d4712b3dd30ac9db9233bba607efba9
+          old_head: 9c09ba2ea9766794093ad941fa0f0fa5f754e600
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/zip.test.ts tests/project-archive.test.ts tests/hosted-game-templates.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 122
+          sha: be8379a9559c57b6b7015e90effe775178776d48
+          tree: 81ccc7552ccda0b09aecef7c815b7be51c1996d8
+          old_head: 6a29e5fd09a8469af886b7635fa8c08c9839cde5
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/project-name.test.ts tests/project-archive.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 124
+          sha: 08efc17212281a74a23afb13312ecf6ea9364f60
+          tree: 8dc290c50ba85f06d370a5399d8ecb6b3107ef25
+          old_head: 239d87523ea324db91b8d0e063ecce84c9fcbfba
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/transcript-line-endings.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 134
+          sha: e0a77fb6dbfe45a7bafa0f667af73895c1f0a200
+          tree: e03dada89585029aa2f099722bbba5b3326e10fc
+          old_head: 2344332464dc1a298c6dc3dc563a034e19fe67cb
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/audio-waveform.test.ts tests/asset-library.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+        - pr: 136
+          sha: 846ab5950448231947bfe8e9f0a2a98a34d25571
+          tree: 3d29065d61d483bab4d3e663381f522ed4d75eb9
+          old_head: 9c38a2bdc788eb3078766ac8b0905477d7a27e01
+          commands: 'node --test tests/ci-scope.test.mjs
+
+            node --experimental-strip-types --test tests/game-trailer-recovery.test.ts tests/process-lock.test.ts tests/game-skill-fusion-e2e.test.ts
+            tests/game-compiled-template-and-gates.test.ts
+
+            node --experimental-strip-types --test --test-name-pattern="trailer" tests/game-projects.test.ts
+
+            node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+    env: &id001
+      OPENMOTION_TELEMETRY: '0'
+      HYPERFRAMES_BROWSER_PATH: /usr/bin/google-chrome
+      HYPERFRAMES_FFMPEG_PATH: /usr/bin/ffmpeg
+      HYPERFRAMES_FFPROBE_PATH: /usr/bin/ffprobe
+    steps:
+    - uses: actions/checkout@v6.0.2
+      with:
+        ref: ${{ matrix.sha }}
+        fetch-depth: 2
+        lfs: false
+        persist-credentials: false
+    - &id002
+      uses: actions/setup-node@v6
+      with:
+        node-version: 26.11.1
+        cache: npm
+        cache-dependency-path: package-lock.json
+    - name: Verify exact candidate and merge parents
+      env:
+        EXPECTED_SHA: ${{ matrix.sha }}
+        EXPECTED_TREE: ${{ matrix.tree }}
+        EXPECTED_PARENT: ${{ matrix.old_head }}
+        PR_NUMBER: ${{ matrix.pr }}
+      run: 'test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+        test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+
+        test "$(git rev-parse HEAD^1)" = "$EXPECTED_PARENT"
+
+        test "$(git rev-parse HEAD^2)" = "04d426f094d2a77374c3f3307514343dc63d6c9b"
+
+        git diff --check HEAD^2 HEAD
+
+        git log -1 --format=''%H %T %P %s''
+
+        git diff --stat HEAD^2 HEAD
+
+        if [ "$PR_NUMBER" = 87 ]; then git diff --exit-code HEAD^2 HEAD -- game-projects.ts; fi
+
+        if [ "$PR_NUMBER" = 121 ]; then git diff --exit-code HEAD^2 HEAD -- scripts/zip.mjs; fi'
+    - &id003
+      name: Check browser and media tools
+      run: "\"$HYPERFRAMES_BROWSER_PATH\" --version\nmissing=()\nfor package in zip unzip ffmpeg; do\n  if [ \"$(dpkg-query\
+        \ -W -f='${Status}' \"$package\" 2>/dev/null)\" != 'install ok installed' ]; then missing+=(\"$package\"); fi\ndone\n\
+        if ((${#missing[@]})); then\n  apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)\n\
+        \  if ! sudo apt-get \"${apt_options[@]}\" install -y --no-install-recommends \"${missing[@]}\"; then\n    sudo apt-get\
+        \ \"${apt_options[@]}\" update\n    sudo apt-get \"${apt_options[@]}\" install -y --no-install-recommends \"${missing[@]}\"\
+        \n  fi\nfi\nffmpeg -version\nffprobe -version"
+    - name: Install locked dependencies
+      run: npm ci --no-audit --no-fund
+    - name: Check source and types
+      run: 'npm run check
+
+        npm run typecheck:studio
+
+        npm run typecheck:backend'
+    - name: Build Studio
+      run: npm run build:studio
+    - name: Focused boundary regressions
+      run: ${{ matrix.commands }}
+    - name: Verify repaired direct and VFS asset export contract
+      if: matrix.pr == 104
+      run: npm run test:studio -- studio/src/super-agent/gamePublish/taptapExportE2e.test.ts --maxWorkers=2
+    - name: Verify source remains unchanged
+      run: 'git diff --exit-code
+
+        git diff --cached --exit-code'
+  main-control:
+    name: Current main compatibility control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env: *id001
+    steps:
+    - uses: actions/checkout@v6.0.2
+      with:
+        ref: 04d426f094d2a77374c3f3307514343dc63d6c9b
+        fetch-depth: 1
+        lfs: false
+        persist-credentials: false
+    - *id002
+    - name: Verify current main control
+      run: 'test "$(git rev-parse HEAD)" = "04d426f094d2a77374c3f3307514343dc63d6c9b"
+
+        test "$(git rev-parse HEAD^{tree})" = "9ce871ade25288125b8b94c9f6d059ee2c462434"'
+    - *id003
+    - name: Install locked dependencies
+      run: npm ci --no-audit --no-fund
+    - name: Build Studio
+      run: npm run build:studio
+    - name: Native-runtime cleanup and playable fixture control
+      run: node --experimental-strip-types --test tests/native-runtime.test.ts tests/game-skill-fusion-e2e.test.ts
+    - name: Feed prewarm timing control
+      run: npm run test:studio -- studio/src/motion/game/gameFeedEngine.test.ts --maxWorkers=2
+    - name: Community and suite registration controls
+      run: 'node --test tests/ci-scope.test.mjs
+
+        node --experimental-strip-types --test tests/game-community.test.ts tests/game-community-mcp.test.ts'
+    - name: Verify source remains unchanged
+      run: git diff --exit-code
