@@ -351,3 +351,51 @@ test('legacy project export names the project and non-portable file before build
   const exported = await projectArchive(store, exportInput, pluginRoot);
   assert.ok('archivePath' in exported, 'the same export request can succeed after the named file is fixed');
 }, false));
+
+test('cached exports reject legacy receipts containing newly forbidden portable names', () => fixture(async store => {
+  const { projects: [source] } = await importProjects(store, 'cached-legacy-source', native('Legacy campaign/'), pluginRoot);
+  const input = { action: 'export' as const, requestId: 'cached-legacy-export', projectIds: [source.projectId] };
+  const exported = await projectArchive(store, input, pluginRoot);
+  assert.ok('archivePath' in exported);
+  const entries = readProjectZip(await readFile(exported.archivePath));
+  const manifest = JSON.parse(entries.get('openmotion-projects.json')!.toString());
+  const project = manifest.projects[0], file = project.files.find((file: { path: string }) => file.path === 'assets/image.png');
+  const oldPath = project.root + '/' + file.path, data = entries.get(oldPath)!;
+  file.path = 'assets/sprite?.png';
+  entries.delete(oldPath);
+  entries.set(project.root + '/' + file.path, data);
+  entries.set('openmotion-projects.json', Buffer.from(JSON.stringify(manifest)));
+  const legacyBytes = zip([...entries].map(([name, data]) => ({ name, data })));
+  const receiptPath = path.join(store.directory, 'project-archives/exports', createHash('sha256').update(input.requestId).digest('hex') + '.json');
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  // Model the saved ZIP and matching receipt produced by the older name policy.
+  receipt.validationVersion = 1;
+  receipt.result.bytes = legacyBytes.length;
+  receipt.result.sha256 = createHash('sha256').update(legacyBytes).digest('hex');
+  const legacyReceipt = JSON.stringify(receipt);
+  await writeFile(exported.archivePath, legacyBytes);
+  await writeFile(receiptPath, legacyReceipt);
+  await assert.rejects(projectArchive(store, input, pluginRoot), /INVALID_PROJECT_ARCHIVE:/);
+  assert.equal(await readFile(receiptPath, 'utf8'), legacyReceipt, 'failed revalidation must not bless the old receipt');
+  assert.deepEqual(await readFile(exported.archivePath), legacyBytes);
+}, false));
+
+test('cached exports revalidate valid legacy receipts once without changing the saved ZIP', () => fixture(async store => {
+  const { projects: [source] } = await importProjects(store, 'cached-valid-source', native(), pluginRoot);
+  const input = { action: 'export' as const, requestId: 'cached-valid-export', projectIds: [source.projectId] };
+  const exported = await projectArchive(store, input, pluginRoot);
+  assert.ok('archivePath' in exported);
+  const bytes = await readFile(exported.archivePath);
+  const receiptPath = path.join(store.directory, 'project-archives/exports', createHash('sha256').update(input.requestId).digest('hex') + '.json');
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  receipt.validationVersion = 1;
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  const missingRuntime = path.join(store.directory, 'missing-runtime');
+  await assert.rejects(projectArchive(store, input, missingRuntime), /PROJECT_ARCHIVE_VALIDATION_UNAVAILABLE/);
+  assert.equal(JSON.parse(await readFile(receiptPath, 'utf8')).validationVersion, 1);
+  const replayed = await projectArchive(store, input, pluginRoot);
+  assert.deepEqual(replayed, { ...exported, replayed: true });
+  assert.notEqual(JSON.parse(await readFile(receiptPath, 'utf8')).validationVersion, 1);
+  assert.deepEqual(await readFile(exported.archivePath), bytes);
+  assert.deepEqual(await projectArchive(store, input, missingRuntime), replayed, 'a successfully revalidated receipt remains replayable');
+}, false));

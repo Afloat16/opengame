@@ -13,7 +13,7 @@ import { PROJECT_ARCHIVE_LIMITS as limits, PROJECT_ARCHIVE_VALIDATION_UNAVAILABL
 import { withProcessLock } from './shared/process-lock.ts';
 
 const format = 'openmotion.project-archive', manifestName = 'openmotion-projects.json';
-const exportValidationVersion = 1;
+const exportValidationVersion = 2;
 const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const metadata = new Set(['motion-project.json', 'motion-assets.json']);
 const extensions = new Set('html htm css js mjs cjs ts tsx jsx json csv xml yaml yml bin glb gltf obj mtl hdr exr cube lottie webmanifest map svg png jpg jpeg webp gif avif ico bmp tif tiff heic pdf mp4 mov webm m4v mkv wav mp3 m4a aac ogg opus flac aiff woff woff2 ttf otf ttc txt md vtt srt glsl vert frag wasm'.split(' '));
