@@ -337,6 +337,7 @@ test('archive download repairs a copied title that already contains an unpaired 
   const { projects: [source] } = await importProjects(store, 'emoji-original', native('🎮'.repeat(47) + '/'), pluginRoot);
   const copy = await duplicateProject(store, { projectId: source.projectId, requestId: 'emoji-copy' }, pluginRoot);
   assert.ok(copy.title.endsWith(' (copy)'));
+  assert.equal(copy.title.isWellFormed(), false);
   const exported = await projectArchive(store, { action: 'export', projectIds: [copy.projectId], requestId: 'emoji-copy-export' }, pluginRoot);
   assert.ok('archivePath' in exported);
   const http = transport(store, { runtimeRoot: pluginRoot });
