@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: opengame-december-main-sync
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   candidate:
     name: PR ${{ matrix.pr }} exact merged source
@@ -228,7 +228,13 @@ jobs:
         for package in zip unzip ffmpeg; do
           if [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" != 'install ok installed' ]; then missing+=("$package"); fi
         done
-        if ((${#missing[@]})); then sudo apt-get install -y --no-install-recommends "${missing[@]}"; fi
+        if ((${#missing[@]})); then
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          if ! sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "${missing[@]}"; then
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "${missing[@]}"
+          fi
+        fi
         ffmpeg -version
         ffprobe -version
     - name: Install locked dependencies
