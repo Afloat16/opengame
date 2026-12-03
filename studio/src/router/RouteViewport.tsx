@@ -8,7 +8,7 @@ import { OpenDesignLoadingMark } from '../components/ui/OpenDesignLoadingMark';
 import { useI18n } from '../i18n/I18n';
 import type { AssetDraft } from '../motion/AssetComposer';
 import type { LibraryAssetTab } from '../motion/AssetsPage';
-import { mediaEditorDestination, motionStudio, type StudioDestination } from '../motion/creativeStudios';
+import { mediaEditorDestination, motionStudio, type StudioDestination } from '../motion/studioDestinations';
 import { reportCreativeClick } from '../motion/exploreTracking';
 import type { McpClient } from '../motion/mcpClients';
 import type { McpEntry } from '../motion/pageTracking';
@@ -572,6 +572,8 @@ export function RouteViewport({
             requestedDesignModule={gameStudioActive ? null : (page.superAgentDesignModule ?? null)}
             requestedGameId={gameStudioActive ? (page.gameId ?? null) : null}
             browseGameTemplates={gameStudioActive && page.gameTemplates}
+            isGameStudioRoute={gameStudioActive}
+            pricingInWorkspaceHeader={gameStudioActive && !hostChrome}
             onBack={gameStudioActive ? returnFromGameStudio : undefined}
             onChangeRequestedMode={mode => {
               navigatePage(
@@ -605,7 +607,6 @@ export function RouteViewport({
             }
             onOpenDesignProject={id => navigatePage({ designScene: 'projects', designProject: id, templates: false })}
             onOpenMotionProject={id => { void openMotionProject(id); }}
-            onOpenModelHub={openModelHub}
             externalGameRemixSeed={externalGameRemixSeed}
             externalSelectionSeed={externalSelectionSeed}
             onOpenAsset={(assetId, assetVersion) => navigatePage(
