@@ -90,6 +90,10 @@ jobs:
           assert file.read_bytes() == fixed
           subprocess.run(['git', 'diff', '--exit-code'], check=True)
           PY
+      - name: Build Studio required by the existing server startup regression
+        env:
+          NODE_OPTIONS: '--max-old-space-size=4096'
+        run: npm run build:studio
       - name: Run contribution and existing updater regressions
         run: node --experimental-strip-types --test --test-reporter=tap tests/source-update.test.ts tests/process-lock.test.ts
       - name: Check current CI suite registration
