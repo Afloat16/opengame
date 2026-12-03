@@ -1,0 +1,113 @@
+name: Validate approved OpenGame conflict integrations
+on:
+  push:
+    branches: [validation/opengame-approved-conflicts-20261203]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify PR ${{ matrix.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: 134
+            sha: '18935fbdc7fa845c210bdb33e6c90accfe06c79b'
+          - pr: 136
+            sha: 'de95ce7f9f165a3294f7338544ca05761c47fd0e'
+    env:
+      OPENMOTION_TELEMETRY: '0'
+      OPENMOTION_AUTO_UPDATE: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+      PR_NUMBER: ${{ matrix.pr }}
+      EXPECTED_SOURCE_SHA: ${{ matrix.sha }}
+      EXPECTED_BASE_SHA: '816f9ac5eb30676a386fa5163327c5dc10954645'
+    steps:
+      - name: Checkout exact integration commit
+        uses: actions/checkout@v6.0.2
+        with:
+          repository: Afloat16/opengame
+          ref: ${{ matrix.sha }}
+          fetch-depth: 3
+          lfs: false
+          persist-credentials: false
+      - name: Verify source and merge parents
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$EXPECTED_BASE_SHA"
+          git show --no-patch --format=fuller HEAD
+          git diff --check HEAD^2 HEAD
+          git diff --stat HEAD^2 HEAD
+      - name: Setup repository-pinned Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '26.11.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Install integration media tools
+        run: |
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            if ! sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg; then
+              sudo apt-get "${apt_options[@]}" update
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
+            fi
+          fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Prove current main still fails the unchanged regressions
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess
+          pr = int(os.environ['PR_NUMBER'])
+          specs = {
+              134: ('gateway/asset-probe.ts', 'tests/audio-waveform.test.ts', 2, 3, [
+                  'the final 100 seconds must remain audible in the waveform',
+                  'the sound must not be stretched over a truncated source duration']),
+              136: ('game-projects.ts', 'tests/game-trailer-recovery.test.ts', 1, 2, [
+                  'a stale reader must return the current live recording']),
+          }
+          source, suite, failed, passed, messages = specs[pr]
+          file = pathlib.Path(source)
+          fixed = file.read_bytes()
+          baseline = subprocess.check_output(['git', 'show', os.environ['EXPECTED_BASE_SHA'] + ':' + source])
+          try:
+              file.write_bytes(baseline)
+              result = subprocess.run(['node', '--experimental-strip-types', '--test', '--test-reporter=tap', suite], capture_output=True, text=True, timeout=180)
+              log = result.stdout + result.stderr
+              pathlib.Path(os.environ['RUNNER_TEMP'], f'opengame-{pr}-main-negative.tap').write_text(log)
+              print(log)
+              assert result.returncode == 1, f'Expected assertion failure, got exit {result.returncode}'
+              assert re.search(r'^# fail ' + str(failed) + r'$', log, re.M), 'Unexpected number of failed regressions'
+              assert re.search(r'^# pass ' + str(passed) + r'$', log, re.M), 'Passing controls did not stay green'
+              for message in messages:
+                  assert message in log, f'Missing intended production failure: {message}'
+          finally:
+              file.write_bytes(fixed)
+          assert file.read_bytes() == fixed
+          subprocess.run(['git', 'diff', '--exit-code'], check=True)
+          PY
+      - name: Run contribution and related production regressions
+        run: |
+          if [ "$PR_NUMBER" = 134 ]; then
+            node --experimental-strip-types --test --test-reporter=tap tests/audio-waveform.test.ts tests/asset-library.test.ts
+          else
+            node --experimental-strip-types --test --test-reporter=tap tests/game-trailer-recovery.test.ts tests/process-lock.test.ts
+            node --experimental-strip-types --test --test-reporter=tap --test-name-pattern='^(trailer composition is deterministic|persistent trailer state machine|interrupted trailer jobs fail on recovery|live trailer owners in another service process|template trailer jobs use a writable workspace|trailer HTTP and MCP status/start adapters)' tests/game-projects.test.ts
+          fi
+      - name: Check current CI suite registration
+        run: node --test --test-reporter=tap tests/ci-scope.test.mjs
+      - name: Check source
+        run: npm run check
+      - name: Check backend types
+        run: npm run typecheck:backend
+      - name: Check Studio types
+        run: npm run typecheck:studio
+      - name: Verify tracked source stayed unchanged
+        if: always()
+        run: git diff --exit-code
