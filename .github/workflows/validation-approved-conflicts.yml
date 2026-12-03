@@ -14,10 +14,8 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - pr: 134
-            sha: '18935fbdc7fa845c210bdb33e6c90accfe06c79b'
-          - pr: 136
-            sha: 'de95ce7f9f165a3294f7338544ca05761c47fd0e'
+          - pr: 135
+            sha: 'f36b02ad14490ffa24d26880d2f5eb855ffb59a2'
     env:
       OPENMOTION_TELEMETRY: '0'
       OPENMOTION_AUTO_UPDATE: '0'
@@ -66,11 +64,11 @@ jobs:
           import os, pathlib, re, subprocess
           pr = int(os.environ['PR_NUMBER'])
           specs = {
-              134: ('gateway/asset-probe.ts', 'tests/audio-waveform.test.ts', 2, 3, [
-                  'the final 100 seconds must remain audible in the waveform',
-                  'the sound must not be stretched over a truncated source duration']),
-              136: ('game-projects.ts', 'tests/game-trailer-recovery.test.ts', 1, 2, [
-                  'a stale reader must return the current live recording']),
+              135: ('shared/source-update.ts', 'tests/source-update.test.ts', 10, 0, [
+                  'the updater must preserve the new checkout',
+                  'rollback must preserve the new checkout',
+                  'shutdown edits must survive without applying the update',
+                  'failed initial reset must preserve the external commit']),
           }
           source, suite, failed, passed, messages = specs[pr]
           file = pathlib.Path(source)
@@ -78,7 +76,7 @@ jobs:
           baseline = subprocess.check_output(['git', 'show', os.environ['EXPECTED_BASE_SHA'] + ':' + source])
           try:
               file.write_bytes(baseline)
-              result = subprocess.run(['node', '--experimental-strip-types', '--test', '--test-reporter=tap', suite], capture_output=True, text=True, timeout=180)
+              result = subprocess.run(['node', '--experimental-strip-types', '--test', '--test-reporter=tap', '--test-name-pattern=^source update preserves checkout', suite], capture_output=True, text=True, timeout=180)
               log = result.stdout + result.stderr
               pathlib.Path(os.environ['RUNNER_TEMP'], f'opengame-{pr}-main-negative.tap').write_text(log)
               print(log)
@@ -92,14 +90,8 @@ jobs:
           assert file.read_bytes() == fixed
           subprocess.run(['git', 'diff', '--exit-code'], check=True)
           PY
-      - name: Run contribution and related production regressions
-        run: |
-          if [ "$PR_NUMBER" = 134 ]; then
-            node --experimental-strip-types --test --test-reporter=tap tests/audio-waveform.test.ts tests/asset-library.test.ts
-          else
-            node --experimental-strip-types --test --test-reporter=tap tests/game-trailer-recovery.test.ts tests/process-lock.test.ts
-            node --experimental-strip-types --test --test-reporter=tap --test-name-pattern='^(trailer composition is deterministic|persistent trailer state machine|interrupted trailer jobs fail on recovery|live trailer owners in another service process|template trailer jobs use a writable workspace|trailer HTTP and MCP status/start adapters)' tests/game-projects.test.ts
-          fi
+      - name: Run contribution and existing updater regressions
+        run: node --experimental-strip-types --test --test-reporter=tap tests/source-update.test.ts tests/process-lock.test.ts
       - name: Check current CI suite registration
         run: node --test --test-reporter=tap tests/ci-scope.test.mjs
       - name: Check source
