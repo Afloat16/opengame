@@ -63,7 +63,7 @@ export function readBlackFridayCountdown(now = Date.now()) {
 
 // A dismissed banner stays hidden for the rest of that local calendar day and returns the next day.
 const DISMISSED_ON_KEY = 'openmotion.black-friday-banner.dismissed-on';
-function localDay(now: Date) {
+export function localDay(now: Date = new Date()) {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 // Kept in memory as well, so a dismissal holds for the day in this page even when storage is unavailable.
@@ -113,6 +113,8 @@ export type CampaignEntrySource =
   | 'opengame_resolution_gate'
   | 'opengame_studio_free_gate'
   | 'opengame_agent_upgrade'
+  | 'opengame_agent_tier_upgrade'
+  | 'opengame_agent_billing_attention'
   | 'opengame_publish_unlisted'
   | 'opengame_model_hub_bf_pill'
   | 'opengame_explore_bf_hero';
@@ -125,6 +127,8 @@ const entrySourceHookId: Record<CampaignEntrySource, EntitlementHookId> = {
   opengame_resolution_gate: 'studio_res_gate',
   opengame_studio_free_gate: 'studio_free_gate',
   opengame_agent_upgrade: 'studio_free_gate',
+  opengame_agent_tier_upgrade: 'failure_card_tier_upgrade',
+  opengame_agent_billing_attention: 'failure_card_billing_attention',
   opengame_publish_unlisted: 'game_publish_unlisted_upgrade',
   opengame_model_hub_bf_pill: 'model_hub_bf_pill',
   opengame_explore_bf_hero: 'explore_bf_hero',
@@ -138,14 +142,20 @@ const defaultStudioForSource: Record<CampaignEntrySource, string> = {
   opengame_resolution_gate: 'unknown',
   opengame_studio_free_gate: 'assets',
   opengame_agent_upgrade: 'game',
+  opengame_agent_tier_upgrade: 'game',
+  opengame_agent_billing_attention: 'game',
   opengame_publish_unlisted: 'game',
   opengame_model_hub_bf_pill: 'model_hub',
   opengame_explore_bf_hero: 'explore',
 };
 
+const gameIdPattern = /^[A-Za-z0-9_.-]{1,128}$/;
+const validGameId = (value?: string) => (value && gameIdPattern.test(value) ? value : undefined);
+
 export type CampaignPricingContext = {
   studioId?: string;
   modality?: MonetizationModality;
+  gameId?: string;
   at?: Date;
   campaign?: boolean;
 };
@@ -160,12 +170,13 @@ export function campaignPricingUrl(
   entryId: string,
   atOrContext?: Date | CampaignPricingContext,
   campaignOverride?: boolean,
-  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality'>,
+  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId'>,
 ) {
   const isDate = atOrContext instanceof Date;
   const context: CampaignPricingContext | undefined = isDate ? contextOverride : (atOrContext ?? contextOverride);
   const at = isDate ? atOrContext : (context?.at ?? new Date());
   const campaign = campaignOverride ?? context?.campaign ?? blackFridayActive(at.getTime());
+  const gameId = validGameId(context?.gameId);
   const url = new URL((locale ?? '').startsWith('zh') ? 'https://open-design.ai/zh/pricing/' : 'https://open-design.ai/pricing/');
   url.search = new URLSearchParams({
     od_origin: currentProductId(),
@@ -179,8 +190,25 @@ export function campaignPricingUrl(
       context?.modality ?? 'all',
     ),
     ...(campaign ? { od_campaign_id: BLACK_FRIDAY_CAMPAIGN } : {}),
+    ...(gameId ? { game_id: gameId } : {}),
   }).toString();
   return url.toString();
+}
+
+/**
+ * The attribution a signed-in upgrade click sends to the local `settings/account/subscription` service, which opens the
+ * console plans dialog (`/dashboard?billing=plan`) with the same `od_entry_source`, `od_entry_id` (product-prefixed) and
+ * `od_placement_id` this entry's Pricing link carries.
+ */
+export function campaignPlansAttribution(source: CampaignEntrySource, entryId: string, context?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId'>) {
+  const gameId = validGameId(context?.gameId);
+  return {
+    hookId: entrySourceHookId[source],
+    entryId,
+    studioId: context?.studioId ?? defaultStudioForSource[source],
+    modality: context?.modality ?? 'all',
+    ...(gameId ? { gameId } : {}),
+  };
 }
 
 /**
