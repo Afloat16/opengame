@@ -258,7 +258,7 @@ test('SuperAgentConversations finds exact game chats before limiting and ranks t
   await service.close();
 }));
 
-test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, gates approvals, and deduplicates requestId', () => fixture(async store => {
+test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, gates approvals, and deduplicates requestId', context => fixture(async store => {
   const phase1 = new Phase1Service(store, pluginRoot, {
     origin: () => 'http://127.0.0.1:4173',
     nativeUrl: () => undefined,
@@ -268,7 +268,6 @@ test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, 
   });
 
   const toolCallsSeen: string[] = [];
-  let approvalPrompted = false;
 
   class FakeRpc {
     onNotification: (msg: any) => void;
@@ -334,7 +333,6 @@ test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, 
         toolCallsSeen.push('present');
         queueMicrotask(() => {
           // 4. Request command approval under on-request policy
-          approvalPrompted = true;
           this.onNotification({
             id: 104,
             method: 'item/commandExecution/requestApproval',
@@ -371,6 +369,7 @@ test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, 
     rpc: FakeRpc as unknown as typeof AssetAgentRpc,
   });
 
+  context.after(() => service.close());
   const chat = await service.create({ engine: 'codex', permissionMode: 'on-request' });
   const runtime = { origin: 'http://127.0.0.1:4173', phase1: () => phase1 };
   const turnInput = { requestId: 'req-turn-1', text: 'Build a retro arcade shooter game' };
@@ -383,23 +382,15 @@ test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, 
     /REQUEST_ID_CONFLICT/,
   );
 
-  // Wait for approval prompt to arrive
-  for (let i = 0; i < 60 && !approvalPrompted; i++) {
-    await new Promise(r => setTimeout(r, 15));
-  }
-  const waiting = await service.get(chat.id);
-  assert.equal(waiting.state, 'waiting');
-  assert.equal(waiting.approvals.length, 1);
+  const waiting = await context.waitFor(async () => {
+    const current = await service.get(chat.id);
+    assert.equal(current.state, 'waiting');
+    assert.equal(current.approvals.length, 1);
+    return current;
+  }, { timeout: 10_000 });
 
   await service.answer(chat.id, waiting.approvals[0].id, true);
-
-  for (let i = 0; i < 60; i++) {
-    const snap = await service.get(chat.id);
-    if (snap.state === 'idle') break;
-    await new Promise(r => setTimeout(r, 15));
-  }
-
-  const done = await service.get(chat.id);
+  const done = await service.waitForChat(chat.id, AbortSignal.timeout(10_000));
   assert.equal(done.state, 'idle');
   assert.equal(done.title, 'Build a retro arcade shooter game');
   assert.deepEqual(toolCallsSeen, ['resources', 'design', 'present']);
@@ -407,8 +398,6 @@ test('SuperAgentConversations runs Codex RPC dynamic tools, extracts artifacts, 
   assert.ok(done.artifacts.some(a => a.kind === 'brand-kit' && a.kitId === 'catalog:vercel'));
   assert.ok(done.messages.some(m => m.role === 'assistant' && m.text.includes('Retro Shooter')));
   assert.ok(done.messages.some(m => m.role === 'tool' && m.toolEvent?.artifactId));
-
-  await service.close();
 }));
 
 test('SuperAgentConversations resolves local Codex Default and compatibility from the same catalog before a single turn', async t => {
@@ -2442,13 +2431,20 @@ test('SuperAgentConversations gates openmotion_capability_run approvals, skips a
     assert.equal(done.artifacts[0].assetId, producedAssetId);
     assert.equal(done.artifacts[0].versionId, producedVersionId);
 
-    // asset_manage(action="read") must wrap image preview into Codex inputImage content item
+    // asset_manage(action="read") must return compact previewPath/filePath metadata without base64 blobs on Codex
     const readResp = responses.get(205);
     assert.equal(readResp?.result?.success, true);
-    assert.ok(
-      readResp?.result?.contentItems?.some((item: any) => item.type === 'inputImage' && typeof item.imageUrl === 'string'),
-      'expected wrapped imageUrl content item from openmotion_asset_manage(action="read")',
+    assert.equal(
+      readResp?.result?.contentItems?.some((item: any) => item.type === 'inputImage' || String(item.imageUrl ?? '').includes('base64,')),
+      false,
+      'Codex dynamic tool response must omit raw base64 image blobs when previewPath is materialized',
     );
+    const compactReadText = readResp?.result?.contentItems?.find((item: any) => item.type === 'inputText')?.text;
+    assert.ok(typeof compactReadText === 'string' && compactReadText.length > 0);
+    const compactReadMeta = JSON.parse(compactReadText);
+    assert.ok(typeof compactReadMeta.previewPath === 'string' && compactReadMeta.previewPath.endsWith('.png'));
+    assert.ok(typeof compactReadMeta.filePath === 'string' && compactReadMeta.filePath.length > 0);
+    assert.match(String(compactReadMeta.viewImageHint ?? ''), /view_image/);
   } finally {
     unregisterCapabilityScriptExecutor(scriptId);
     await service.close();
@@ -2715,9 +2711,10 @@ test('cloud mode never turns a persisted host workingDir into a turn-snapshot ro
   }
 }));
 
-test('Codex and Claude Super Agent prompts share unified gameAssetInstructions without stale optional-generate guidance', () => {
+test('Codex and Claude Super Agent prompts stay single-owner slimmed without stale optional-generate guidance or duplicated gameAssetInstructions', () => {
   for (const prompt of [SUPER_AGENT_INSTRUCTIONS, CLAUDE_SUPER_AGENT_INSTRUCTIONS]) {
-    assert.ok(prompt.includes(gameAssetInstructions), 'Super Agent prompt must embed gameAssetInstructions');
+    assert.ok(!prompt.includes(gameAssetInstructions), 'Super Agent prompt must not duplicate the full gameAssetInstructions blob');
+    assert.ok(prompt.length < 13_500, `Super Agent prompt should stay slimmed (< 13500 chars), got ${prompt.length}`);
     assert.doesNotMatch(prompt, /optionally generate visual/i);
     assert.doesNotMatch(prompt, /openmotion_generate_asset/);
     assert.doesNotMatch(prompt, /keep game assets inline in index\.html/i);
@@ -2737,7 +2734,11 @@ test('Codex and Claude Super Agent prompts share unified gameAssetInstructions w
     assert.match(prompt, /Publish → WeChat Mini Game panel/);
     assert.doesNotMatch(prompt, /panel shows only progress/i);
     assert.doesNotMatch(prompt, /key-file chooser and the preview QR under your message/i);
+    assert.match(prompt, /wait_all/);
+    assert.match(prompt, /GENERATION_TIMED_OUT/);
+    assert.match(prompt, /paidGenerationPolicy/);
   }
+  assert.match(SUPER_AGENT_INSTRUCTIONS, /yield_time_ms/);
 });
 
 test('SuperAgentConversations steers active turns while preserving threadId and drains queued items afterwards', context => fixture(async store => {
@@ -4242,11 +4243,10 @@ test('extractActionCardFromTool maps provider handoffs, low-balance failures, an
     extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'fal:flux-pro' }, { error: 'HTTP 402 payment required' }, false),
     undefined,
   );
-  // Expanded OpenDesign account quota / past-due / 402 failures all produce top_up cards
+  // Expanded OpenDesign account quota / 402 failures produce top_up cards, while billing_past_due produces billing_attention
   for (const error of [
     'OpenDesign quota_exceeded for this week',
     'Weekly quota depleted on your OpenDesign account',
-    'billing_past_due',
     'HTTP 402 from OpenDesign',
   ]) {
     assert.equal(
@@ -4255,8 +4255,53 @@ test('extractActionCardFromTool maps provider handoffs, low-balance failures, an
       `expected top_up card for: ${error}`,
     );
   }
+  assert.equal(
+    extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'account:gpt-image-2' }, { error: 'billing_past_due' }, false)?.kind,
+    'billing_attention',
+  );
+  assert.deepEqual(
+    extractActionCardFromTool(
+      'openmotion_assets_use',
+      { action: 'generate', model: 'account:seedance' },
+      { error: 'concurrency_limit_exceeded: 2 of 2 concurrent tasks running' },
+      false,
+    ),
+    {
+      id: 'action:concurrency_limit:agent_media_balance_low',
+      kind: 'concurrency_limit',
+      entry: 'agent_media_balance_low',
+      provider: 'account',
+      activeCount: 2,
+      limitCount: 2,
+    },
+  );
+  assert.deepEqual(
+    extractActionCardFromTool(
+      'openmotion_assets_use',
+      { action: 'generate', model: 'account:seedance' },
+      { isError: true, structuredContent: { error: 'concurrency_limit_exceeded', activeCount: 3, limitCount: 5 } },
+      false,
+    ),
+    {
+      id: 'action:concurrency_limit:agent_media_balance_low',
+      kind: 'concurrency_limit',
+      entry: 'agent_media_balance_low',
+      provider: 'account',
+      activeCount: 3,
+      limitCount: 5,
+    },
+  );
+  // Negative cases: non-account providers must NOT trigger OpenDesign concurrency/billing/tier cards
+  assert.equal(
+    extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'fal:flux-pro' }, { error: 'concurrency_limit_exceeded: 2 of 2 concurrent tasks' }, false),
+    undefined,
+  );
+  assert.equal(
+    extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'fal:flux-pro' }, { error: 'billing_past_due' }, false),
+    undefined,
+  );
 
-  // Plan restriction uses actual account context (Go -> upgrade_go, Free -> upgrade_free, Plus -> undefined)
+  // Plan restriction uses actual account context (Go -> upgrade_go, Free -> upgrade_free, Plus -> upgrade_tier)
   const planErr = { isError: true, structuredContent: { error: { code: 'tier_model_not_entitled', message: 'Your OpenDesign plan does not include this model. Choose another model or upgrade your plan.' } } };
   assert.equal(
     extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'account:seedance' }, planErr, false, { accountPlan: 'go', accountMediaEntitlement: 'not-included' })?.kind,
@@ -4266,9 +4311,15 @@ test('extractActionCardFromTool maps provider handoffs, low-balance failures, an
     extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'account:seedance' }, planErr, false, { accountPlan: 'free', accountMediaEntitlement: 'not-included' })?.kind,
     'upgrade_free',
   );
-  assert.equal(
+  assert.deepEqual(
     extractActionCardFromTool('openmotion_assets_use', { action: 'generate', model: 'account:pro-only' }, planErr, false, { accountPlan: 'plus', accountMediaEntitlement: 'included' }),
-    undefined,
+    {
+      id: 'action:upgrade_tier:agent_media_upgrade_tier',
+      kind: 'upgrade_tier',
+      entry: 'agent_media_balance_low',
+      provider: 'account',
+      currentPlan: 'plus',
+    },
   );
 
   // Structured MCP content[] envelope for web_publish auth failure (publish only, not status)
