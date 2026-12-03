@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { attributedEntryId, buildPlacementId, currentProductId, type MonetizationModality } from '../../../shared/product-identity';
 import type { EntitlementHookId } from '../../../tracking/events.ts';
 import { isDesktopApp } from '../utils/platformHost';
+import { readActiveTemplateAttribution } from './entitlementAttribution';
 import type { ExploreFilters } from './workspacePageRouting';
 
 /**
@@ -113,6 +114,8 @@ export type CampaignEntrySource =
   | 'opengame_resolution_gate'
   | 'opengame_studio_free_gate'
   | 'opengame_agent_upgrade'
+  | 'opengame_agent_tier_upgrade'
+  | 'opengame_agent_billing_attention'
   | 'opengame_publish_unlisted'
   | 'opengame_model_hub_bf_pill'
   | 'opengame_explore_bf_hero';
@@ -125,6 +128,8 @@ const entrySourceHookId: Record<CampaignEntrySource, EntitlementHookId> = {
   opengame_resolution_gate: 'studio_res_gate',
   opengame_studio_free_gate: 'studio_free_gate',
   opengame_agent_upgrade: 'studio_free_gate',
+  opengame_agent_tier_upgrade: 'failure_card_tier_upgrade',
+  opengame_agent_billing_attention: 'failure_card_billing_attention',
   opengame_publish_unlisted: 'game_publish_unlisted_upgrade',
   opengame_model_hub_bf_pill: 'model_hub_bf_pill',
   opengame_explore_bf_hero: 'explore_bf_hero',
@@ -138,14 +143,22 @@ const defaultStudioForSource: Record<CampaignEntrySource, string> = {
   opengame_resolution_gate: 'unknown',
   opengame_studio_free_gate: 'assets',
   opengame_agent_upgrade: 'game',
+  opengame_agent_tier_upgrade: 'game',
+  opengame_agent_billing_attention: 'game',
   opengame_publish_unlisted: 'game',
   opengame_model_hub_bf_pill: 'model_hub',
   opengame_explore_bf_hero: 'explore',
 };
 
+const gameIdPattern = /^[A-Za-z0-9_.-]{1,128}$/;
+const validGameId = (value?: string) => (value && gameIdPattern.test(value) ? value : undefined);
+const validTemplateId = (value?: string) => (value && gameIdPattern.test(value) ? value : undefined);
+
 export type CampaignPricingContext = {
   studioId?: string;
   modality?: MonetizationModality;
+  gameId?: string;
+  templateId?: string;
   at?: Date;
   campaign?: boolean;
 };
@@ -160,12 +173,15 @@ export function campaignPricingUrl(
   entryId: string,
   atOrContext?: Date | CampaignPricingContext,
   campaignOverride?: boolean,
-  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality'>,
+  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId'>,
 ) {
   const isDate = atOrContext instanceof Date;
   const context: CampaignPricingContext | undefined = isDate ? contextOverride : (atOrContext ?? contextOverride);
   const at = isDate ? atOrContext : (context?.at ?? new Date());
   const campaign = campaignOverride ?? context?.campaign ?? blackFridayActive(at.getTime());
+  const active = readActiveTemplateAttribution();
+  const gameId = validGameId(context?.gameId) ?? (!context?.templateId ? active?.gameId : undefined);
+  const templateId = validTemplateId(context?.templateId) ?? (!gameId ? active?.templateId : undefined);
   const url = new URL((locale ?? '').startsWith('zh') ? 'https://open-design.ai/zh/pricing/' : 'https://open-design.ai/pricing/');
   url.search = new URLSearchParams({
     od_origin: currentProductId(),
@@ -179,6 +195,8 @@ export function campaignPricingUrl(
       context?.modality ?? 'all',
     ),
     ...(campaign ? { od_campaign_id: BLACK_FRIDAY_CAMPAIGN } : {}),
+    ...(gameId ? { game_id: gameId } : {}),
+    ...(templateId ? { template_id: templateId } : {}),
   }).toString();
   return url.toString();
 }
@@ -188,12 +206,17 @@ export function campaignPricingUrl(
  * console plans dialog (`/dashboard?billing=plan`) with the same `od_entry_source`, `od_entry_id` (product-prefixed) and
  * `od_placement_id` this entry's Pricing link carries.
  */
-export function campaignPlansAttribution(source: CampaignEntrySource, entryId: string, context?: Pick<CampaignPricingContext, 'studioId' | 'modality'>) {
+export function campaignPlansAttribution(source: CampaignEntrySource, entryId: string, context?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId'>) {
+  const active = readActiveTemplateAttribution();
+  const gameId = validGameId(context?.gameId) ?? (!context?.templateId ? active?.gameId : undefined);
+  const templateId = validTemplateId(context?.templateId) ?? (!gameId ? active?.templateId : undefined);
   return {
     hookId: entrySourceHookId[source],
     entryId,
     studioId: context?.studioId ?? defaultStudioForSource[source],
     modality: context?.modality ?? 'all',
+    ...(gameId ? { gameId } : {}),
+    ...(templateId ? { templateId } : {}),
   };
 }
 
