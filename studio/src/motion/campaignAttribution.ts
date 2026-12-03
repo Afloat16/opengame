@@ -63,7 +63,7 @@ export function readBlackFridayCountdown(now = Date.now()) {
 
 // A dismissed banner stays hidden for the rest of that local calendar day and returns the next day.
 const DISMISSED_ON_KEY = 'openmotion.black-friday-banner.dismissed-on';
-function localDay(now: Date) {
+export function localDay(now: Date = new Date()) {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 // Kept in memory as well, so a dismissal holds for the day in this page even when storage is unavailable.
@@ -181,6 +181,20 @@ export function campaignPricingUrl(
     ...(campaign ? { od_campaign_id: BLACK_FRIDAY_CAMPAIGN } : {}),
   }).toString();
   return url.toString();
+}
+
+/**
+ * The attribution a signed-in upgrade click sends to the local `settings/account/subscription` service, which opens the
+ * console plans dialog (`/dashboard?billing=plan`) with the same `od_entry_source`, `od_entry_id` (product-prefixed) and
+ * `od_placement_id` this entry's Pricing link carries.
+ */
+export function campaignPlansAttribution(source: CampaignEntrySource, entryId: string, context?: Pick<CampaignPricingContext, 'studioId' | 'modality'>) {
+  return {
+    hookId: entrySourceHookId[source],
+    entryId,
+    studioId: context?.studioId ?? defaultStudioForSource[source],
+    modality: context?.modality ?? 'all',
+  };
 }
 
 /**
