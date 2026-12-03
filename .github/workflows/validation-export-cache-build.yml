@@ -1,0 +1,60 @@
+name: Validate export cache production build
+on:
+  push:
+    branches: [validation/opengame-122-production-build-20261203]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify exact PR 122 source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENMOTION_TELEMETRY: '0'
+      OPENMOTION_AUTO_UPDATE: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+      EXPECTED_SOURCE_SHA: '24d5cbccf9256d4b8ad74174e9a0625191bdffa0'
+      EXPECTED_SOURCE_TREE: 'e85468630154414a25019aa1c91eb3eb60e2b04d'
+    steps:
+      - name: Checkout exact published source
+        uses: actions/checkout@v6.0.2
+        with:
+          repository: Afloat16/opengame
+          ref: '24d5cbccf9256d4b8ad74174e9a0625191bdffa0'
+          fetch-depth: 2
+          lfs: false
+          persist-credentials: false
+      - name: Verify source commit and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+          git show --no-patch --format=fuller HEAD
+          git diff --exit-code
+          git diff --check HEAD^ HEAD
+      - name: Setup pinned Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '26.11.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build Studio production output
+        env:
+          NODE_OPTIONS: '--max-old-space-size=4096'
+        run: npm run build:studio
+      - name: Run complete project-name and project-archive suites
+        run: node --experimental-strip-types --test --test-reporter=tap tests/project-name.test.ts tests/project-archive.test.ts
+      - name: Check source
+        run: npm run check
+      - name: Check backend types
+        run: npm run typecheck:backend
+      - name: Check Studio types
+        run: npm run typecheck:studio
+      - name: Verify source and tree stayed unchanged
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
