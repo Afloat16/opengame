@@ -1,6 +1,7 @@
 import { assetMediaUrl } from '../../shared/asset-library.ts';
 import { isDesignCatalogId } from '../../shared/design-catalog.ts';
 import { designRoutes } from '../../shared/design-project.ts';
+import { resolveAcquireGameKitRequest } from '../../shared/game-runtime-kit.ts';
 import { normalizeGameKernelArgs } from '../../shared/opendesign-kernel-tools.ts';
 import { validateInput } from '../../shared/phase1-tools.ts';
 import { ToolInputError } from '../../shared/tool-input-error.ts';
@@ -705,6 +706,53 @@ export async function handlePilotAssetWrite(
       : typeof params.catalogId === 'string' && params.catalogId.trim()
         ? params.catalogId.trim()
         : undefined;
+
+  const gameKitRequest = resolveAcquireGameKitRequest(catalogId, params);
+  if (gameKitRequest) {
+    requireScopes(ctx.auth, ['assets:write', 'projects:write']);
+    assertPilotWritable(ctx.auth);
+    const gameId =
+      typeof params.projectId === 'string' && params.projectId.trim()
+        ? params.projectId.trim()
+        : typeof params.gameId === 'string' && params.gameId.trim()
+          ? params.gameId.trim()
+          : undefined;
+    if (!gameId) {
+      throw new ToolInputError(
+        'Pass the target mounted game as params.projectId to install a built-in game-kit runtime kit.',
+        'params',
+        'missing',
+      );
+    }
+    if (!ports.pilotGames) {
+      throw new CloudError('SERVICE_UNAVAILABLE', 'Game storage is unavailable.', { status: 503, applied: false });
+    }
+    const expectedRevision =
+      typeof params.expectedRevision === 'string' && params.expectedRevision.trim()
+        ? params.expectedRevision.trim()
+        : typeof params.revision === 'string' && params.revision.trim()
+          ? params.revision.trim()
+          : undefined;
+    let installed: unknown;
+    try {
+      installed = await ports.pilotGames.callGameTool(claims, {
+        gameId,
+        name: 'openmotion_game_install_runtime_kit',
+        args: {
+          id: gameId,
+          kitIds: gameKitRequest.kitIds,
+          ...(expectedRevision ? { expectedRevision } : {}),
+        },
+        write: true,
+        revisions: ctx.shelfRevisions ?? {},
+      });
+    } catch (error) {
+      throw mapGameError(error);
+    }
+    const record = isPlainRecord(installed) ? installed : { result: installed ?? null };
+    return { result: { catalogId: gameKitRequest.catalogId, projectId: gameId, ...record }, workId: gameId };
+  }
+
   if (!catalogId) {
     throw new ToolInputError('catalogId is required for action="acquire_catalog".', 'catalogId', 'missing');
   }
@@ -824,7 +872,7 @@ export async function handlePilotAssetWrite(
   }
 
   throw new ToolInputError(
-    `Catalog item "${catalogId}" cannot be acquired directly in cloud. Use opengame-kits:<category>/<name> or design-system:<id> with params.projectId, or action="import" with params.url for downloadable public HTTPS assets.`,
+    `Catalog item "${catalogId}" cannot be acquired directly in cloud. Use game-kit:<id>, opengame-kits:<category>/<name>, or design-system:<id> with params.projectId, or action="import" with params.url for downloadable public HTTPS assets.`,
     'catalogId',
     'invalid_enum',
   );
