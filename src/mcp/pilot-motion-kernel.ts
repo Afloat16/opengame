@@ -8,7 +8,7 @@ import {
 import { normalizeDesignScenario } from '../../shared/design-project.ts';
 import { rankSearchResults } from '../../shared/fuzzy-search.ts';
 import type { GameCard } from '../../shared/game-contract.ts';
-import { lookupCommunityShowcaseDetail } from '../../shared/community-games.ts';
+import { gameTemplateEvidenceView, lookupCommunityShowcaseDetail } from '../../shared/community-games.ts';
 import { searchGameTemplateCards } from '../../shared/game-template-search.ts';
 import { getStudioSpec } from '../../shared/registries/studio-registry.ts';
 import { isGameAssetCatalogKind } from '../../shared/registries/types.ts';
@@ -585,7 +585,7 @@ export async function dispatchCloudCatalog(
         if (!card) {
           throw new CloudError('NOT_FOUND', `Game template '${id}' not found`, { status: 404, applied: false });
         }
-        return { studio: 'game', template: card };
+        return { studio: 'game', template: gameTemplateEvidenceView(card, args.referencePath) };
       }
       const catalog = await getStatelessGameTemplateSource().catalog();
       const { matches } = searchGameTemplateCards(catalog.games, { query, category });
@@ -617,7 +617,7 @@ export async function dispatchCloudCatalog(
       const designDetail = readSafeDesignTemplateDetail(id, referencePath);
       if (designDetail) return { studio: 'design', ...designDetail };
       const gameCard = await getGameTemplateCard(id).catch(() => null);
-      if (gameCard) return { studio: 'game', template: gameCard };
+      if (gameCard) return { studio: 'game', template: gameTemplateEvidenceView(gameCard, args.referencePath) };
       if (!ports.catalog) {
         throw new CloudError('NOT_FOUND', `Template '${id}' not found`, { status: 404, applied: false });
       }
