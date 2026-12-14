@@ -1,6 +1,12 @@
-import { memo, useEffect, useState, type ReactNode } from 'react';
+import { Activity, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useMatches } from 'react-router';
-import { isKeepAliveRoute, type WorkspaceRouteId } from './routeRegistry';
+import {
+  isKeepAliveRoute,
+  shouldSuspendHiddenKeepAliveRoute,
+  type V2RouteArrivalDescriptor,
+  type WorkspaceRouteId,
+} from './routeRegistry';
+import { V2RouteContext, V2SlotRouteContext, type V2RouteContextValue } from './V2RouteContext';
 
 /**
  * Freeze hidden KeepAlive subtrees so switching routes or chats never re-renders
@@ -68,6 +74,8 @@ export function useKeepAliveVisited(
  * KeepAlive container slot wired directly to `workspaceRouteRegistry.keepAlive`.
  * Non-KeepAlive routes unmount immediately when inactive; KeepAlive routes stay
  * mounted once visited and toggle `hidden`, `aria-hidden`, and `inert`.
+ * Discovery routes opted into `suspendWhenHidden` additionally wrap children in
+ * React 19.2 `<Activity>` so hidden effects, observers, and timers pause cleanly.
  */
 export function KeepAliveSlot({
   routeId,
@@ -84,7 +92,26 @@ export function KeepAliveSlot({
 }) {
   const keepAlive = isKeepAliveRoute(routeId);
   const mounted = active || (keepAlive && visited.has(routeId));
+  const liveRouteCtx = useContext(V2RouteContext);
+  const lastActiveArrivalRef = useRef<V2RouteArrivalDescriptor | null>(null);
+  if (active && liveRouteCtx?.arrival) {
+    lastActiveArrivalRef.current = liveRouteCtx.arrival;
+  }
+  const activeRouteCtx = active ? liveRouteCtx : null;
+  // Freeze the context object reference while inactive so hidden KeepAliveFreeze
+  // subtrees never re-render on foreign route changes and never emit ghost views.
+  const slotContext = useMemo<V2RouteContextValue | null>(() => {
+    if (active) {
+      return activeRouteCtx;
+    }
+    return {
+      arrival: lastActiveArrivalRef.current,
+      suppressed: true,
+    };
+  }, [active, activeRouteCtx]);
+
   if (!mounted) return null;
+  const suspendWhenHidden = shouldSuspendHiddenKeepAliveRoute(routeId);
 
   return (
     <div
@@ -93,7 +120,15 @@ export function KeepAliveSlot({
       aria-hidden={!active}
       inert={!active}
     >
-      <KeepAliveFreeze active={active}>{children}</KeepAliveFreeze>
+      <V2SlotRouteContext.Provider value={slotContext}>
+        <KeepAliveFreeze active={active}>
+          {suspendWhenHidden ? (
+            <Activity mode={active ? 'visible' : 'hidden'}>{children}</Activity>
+          ) : (
+            children
+          )}
+        </KeepAliveFreeze>
+      </V2SlotRouteContext.Provider>
     </div>
   );
 }

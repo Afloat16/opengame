@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AccountSummary } from '../../../shared/provider-directory';
+import { sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
 import type { EntitlementHookId, ProviderSetupEntry } from '../../../tracking/events.ts';
 import { gatewayRequest } from './gatewayClient';
 import { newTrackingId, reportEntitlementRefresh, settingsEntryFrom, type AttributionModality } from './pageTracking';
@@ -12,6 +13,8 @@ export type AttributionContext = {
   studioId?: string;
   modality?: AttributionModality;
   entryFrom?: ProviderSetupEntry;
+  gameId?: string;
+  templateId?: string;
 };
 export type EntryAttribution = {
   hookId: EntitlementHookId;
@@ -19,11 +22,58 @@ export type EntryAttribution = {
   studioId?: string;
   modality?: AttributionModality;
   entryFrom?: ProviderSetupEntry;
+  gameId?: string;
+  templateId?: string;
 };
 export type ConsumedAttribution = EntryAttribution;
 type PendingAttribution = EntryAttribution & { expiresAt: number };
+type ActiveTemplateAttribution = { gameId?: string; templateId?: string; expiresAt: number };
 const PENDING_TTL_MS = 5 * 60 * 1000;
+const ACTIVE_TEMPLATE_TTL_MS = 30 * 60 * 1000;
+const RESOURCE_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
+const validResourceId = (value?: string) => value && RESOURCE_ID_PATTERN.test(value) ? sanitizeV2EntityId(value) : undefined;
 const pendingByKind = new Map<AttributionKind, PendingAttribution>();
+let activeTemplateAttribution: ActiveTemplateAttribution | null = null;
+
+/** Remembers the most recently engaged Game or Motion template so subsequent Settings/Pricing upgrades preserve its origin. */
+export function rememberActiveTemplateAttribution(context: { gameId?: string; templateId?: string }) {
+  const gameId = validResourceId(context.gameId);
+  const templateId = validResourceId(context.templateId);
+  if (!gameId && !templateId) return;
+  activeTemplateAttribution = {
+    ...(gameId ? { gameId } : {}),
+    ...(templateId ? { templateId } : {}),
+    expiresAt: Date.now() + ACTIVE_TEMPLATE_TTL_MS,
+  };
+}
+
+/** Reads the most recent non-expired Game or Motion template engagement context, if any. */
+export function readActiveTemplateAttribution(): { gameId?: string; templateId?: string } | null {
+  if (!activeTemplateAttribution) return null;
+  if (activeTemplateAttribution.expiresAt <= Date.now()) {
+    activeTemplateAttribution = null;
+    return null;
+  }
+  const { gameId, templateId } = activeTemplateAttribution;
+  return { ...(gameId ? { gameId } : {}), ...(templateId ? { templateId } : {}) };
+}
+
+/** Resolves explicit template attribution before falling back to the most recent template engagement. */
+export function resolveTemplateAttribution(context?: Pick<AttributionContext, 'gameId' | 'templateId'> | null) {
+  const gameId = validResourceId(context?.gameId);
+  const templateId = validResourceId(context?.templateId);
+  return gameId || templateId ? { gameId, templateId } : readActiveTemplateAttribution();
+}
+
+export function templateTrackingIds(context?: Pick<AttributionContext, 'gameId' | 'templateId'> | null) {
+  const attribution = resolveTemplateAttribution(context);
+  return { work_id: attribution?.gameId, template_id: attribution?.templateId };
+}
+
+/** Clears remembered template attribution (useful in tests and explicit resets). */
+export function clearActiveTemplateAttribution() {
+  activeTemplateAttribution = null;
+}
 
 /** Carries a touchpoint's hook_id, entry_id and scene context across in-app navigation into Settings sign-in or subscription POST. */
 export function setPendingAttribution(
@@ -32,17 +82,39 @@ export function setPendingAttribution(
   entryId: string,
   context?: AttributionContext,
 ) {
+  const gameId = validResourceId(context?.gameId);
+  const templateId = validResourceId(context?.templateId);
   pendingByKind.set(kind, {
     hookId,
     entryId,
     ...(context?.studioId ? { studioId: context.studioId } : {}),
     ...(context?.modality ? { modality: context.modality } : {}),
     ...(context?.entryFrom ? { entryFrom: context.entryFrom } : {}),
+    ...(gameId ? { gameId } : {}),
+    ...(templateId ? { templateId } : {}),
     expiresAt: Date.now() + PENDING_TTL_MS,
   });
 }
 
-export function consumePendingAttribution(kind: AttributionKind, fallbackHookId: EntitlementHookId): EntryAttribution {
+export function peekPendingAttribution(kind: AttributionKind): EntryAttribution | null {
+  const entry = pendingByKind.get(kind);
+  if (!entry || entry.expiresAt <= Date.now()) return null;
+  return {
+    hookId: entry.hookId,
+    entryId: entry.entryId,
+    ...(entry.studioId ? { studioId: entry.studioId } : {}),
+    ...(entry.modality ? { modality: entry.modality } : {}),
+    ...(entry.entryFrom ? { entryFrom: entry.entryFrom } : {}),
+    ...(entry.gameId ? { gameId: entry.gameId } : {}),
+    ...(entry.templateId ? { templateId: entry.templateId } : {}),
+  };
+}
+
+export function consumePendingAttribution(
+  kind: AttributionKind,
+  fallbackHookId: EntitlementHookId,
+  fallbackEntryId?: string,
+): EntryAttribution {
   const entry = pendingByKind.get(kind);
   pendingByKind.delete(kind);
   if (entry && entry.expiresAt > Date.now()) {
@@ -52,9 +124,11 @@ export function consumePendingAttribution(kind: AttributionKind, fallbackHookId:
       ...(entry.studioId ? { studioId: entry.studioId } : {}),
       ...(entry.modality ? { modality: entry.modality } : {}),
       ...(entry.entryFrom ? { entryFrom: entry.entryFrom } : {}),
+      ...(entry.gameId ? { gameId: entry.gameId } : {}),
+      ...(entry.templateId ? { templateId: entry.templateId } : {}),
     };
   }
-  return { hookId: fallbackHookId, entryId: newTrackingId() };
+  return { hookId: fallbackHookId, entryId: fallbackEntryId || newTrackingId() };
 }
 
 export function resolveSettingsAttribution(attribution: EntryAttribution): EntryAttribution {
@@ -66,12 +140,15 @@ export function resolveSettingsAttribution(attribution: EntryAttribution): Entry
         ? 'design'
         : undefined
   );
+  const { gameId, templateId } = resolveTemplateAttribution(attribution) ?? {};
   return {
     hookId: attribution.hookId,
     entryId: attribution.entryId,
     ...(studioId ? { studioId } : {}),
     ...(attribution.modality ? { modality: attribution.modality } : {}),
     ...(entryFrom ? { entryFrom } : {}),
+    ...(gameId ? { gameId } : {}),
+    ...(templateId ? { templateId } : {}),
   };
 }
 
@@ -127,18 +204,37 @@ export function refreshEntitlementAfterCheckout(
     });
 }
 
-/** Shared checkout-return listener for PricingEntry, BlackFridayTopBanner, and Studio gates. */
+type TrackingPageName = NonNullable<Fields<'entitlement_refresh_result'>['page_name']>;
+
+/**
+ * Arms one checkout return for a single touchpoint entry.
+ *
+ * State stays local to the hook call, so unmounting an entry (or hiding it inside a React
+ * `<Activity mode="hidden">` boundary along with its effects) cannot leave a stale refresh behind for
+ * another entry or a later test. A parent that stays mounted across route switches owns the listener
+ * for a child that lives inside `<Activity>`; the child then defers to it with `{ enabled: false }`
+ * instead of attaching a second listener for the same hook.
+ */
 export function useCheckoutReturnRefresh(
-  trackingPage: NonNullable<Fields<'entitlement_refresh_result'>['page_name']>,
+  trackingPage: TrackingPageName,
   hookId: EntitlementHookId,
   context?: AttributionContext,
+  options?: { enabled?: boolean },
 ) {
-  const pendingRef = useRef<{ entryId: string; prevPlanPromise: Promise<string | undefined> } | undefined>(undefined);
+  const enabled = options?.enabled ?? true;
+  // A checkout started while enabled is still followed to its return after the entry hides (e.g. the campaign ends).
+  const [armed, setArmed] = useState(false);
+  const pendingRef = useRef<{
+    entryId: string;
+    trackingPage: TrackingPageName;
+    prevPlanPromise?: Promise<string | undefined>;
+  } | undefined>(undefined);
   const studioId = context?.studioId;
   const modality = context?.modality;
   const entryFrom = context?.entryFrom;
 
   useEffect(() => {
+    if (!enabled && !armed) return;
     const refreshContext: AttributionContext = {
       ...(studioId ? { studioId } : {}),
       ...(modality ? { modality } : {}),
@@ -146,24 +242,33 @@ export function useCheckoutReturnRefresh(
     };
     const onReturn = () => {
       const pending = pendingRef.current;
-      if (!pending || document.visibilityState !== 'visible') return;
-      pendingRef.current = undefined;
-      void refreshEntitlementAfterCheckout(trackingPage, hookId, pending.entryId, pending.prevPlanPromise, undefined, refreshContext);
+      if (!pending?.prevPlanPromise || document.visibilityState !== 'visible') return;
+      const { prevPlanPromise } = pending;
+      pending.prevPlanPromise = undefined;
+      void refreshEntitlementAfterCheckout(pending.trackingPage, hookId, pending.entryId, prevPlanPromise, undefined, refreshContext);
     };
     // A guest's upgrade click opens the plans dialog only after sign-in; returning from the sign-in page spent the
     // pending refresh, so the dialog opening arms it again. One entry claims the event when several share a hook.
     const onPlansOpened = (event: Event) => {
       const detail = (event as CustomEvent<UpgradePlansOpenedDetail>).detail;
       if (!detail || detail.claimed || detail.hookId !== hookId) return;
+      const owns = pendingRef.current?.entryId === detail.entryId;
+      if (!enabled && !owns) return;
       const claim = () => {
         if (detail.claimed) return;
         detail.claimed = true;
-        pendingRef.current = { entryId: detail.entryId, prevPlanPromise: captureCurrentPlan() };
+        const previous = pendingRef.current;
+        pendingRef.current = {
+          entryId: detail.entryId,
+          trackingPage: previous?.entryId === detail.entryId ? previous.trackingPage : trackingPage,
+          prevPlanPromise: captureCurrentPlan(),
+        };
       };
-      // Entries sharing a hook (the header banner and the game feed banner) differ by studio. The entry of the
-      // clicked studio takes it at once; an entry with no studio of its own only when none of them did.
-      if (studioId && detail.studioId) { if (studioId === detail.studioId) claim(); }
-      else queueMicrotask(claim);
+      // The entry that holds this click takes it at once. Otherwise entries sharing a hook (the header banner and the
+      // game feed banner) differ by studio: the clicked studio's entry next, an entry with no studio of its own last.
+      if (owns) claim();
+      else if (studioId && detail.studioId) { if (studioId === detail.studioId) queueMicrotask(claim); }
+      else queueMicrotask(() => queueMicrotask(claim));
     };
     window.addEventListener('focus', onReturn);
     document.addEventListener('visibilitychange', onReturn);
@@ -173,9 +278,11 @@ export function useCheckoutReturnRefresh(
       document.removeEventListener('visibilitychange', onReturn);
       window.removeEventListener(UPGRADE_PLANS_OPENED_EVENT, onPlansOpened);
     };
-  }, [trackingPage, hookId, studioId, modality, entryFrom]);
+  }, [enabled, armed, trackingPage, hookId, studioId, modality, entryFrom]);
 
   return useCallback((entryId: string) => {
-    pendingRef.current = { entryId, prevPlanPromise: captureCurrentPlan() };
-  }, []);
+    if (!enabled) return;
+    pendingRef.current = { entryId, trackingPage, prevPlanPromise: captureCurrentPlan() };
+    setArmed(true);
+  }, [enabled, trackingPage]);
 }

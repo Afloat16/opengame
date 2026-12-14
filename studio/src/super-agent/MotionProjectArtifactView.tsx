@@ -20,6 +20,8 @@ type MotionProjectArtifactViewProps = {
   artifact: SuperAgentArtifact;
   chatId: string | null;
   reloadKey: number;
+  collapseProjectListOnOpen?: boolean;
+  generating?: boolean;
   requestedFile?: { path: string; seq: number } | null;
   onSnapshotChange?: (snapshot: MotionSelectionSnapshot | null) => void;
   onAttachAnnotation?: (attachment: SuperAgentResourceAttachment, sendImmediately?: boolean) => void;
@@ -39,6 +41,8 @@ export const MotionProjectArtifactView = forwardRef<
     artifact,
     chatId,
     reloadKey,
+    collapseProjectListOnOpen = false,
+    generating = false,
     requestedFile,
     onSnapshotChange,
     onAttachAnnotation,
@@ -48,6 +52,8 @@ export const MotionProjectArtifactView = forwardRef<
 ) {
   const { t } = useI18n();
   const projectId = artifact.projectId || '';
+  // Later presentations of a mounted project must not navigate its iframe.
+  const initialProjectListCollapsed = useRef(collapseProjectListOnOpen).current;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const readyRef = useRef(false);
   const queuedFileRef = useRef<string | null>(null);
@@ -65,6 +71,8 @@ export const MotionProjectArtifactView = forwardRef<
   onNotifyRef.current = onNotify;
   const chatIdRef = useRef(chatId);
   chatIdRef.current = chatId;
+  const generatingRef = useRef(generating);
+  generatingRef.current = generating;
   const artifactRef = useRef(artifact);
   artifactRef.current = artifact;
   const tRef = useRef(t);
@@ -87,6 +95,15 @@ export const MotionProjectArtifactView = forwardRef<
       token: bridgeTokenRef.current,
       command: 'sync-theme',
       theme: currentHostMotionTheme(),
+    });
+  }, [postCommand]);
+
+  const syncGeneratingToIframe = useCallback((nextGenerating: boolean) => {
+    postCommand({
+      type: 'om:sa-motion-command',
+      token: bridgeTokenRef.current,
+      command: 'sync-generating',
+      generating: nextGenerating,
     });
   }, [postCommand]);
 
@@ -115,6 +132,11 @@ export const MotionProjectArtifactView = forwardRef<
       sendOpenFile(requestedFile.path);
     }
   }, [requestedFile?.path, requestedFile?.seq, sendOpenFile]);
+
+  useEffect(() => {
+    if (!readyRef.current) return;
+    syncGeneratingToIframe(generating);
+  }, [generating, syncGeneratingToIframe]);
 
   // Keep embedded Motion Studio theme synced with Super Agent host theme (paper -> light, default -> dark).
   useEffect(() => {
@@ -147,15 +169,19 @@ export const MotionProjectArtifactView = forwardRef<
       let screenshotUrl: string | undefined;
       let screenshotPath: string | undefined;
       const cid = chatIdRef.current;
+      const attach = onAttachRef.current;
       if (frameDataUrl && cid) {
         try {
           const uploaded = await uploadSuperAgentAnnotationImage(cid, frameDataUrl);
+          if (chatIdRef.current !== cid) return;
           screenshotUrl = uploaded.screenshotUrl;
           screenshotPath = uploaded.screenshotPath;
         } catch {
+          if (chatIdRef.current !== cid) return;
           // Graceful fallback: keep rich selection/time metadata even if screenshot upload fails.
         }
       }
+      if (chatIdRef.current !== cid) return;
       const curArt = artifactRef.current;
       const att = motionSnapshotToAttachment({
         snapshot,
@@ -166,7 +192,7 @@ export const MotionProjectArtifactView = forwardRef<
         screenshotUrl,
         screenshotPath,
       });
-      onAttachRef.current?.(att, Boolean(sendImmediately));
+      attach?.(att, Boolean(sendImmediately));
     };
 
     const onMessage = (event: MessageEvent) => {
@@ -177,6 +203,7 @@ export const MotionProjectArtifactView = forwardRef<
       if (msg.type === 'om:sa-motion-ready') {
         readyRef.current = true;
         syncThemeToIframe();
+        syncGeneratingToIframe(generatingRef.current);
         if (queuedFileRef.current) {
           const pendingPath = queuedFileRef.current;
           queuedFileRef.current = null;
@@ -296,15 +323,19 @@ export const MotionProjectArtifactView = forwardRef<
     let screenshotUrl: string | undefined;
     let screenshotPath: string | undefined;
     const cid = chatIdRef.current;
+    const attach = onAttachRef.current;
     if (cid) {
       try {
         const uploaded = await uploadSuperAgentAnnotationImage(cid, result.dataUrl);
+        if (chatIdRef.current !== cid) return;
         screenshotUrl = uploaded.screenshotUrl;
         screenshotPath = uploaded.screenshotPath;
       } catch {
+        if (chatIdRef.current !== cid) return;
         // Proceed with frame metadata even if upload fails.
       }
     }
+    if (chatIdRef.current !== cid) return;
 
     const curArt = artifactRef.current;
     const baseSnapshot: MotionSelectionSnapshot = latestSnapshotRef.current ?? {
@@ -335,7 +366,7 @@ export const MotionProjectArtifactView = forwardRef<
       screenshotUrl,
       screenshotPath,
     });
-    onAttachRef.current?.(att, false);
+    attach?.(att, false);
   }, [postCommand, projectId]);
 
   useImperativeHandle(ref, () => ({
@@ -349,8 +380,9 @@ export const MotionProjectArtifactView = forwardRef<
     const sessionPart = artifact.sessionId ? `session=${encodeURIComponent(artifact.sessionId)}&` : '';
     const pid = encodeURIComponent(projectId);
     const token = encodeURIComponent(bridgeTokenRef.current);
-    return `/?${sessionPart}project=${pid}&embed=1&hostChrome=1&superAgent=1&saBridge=${token}#project/${pid}`;
-  }, [artifact.sessionId, projectId]);
+    const projectList = initialProjectListCollapsed ? '&projectList=collapsed' : '';
+    return `/?${sessionPart}project=${pid}&embed=1&hostChrome=1&superAgent=1&saBridge=${token}${projectList}#project/${pid}`;
+  }, [artifact.sessionId, initialProjectListCollapsed, projectId]);
 
   return (
     <div className="om-sa-iframe-stage om-sa-motion-editor-stage" data-viewport="desktop">

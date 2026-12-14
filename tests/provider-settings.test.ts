@@ -543,8 +543,8 @@ test('source installations use the connector locked with their dependencies inst
   const packaged = createRequire(import.meta.url)('@powerformer/vela-cli').resolveVelaCliBin() as string | null;
   if (!packaged) return t.skip('The connector has no binary for this platform');
   await fixture(async store => {
-    const explicit = process.env.OPENMOTION_ACCOUNT_CLI; delete process.env.OPENMOTION_ACCOUNT_CLI;
-    t.after(() => { if (explicit !== undefined) process.env.OPENMOTION_ACCOUNT_CLI = explicit; });
+    const explicit = process.env.APP_ACCOUNT_CLI; delete process.env.APP_ACCOUNT_CLI;
+    t.after(() => { if (explicit !== undefined) process.env.APP_ACCOUNT_CLI = explicit; });
     const account = new OpenDesignAccount(store.directory); t.after(() => account.close());
     // Preparation may install; it must pick the checkout's binary before `vela` on PATH or the private installation.
     assert.equal(await account['prepare'](), packaged);
@@ -574,8 +574,8 @@ test('the connector installer finds npm beside Homebrew and other Node layouts, 
 });
 
 test('the manual connector command quotes the private directory for the shell, and its failure telemetry is valid', t => fixture(async store => {
-  assert.equal(manualInstallCommand("/Users/o'neil/$HOME/runtime", 'darwin'), `npm install --prefix '/Users/o'\\''neil/$HOME/runtime' --ignore-scripts @powerformer/vela-cli@0.1.12`);
-  assert.equal(manualInstallCommand('C:\\Users\\me\\runtime', 'win32'), 'npm install --prefix "C:\\Users\\me\\runtime" --ignore-scripts @powerformer/vela-cli@0.1.12');
+  assert.equal(manualInstallCommand("/Users/o'neil/$HOME/runtime", 'darwin'), `npm install --prefix '/Users/o'\\''neil/$HOME/runtime' --ignore-scripts @powerformer/vela-cli@0.1.13`);
+  assert.equal(manualInstallCommand('C:\\Users\\me\\runtime', 'win32'), 'npm install --prefix "C:\\Users\\me\\runtime" --ignore-scripts @powerformer/vela-cli@0.1.13');
   const records: SignInRecord[] = [];
   const account = new OpenDesignAccount(store.directory, { binary: path.join(store.directory, 'missing-connector'), log: () => {}, track: record => records.push(record) });
   t.after(() => account.close());
@@ -597,7 +597,7 @@ if (mode === 'offline') { console.error('npm error code ECONNREFUSED'); process.
 const pkg = path.join(prefix, 'node_modules/@powerformer/vela-cli'); mkdirSync(pkg, { recursive: true });
 writeFileSync(path.join(prefix, 'package.json'), '{}');
 writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@powerformer/vela-cli', main: 'index.js' }));
-writeFileSync(path.join(pkg, 'vela'), '#!/bin/sh\\necho ' + (mode === 'wrong' ? '0.0.9' : '0.1.12') + '\\n'); chmodSync(path.join(pkg, 'vela'), 0o755);
+writeFileSync(path.join(pkg, 'vela'), '#!/bin/sh\\necho ' + (mode === 'wrong' ? '0.0.9' : '0.1.13') + '\\n'); chmodSync(path.join(pkg, 'vela'), 0o755);
 writeFileSync(path.join(pkg, 'index.js'), 'exports.resolveVelaCliBin = () => __dirname + "/vela";');`);
     const install = async (name: string, mode: string, findNpm: () => Promise<string | undefined> = async () => npm) => {
       process.env.FAKE_NPM = mode;
@@ -635,7 +635,7 @@ if (envRegistry !== 'https://registry.npmmirror.com') {
 const pkg = path.join(prefix, 'node_modules/@powerformer/vela-cli'); mkdirSync(pkg, { recursive: true });
 writeFileSync(path.join(prefix, 'package.json'), '{}');
 writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@powerformer/vela-cli', main: 'index.js' }));
-writeFileSync(path.join(pkg, 'vela'), '#!/bin/sh\\necho 0.1.12\\n'); chmodSync(path.join(pkg, 'vela'), 0o755);
+writeFileSync(path.join(pkg, 'vela'), '#!/bin/sh\\necho 0.1.13\\n'); chmodSync(path.join(pkg, 'vela'), 0o755);
 writeFileSync(path.join(pkg, 'index.js'), 'exports.resolveVelaCliBin = () => __dirname + "/vela";');`);
 
     // Primary attempt fails with ETIMEDOUT; fallback automatically switches to registry.npmmirror.com and succeeds.
@@ -703,7 +703,7 @@ if (mode === 'locked-fallback') {
   const pkg = path.join(prefix, 'node_modules/@powerformer/vela-cli'); mkdirSync(pkg, { recursive: true });
   writeFileSync(path.join(prefix, 'package.json'), '{}');
   writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@powerformer/vela-cli', main: 'index.js' }));
-  writeFileSync(path.join(pkg, 'vela'), '#!/bin/sh\\necho 0.1.12\\n'); chmodSync(path.join(pkg, 'vela'), 0o755);
+  writeFileSync(path.join(pkg, 'vela'), '#!/bin/sh\\necho 0.1.13\\n'); chmodSync(path.join(pkg, 'vela'), 0o755);
   writeFileSync(path.join(pkg, 'index.js'), 'exports.resolveVelaCliBin = () => __dirname + "/vela";');
   process.exit(0);
 }
@@ -832,7 +832,7 @@ test('sign-in failures are classified by the stage reached and logged without ac
   assert.equal((await attempt('login-interrupted', { authorize: false })).errorCode, 'interrupted');
   const missing = await attempt('', { binary: path.join(store.directory, 'missing-connector'), authorize: false });
   assert.equal(missing.errorCode, 'connector_unavailable');
-  assert.equal(missing.error, "The OpenDesign sign-in component set by OPENMOTION_ACCOUNT_CLI couldn't start. Check or clear that path, then select Retry.");
+  assert.equal(missing.error, "The OpenDesign sign-in component set by APP_ACCOUNT_CLI couldn't start. Check or clear that path, then select Retry.");
   // An explicit connector path is used as is, so the private-directory command would not help it.
   assert.equal(missing.connectorInstall, undefined);
   const denied = await attempt('login-denied');
@@ -1131,7 +1131,7 @@ test('finished sign-in reports the confirmed account only on success, without cr
   assert.equal(cancelled.interruption, undefined);
   assert.equal(failure.interruption, undefined);
   const { attempt_id: _id, entry_id, entry_occurred_at, duration_ms, prepare_ms, link_ms, approved_ms, ...fixed } = success;
-  assert.deepEqual(fixed, { diagnostics_version: 1, outcome: 'success', connector_version: '0.1.12', resumed: false, last_stage: 'credential_persist_result', last_result: 'success',
+  assert.deepEqual(fixed, { diagnostics_version: 1, outcome: 'success', connector_version: '0.1.13', resumed: false, last_stage: 'credential_persist_result', last_result: 'success',
     source_product: currentProductId(), source_detail: `${currentProductId()}_editor_login`, amr_user_id: 'fixture-user-id',
     browser_opened: true, receipt: 'accepted', exit_code: 0 });
   assert.match(entry_id!, /^[0-9a-f-]{36}$/); assert.notEqual(entry_id, success.attempt_id);
@@ -1341,6 +1341,17 @@ test('the subscription page opens in the system browser through a one-time accou
   // The model hub's placement keeps its underscore, matching the Pricing link it replaces.
   const hub = await account.openSubscription(launch, { hookId: 'studio_free_gate', entryId: randomUUID(), studioId: 'model_hub', modality: 'all' });
   assert.equal(new URL(hub.url).searchParams.get('od_placement_id'), 'gui__studio__model_hub__all');
+  assert.equal(new URL(hub.url).searchParams.has('game_id'), false);
+  // A game detail free gate forwards its catalog game_id to console billing; malformed ids are omitted.
+  const gameGate = await account.openSubscription(launch, { hookId: 'studio_free_gate', entryId: randomUUID(), studioId: 'game', modality: 'all', gameId: 'gold-miner' });
+  assert.equal(new URL(gameGate.url).searchParams.get('game_id'), 'gold-miner');
+  const badGameGate = await account.openSubscription(launch, { hookId: 'studio_free_gate', entryId: randomUUID(), studioId: 'game', modality: 'all', gameId: 'bad id/1' });
+  assert.equal(new URL(badGameGate.url).searchParams.has('game_id'), false);
+  // A motion template upgrade forwards its template_id to console billing; malformed ids are omitted.
+  const templateGate = await account.openSubscription(launch, { hookId: 'openmotion_manage_subscription', entryId: randomUUID(), studioId: 'motion', modality: 'all', templateId: 'kinetic-promo-01' });
+  assert.equal(new URL(templateGate.url).searchParams.get('template_id'), 'kinetic-promo-01');
+  const badTemplateGate = await account.openSubscription(launch, { hookId: 'openmotion_manage_subscription', entryId: randomUUID(), studioId: 'motion', modality: 'all', templateId: 'bad template/1' });
+  assert.equal(new URL(badTemplateGate.url).searchParams.has('template_id'), false);
   // A launcher failure hands the link back to Studio.
   response = () => Response.json({ intentId: 'intent-2' });
   assert.deepEqual(await account.openSubscription(async () => { throw new Error('no browser'); }), { url: 'https://open-design.ai/cloud/login?intentId=intent-2', opened: false });
@@ -1599,6 +1610,8 @@ test('media inspection refreshes advisory billing without disabling account mode
   assert.equal(signedOut.available, false); assert.equal(Object.hasOwn(signedOut, 'mediaEntitlement'), false);
   assert.equal(signedOut.plan, undefined); assert.equal(signedOut.hasBalance, undefined);
   await signIn(account, productionApi);
+  // Let the initial billing read verify the sign-in catalog before changing the fixture plan.
+  await until(() => account.catalogVerifiedForPlan('pro'));
   for (const [mode, entitlement, plan, hasBalance] of [
     ['billing-free', 'not-included', 'free', false], ['billing-go', 'not-included', 'go', false],
     ['billing-plus', 'included', 'plus', undefined], ['', 'included', 'pro', undefined],
@@ -2241,19 +2254,19 @@ test('account video first-frame uploads via HTTP as role=first_frame, accepts >2
   assert.equal(media.submissions.length, 2);
 }));
 
-test('the account directory is per user, except for temporary workspaces and an explicit MOTION_ACCOUNT_DIR', () => {
+test('the account directory is per user, except for temporary workspaces and an explicit APP_ACCOUNT_DIR', () => {
   assert.equal(sharedAccountDirectory('darwin', {}, '/synthetic/account-holder'), '/synthetic/account-holder/Library/Application Support/OpenDesign/account');
   assert.equal(sharedAccountDirectory('win32', { LOCALAPPDATA: 'C:\\Profile\\AppData\\Local' }, 'C:\\Profile'), 'C:\\Profile\\AppData\\Local\\OpenDesign\\account');
   assert.equal(sharedAccountDirectory('win32', {}, 'C:\\Profile'), 'C:\\Profile\\AppData\\Local\\OpenDesign\\account');
   assert.equal(sharedAccountDirectory('linux', {}, '/synthetic/account-holder'), '/synthetic/account-holder/.local/share/OpenDesign/account');
   assert.equal(sharedAccountDirectory('linux', { XDG_DATA_HOME: '/data/xdg' }, '/synthetic/account-holder'), '/data/xdg/OpenDesign/account');
-  const env = { ...process.env }; delete env.MOTION_ACCOUNT_DIR;
-  // Workspaces selected by different installations, channels or MOTION_DATA_DIR values share one sign-in.
+  const env = { ...process.env }; delete env.APP_ACCOUNT_DIR;
+  // Workspaces selected by different installations, channels or APP_DATA_DIR values share one sign-in.
   const workspace = path.join(path.dirname(fileURLToPath(import.meta.url)), 'never-created-workspace');
   assert.equal(accountDirectory(workspace, env), sharedAccountDirectory(process.platform, env));
   assert.equal(accountDirectory(path.join(workspace, '-dev'), env), sharedAccountDirectory(process.platform, env));
   assert.equal(accountDirectory(path.join(tmpdir(), 'motion-scratch'), env), path.join(path.resolve(tmpdir()), 'motion-scratch', 'account'));
-  assert.equal(accountDirectory(workspace, { ...env, MOTION_ACCOUNT_DIR: '/srv/motion/account' }), path.resolve('/srv/motion/account'));
+  assert.equal(accountDirectory(workspace, { ...env, APP_ACCOUNT_DIR: '/srv/motion/account' }), path.resolve('/srv/motion/account'));
 });
 
 const restoredSharedAccount = new WeakSet<object>();
@@ -2261,10 +2274,10 @@ const restoredSharedAccount = new WeakSet<object>();
 function sharedAccount(t: { after: (fn: () => void) => void }, directory: string) {
   if (!restoredSharedAccount.has(t)) {
     restoredSharedAccount.add(t);
-    const previous = process.env.MOTION_ACCOUNT_DIR;
-    t.after(() => { if (previous === undefined) delete process.env.MOTION_ACCOUNT_DIR; else process.env.MOTION_ACCOUNT_DIR = previous; });
+    const previous = process.env.APP_ACCOUNT_DIR;
+    t.after(() => { if (previous === undefined) delete process.env.APP_ACCOUNT_DIR; else process.env.APP_ACCOUNT_DIR = previous; });
   }
-  process.env.MOTION_ACCOUNT_DIR = directory;
+  process.env.APP_ACCOUNT_DIR = directory;
 }
 
 test('workspaces with different data directories share one sign-in, catalogue and sign-out', t => fixture(async store => {

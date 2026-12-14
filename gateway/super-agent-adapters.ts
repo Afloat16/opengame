@@ -1,3 +1,4 @@
+import { normalizeSuperAgentUsage as normalizeUsage } from './super-agent-usage.ts';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -85,6 +86,7 @@ function acpResponseError(value: { message?: unknown; code?: unknown; data?: unk
 export type ProviderAdapterCallbacks = {
   onThreadId: (threadId: string) => Promise<void> | void;
   onModelResolved?: (modelId: string) => Promise<void> | void;
+  onPromptTiming?: (startedAt: number, finishedAt: number) => void;
   onStage?: (stage: SuperAgentFailedStage) => Promise<void> | void;
   onStaleResume?: () => Promise<void> | void;
   onStatus: (
@@ -142,41 +144,6 @@ function previewText(value: unknown, max = 2400): string | undefined {
   } catch {
     return String(value).slice(0, max);
   }
-}
-
-function normalizeUsage(raw: any): SuperAgentUsage | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const inputTokens = typeof raw.inputTokens === 'number'
-    ? raw.inputTokens
-    : typeof raw.input_tokens === 'number'
-      ? raw.input_tokens
-      : undefined;
-  const outputTokens = typeof raw.outputTokens === 'number'
-    ? raw.outputTokens
-    : typeof raw.output_tokens === 'number'
-      ? raw.output_tokens
-      : undefined;
-  const thoughtTokens = typeof raw.thoughtTokens === 'number'
-    ? raw.thoughtTokens
-    : typeof raw.thought_tokens === 'number'
-      ? raw.thought_tokens
-      : undefined;
-  const totalTokens = typeof raw.totalTokens === 'number'
-    ? raw.totalTokens
-    : typeof raw.total_tokens === 'number'
-      ? raw.total_tokens
-      : typeof raw.used === 'number'
-        ? raw.used
-        : undefined;
-  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) {
-    return undefined;
-  }
-  return {
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
-    ...(totalTokens !== undefined ? { totalTokens } : {}),
-  };
 }
 
 function extractAcpDiffs(content: unknown): Array<{ path?: string; oldText?: string; newText?: string }> {
@@ -249,7 +216,7 @@ function unwrapToolNameAndArgs(
     if (typeof metaToolName === 'string' && metaToolName.trim()) {
       cleanName = metaToolName.trim();
     } else if (typeof metaTitle === 'string') {
-      const match = metaTitle.match(/(?:mcp_+openmotion_+)?(openmotion_[a-z0-9_]+)/);
+      const match = metaTitle.match(/(?:mcp_+(?:openmotion|opendesign|opengame)_+)?((?:openmotion|opendesign)_[a-z0-9_]+)/);
       if (match) cleanName = match[1];
     }
   }
@@ -985,6 +952,7 @@ async function runSingleAcpAttempt(
         : prompt;
       const promptIdleTimeoutMs = opts.promptIdleTimeoutMs ?? ACP_PROMPT_IDLE_TIMEOUT_MS;
       const promptMaxTimeoutMs = opts.promptMaxTimeoutMs ?? ACP_PROMPT_MAX_TIMEOUT_MS;
+      const promptStartedAt = Date.now();
       const promptResult = await request('session/prompt', {
         sessionId: acpSessionId,
         prompt: [{ type: 'text', text: fullText }],
@@ -993,6 +961,7 @@ async function runSingleAcpAttempt(
         maxTimeoutMs: promptMaxTimeoutMs,
       });
 
+      callbacks.onPromptTiming?.(promptStartedAt, Date.now());
       await queue;
       await flushThought();
       await flushAssistantText();
