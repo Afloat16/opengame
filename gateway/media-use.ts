@@ -10,7 +10,9 @@ import type { ProviderSetupEntry } from '../shared/workspace-url.ts';
 import { isMediaProvider, registeredProvider } from '../shared/provider-registry.ts';
 import { canAutoRouteCodex } from './connections.ts';
 import { gatewayFor, type CodexCircuitState, type ModelGateway } from './service.ts';
+import { readWorkspacePaidGenerationPolicy } from './settings-storage.ts';
 import { getWorkflow } from '../shared/workflow.ts';
+import { compactModelParameterSummary } from '../shared/generation-options.ts';
 
 export type McpChannel = 'mcp_stdio' | 'mcp_http';
 export type MediaUseOptions = {
@@ -160,6 +162,7 @@ const BREAKER_RELATED_JOB_ERROR_CODES = new Set([
   'REMOTE_FAILED',
   'AUTH_REJECTED',
   'TIMEOUT',
+  'GENERATION_TIMED_OUT',
   'NETWORK_ERROR',
   'EMPTY_OUTPUT',
   'INTERNAL_ERROR',
@@ -562,6 +565,61 @@ export function buildMediaSettingsHandoff(entry?: ProviderSetupEntry) {
   };
 }
 
+export const MCP_DEFAULT_MODEL_PAGE_LIMIT = 15;
+const DISCOVERY_DESCRIPTION_MAX_CHARS = 160;
+const DISCOVERY_CHOICES_CAP = 12;
+
+function trimDiscoveryText(value: unknown, maxChars = DISCOVERY_DESCRIPTION_MAX_CHARS): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+}
+
+/**
+ * Compact a model catalog entry for MCP/Agent discovery so listing available models stays well under
+ * host output truncation limits (<3K tokens) while retaining every actionable routing and parameter field.
+ */
+export function compactModelForDiscovery(model: any): Record<string, unknown> {
+  if (!model || typeof model !== 'object') return {};
+  const description = trimDiscoveryText(model.description);
+  const paramSummary = compactModelParameterSummary(model, {
+    hasInputImage: false,
+    includeEditDiff: true,
+    maxChoices: DISCOVERY_CHOICES_CAP,
+  });
+  const compactGenerationOptions = paramSummary
+    ? {
+        delivery: model.generationOptions?.delivery ?? 'provider',
+        operation: paramSummary.operation,
+        fields: paramSummary.fields,
+        ...(paramSummary.resolutionGroups ? { resolutionGroups: paramSummary.resolutionGroups } : {}),
+        ...(paramSummary.resolutionGroupsTotal !== undefined ? { resolutionGroupsTotal: paramSummary.resolutionGroupsTotal } : {}),
+        ...(paramSummary.editFields ? { editFields: paramSummary.editFields } : {}),
+        ...(paramSummary.editResolutionGroups ? { editResolutionGroups: paramSummary.editResolutionGroups } : {}),
+      }
+    : model.generationOptions
+      ? { delivery: model.generationOptions.delivery }
+      : undefined;
+  return {
+    id: model.id,
+    provider: model.provider,
+    modelId: model.modelId,
+    label: model.label,
+    modality: model.modality,
+    source: model.source,
+    mode: model.mode,
+    ...(model.audioKind ? { audioKind: model.audioKind } : {}),
+    ...(description ? { description } : {}),
+    ...(model.recommendedCapabilities?.length ? { recommendedCapabilities: model.recommendedCapabilities } : {}),
+    ...(model.supportsImageReference !== undefined ? { supportsImageReference: model.supportsImageReference } : {}),
+    ...(model.maxInputImages !== undefined ? { maxInputImages: model.maxInputImages } : {}),
+    ...(model.limits ? { limits: model.limits } : {}),
+    ...(model.defaults && Object.keys(model.defaults).length ? { defaults: model.defaults } : {}),
+    ...(compactGenerationOptions ? { generationOptions: compactGenerationOptions } : {}),
+  };
+}
+
 export async function mediaUse(
   store: WorkspaceStore,
   args: any,
@@ -579,9 +637,10 @@ export async function mediaUse(
   const referenceSection = (id: string) => registeredProvider(id)?.reference ?? 'compatible';
   if (args.provider !== undefined && !supported(args.provider)) throw new ToolInputError('unsupported media provider', 'provider', 'invalid_enum');
   if (args.action === 'inspect') {
-    const [config, status] = await Promise.all([
+    const [config, status, paidGenerationPolicy] = await Promise.all([
       gateway.config(),
       gateway.status(false, { refreshAccount: true, host }),
+      readWorkspacePaidGenerationPolicy(rootDirectory),
     ]);
     const autoCodexAllowed = canAutoRouteCodex(config, host);
     const providers = status.providers
@@ -622,6 +681,10 @@ export async function mediaUse(
     const { upgrade, _upgradeLinkResult: upgradeLinkResult } = billingHandoff;
     return { providers,
       defaults: status.routes,
+      paidGenerationPolicy,
+      ...(paidGenerationPolicy === 'forbid'
+        ? { paidGenerationNote: 'Paid multimodal generation is disabled by workspace policy (paidGenerationPolicy="forbid"); use procedural, local, or free catalog assets instead.' }
+        : {}),
       settings: 'Open Settings > Model providers > OpenDesign to sign in or upgrade to Plus in place. Save or replace API keys in Model providers.',
       settingsHandoff: buildMediaSettingsHandoff(entry),
       ...(codexRecovery ? { codexRecovery } : {}),
@@ -644,8 +707,101 @@ export async function mediaUse(
       && p.available
       && (p.id !== 'codex' || args.provider === 'codex' || autoCodexAllowed),
     );
-    const pages = await Promise.all(providers.map(provider => gateway.listModels({ provider: provider.id, modality: args.modality, refresh: args.refresh, query: args.query, offset: args.offset, limit: args.limit })));
-    return { providers: providers.map(p => p.id), catalogs: pages, setupRequired: !providers.length };
+    const effectiveLimit = args.limit ?? (channel === 'mcp' ? MCP_DEFAULT_MODEL_PAGE_LIMIT : undefined);
+    const rawPages = await Promise.all(providers.map(provider => gateway.listModels({ provider: provider.id, modality: args.modality, refresh: args.refresh, query: args.query, offset: args.offset, limit: effectiveLimit })));
+    const pages = channel === 'mcp'
+      ? rawPages.map(page => ({ ...page, models: page.models.map(compactModelForDiscovery) }))
+      : rawPages;
+    const requestedOffset = typeof args.offset === 'number' && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const response: Record<string, unknown> & { providers: string[]; catalogs: any[]; setupRequired: boolean } = {
+      providers: providers.map(p => p.id),
+      catalogs: pages,
+      setupRequired: !providers.length,
+    };
+    if (channel === 'mcp') {
+      const MCP_MAX_DISCOVERY_BYTES = 11_500;
+      while (Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+        const largest = [...response.catalogs].sort((a: any, b: any) => (b.models?.length ?? 0) - (a.models?.length ?? 0))[0] as any;
+        if (!largest || !Array.isArray(largest.models) || largest.models.length <= 1) break;
+        largest.models.pop();
+        const total = typeof largest.total === 'number' ? largest.total : requestedOffset + largest.models.length;
+        largest.hasMore = requestedOffset + largest.models.length < total;
+        largest.nextOffset = largest.hasMore ? requestedOffset + largest.models.length : null;
+      }
+      if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+        // Pathological single oversized model: shed optional detail (constraints -> generationOptions -> limits -> recommendedCapabilities -> defaults -> description)
+        // and exit immediately as soon as the serialized response fits under the MCP byte cap.
+        shedOversized: for (const cat of response.catalogs as any[]) {
+          for (const m of (cat.models ?? []) as any[]) {
+            if (m?.generationOptions) {
+              delete m.generationOptions.resolutionGroups;
+              delete m.generationOptions.editResolutionGroups;
+              delete m.generationOptions.editFields;
+              if (Buffer.byteLength(JSON.stringify(response), 'utf8') <= MCP_MAX_DISCOVERY_BYTES) break shedOversized;
+              delete m.generationOptions;
+              if (Buffer.byteLength(JSON.stringify(response), 'utf8') <= MCP_MAX_DISCOVERY_BYTES) break shedOversized;
+            }
+            for (const optionalKey of ['limits', 'recommendedCapabilities', 'defaults', 'description'] as const) {
+              if (m?.[optionalKey] !== undefined) {
+                delete m[optionalKey];
+                if (Buffer.byteLength(JSON.stringify(response), 'utf8') <= MCP_MAX_DISCOVERY_BYTES) break shedOversized;
+              }
+            }
+          }
+        }
+      }
+      if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+        // Multi-provider extreme case: omit tail catalogs cleanly (directing callers to pass provider="<id>" instead of stalling pagination).
+        // `response.catalogs` is 1:1 with `providers`, so index `response.catalogs.length` after pop() is the exact dropped provider ID.
+        const omittedProviders: string[] = [];
+        while (response.catalogs.length > 1 && Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+          response.catalogs.pop();
+          const droppedId = providers[response.catalogs.length]?.id;
+          if (droppedId) omittedProviders.push(droppedId);
+        }
+        if (omittedProviders.length > 0) {
+          response.omittedProviders = omittedProviders.reverse();
+          response.hasMoreProviders = true;
+          response.hint = 'Call action=models with provider="<id>" to inspect omitted provider catalogs.';
+        }
+        if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+          const totalProviders = response.providers.length;
+          while (response.providers.length > 1 && Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+            response.providers.pop();
+            response.providersTotal = totalProviders;
+            response.hasMoreProviders = true;
+          }
+          if (Array.isArray(response.omittedProviders)) {
+            const omittedTotal = response.omittedProviders.length;
+            while (response.omittedProviders.length > 0 && Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+              response.omittedProviders.pop();
+              response.omittedProvidersTotal = omittedTotal;
+            }
+          }
+        }
+      }
+      if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MCP_MAX_DISCOVERY_BYTES) {
+        // Guaranteed final fallback: reduce remaining entries to minimal stubs so the MCP byte cap always holds.
+        const firstCat = response.catalogs[0] as any;
+        const firstModel = Array.isArray(firstCat?.models) ? firstCat.models[0] : undefined;
+        response.providers = response.providers.slice(0, 1);
+        response.catalogs = firstCat
+          ? [{
+              provider: firstCat.provider,
+              models: firstModel
+                ? [{ id: String(firstModel.id ?? '').slice(0, 160), label: String(firstModel.label ?? '').slice(0, 160), truncated: true }]
+                : [],
+              total: typeof firstCat.total === 'number' ? firstCat.total : (firstModel ? 1 : 0),
+              hasMore: true,
+              nextOffset: requestedOffset,
+              truncated: true,
+            }]
+          : [];
+        response.truncated = true;
+        response.hint = 'Response truncated to stay within MCP payload budget; filter by provider or modality.';
+      }
+    }
+    return response;
   }
   if (!args.projectId) throw new ToolInputError('projectId is required', 'projectId', 'missing');
   if (!store.projectCatalog().projects.some(p => p.id === args.projectId)) throw new Error('PROJECT_NOT_FOUND');
