@@ -51,7 +51,7 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, fetchHoo
     update: (workspace: string, automatic = false) => applySourceUpdate({
       repoRoot, dataDirectory: path.join(root, workspace), homeDirectory: path.join(root, 'home'),
       exec, restartBackend: false, automatic, skipIfBusy: false,
-      env: { ...process.env, OPENMOTION_AUTO_UPDATE: '1', OPENMOTION_DEPLOYMENT_MODE: 'local' },
+      env: { ...process.env, APP_AUTO_UPDATE: '1', APP_DEPLOYMENT_MODE: 'local' },
     }),
   };
 }
