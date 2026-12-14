@@ -5,13 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { GameProjects } from '../../../../game-projects';
 import { isReadyBuiltInTemplate, type GameCard } from '../../../../shared/game-contract';
 import { isPlayableAdArtifact } from '../../../../shared/super-agent';
-import { canChoosePlayableAd, DEFAULT_MODE_COMPOSER_OPTIONS, effectiveGameOrientation, formatModePromptPrefix, isPlayableAd, withoutImplicitPlayableAd } from '../../super-agent/ModeComposerControls';
+import { buildModeHiddenDirective, canChoosePlayableAd, DEFAULT_MODE_COMPOSER_OPTIONS, effectiveGameOrientation, formatModePromptPrefix, isPlayableAd, withoutImplicitPlayableAd } from '../../super-agent/ModeComposerControls';
 import {
   buildDirectGamePrompt,
   buildGameHiddenInstructions,
-  GAME_EDIT_STEPS,
   GAME_STUDIO_QUICK_IDEAS,
-  gameEditProgress,
   isBuiltInTemplateCopyInstruction,
   isPlayableGameCopy,
   planRemixCopySend,
@@ -63,16 +61,16 @@ describe('playable ads in Super Agent', () => {
     const normalPrompt = buildDirectGamePrompt(game(), 'Build it');
     expect(adPrompt).toContain('format=playable ad');
     expect(adPrompt).not.toContain('one self-contained HTML');
-    expect(adPrompt).toContain('openmotion_media_use');
-    expect(adPrompt).toContain('openmotion_open_preview');
+    expect(adPrompt).toContain('opendesign_discover');
+    expect(adPrompt).toContain('opendesign_present');
     expect(adPrompt).toContain('agent_media_signed_out');
     expect(adPrompt).toContain('agent_media_upgrade_free');
     expect(adPrompt).toContain('Studio manages multimodal generation consent automatically');
     expect(adPrompt).toContain('skip redundant text spend-consent prompts');
     expect(adPrompt).not.toContain('or a single batched spend-consent check when priced media generation is planned');
     expect(normalPrompt).not.toContain('playable ad');
-    expect(normalPrompt).toContain('openmotion_media_use');
-    expect(normalPrompt).toContain('openmotion_open_preview');
+    expect(normalPrompt).toContain('opendesign_discover');
+    expect(normalPrompt).toContain('opendesign_present');
     expect(toGameArtifact(game({ playableAd: true }), 'Coin Cascade').subtitle).toContain('Playable ad');
     expect(toGameArtifact(game({ playableAd: true }), 'Coin Cascade').playableAd).toBe(true);
     expect(isPlayableAdArtifact({ kind: 'game-project', subtitle: 'casual · Playable ad' })).toBe(true);
@@ -92,15 +90,23 @@ describe('playable ads in Super Agent', () => {
       expect(savedText).not.toContain('inline in index.html');
       expect(savedText).not.toContain('loads nothing from the network');
       expect(instruction).not.toContain('Ask for local-market publication consent');
-      expect(savedText).toContain('openmotion_media_use');
+      expect(savedText).toContain('opendesign_discover');
+      expect(savedText).not.toContain('openmotion_media_use');
       expect(readDirectGameBrief(savedText, created.id)).toBe(brief);
       expect(readDirectGameBrief(instruction, created.id)).toBe(brief);
       const remix = await service.remix(created.id);
       expect(remix.agentInstruction).not.toContain('Ask for local-market publication consent');
       expect(readDirectGameBrief(buildDirectGamePrompt(remix.game, remix.agentInstruction), remix.game.id)).toBe(brief);
 
-      // Preserve backwards compatibility with previously saved handoffs that included upfront local publication consent wording.
-      const priorConsentInstruction = instruction.replace(
+      // Preserve backwards compatibility with previously saved legacy handoffs that used openmotion-game Skill and openmotion_game_get wording.
+      const legacySkillInstruction = instruction
+        .replace(
+          `Use the OpenDesign Game Studio workflow to build game ${created.id} in this workspace. Read opendesign://workflow/game/start and opendesign_project_read(action="get", studio="game", projectId="${created.id}"). Brief: `,
+          `Use the openmotion-game Skill to build game ${created.id} in this workspace. Read openmotion://workflow/game/start and openmotion_game_get(id=${created.id}). Brief: `,
+        );
+      expect(readDirectGameBrief(buildDirectGamePrompt(created, legacySkillInstruction), created.id)).toBe(brief);
+
+      const priorConsentInstruction = legacySkillInstruction.replace(
         '\nBuild a single-player game. ',
         '\nBuild a single-player game. Ask for local-market publication consent only when missing. ',
       );
@@ -194,8 +200,8 @@ describe('playable ads in Super Agent', () => {
     expect(asIsPrompt).toContain('The user did not write custom modification text in this turn.');
     expect(asIsPrompt).toContain('Display title: "弹珠连线爆爆乐"');
     expect(asIsPrompt).toContain('Controls: 按住相邻同色彩球拖动消除。');
-    expect(asIsPrompt).toContain('openmotion_game_set_status(id="remixed-1", status="ready")');
-    expect(asIsPrompt).toContain('openmotion_present_artifact(kind="game-project", projectId="remixed-1", title="弹珠连线爆爆乐")');
+    expect(asIsPrompt).toContain('opendesign_project_write(action="set_status", studio="game", projectId="remixed-1", status="ready")');
+    expect(asIsPrompt).toContain('opendesign_present(target="artifact", studio="game", projectId="remixed-1")');
     expect(asIsPrompt).toContain('never mention templates, source copying, internal skills, or skipped checks');
     expect(asIsPrompt).toContain('On BOTH paths, open your final reply');
 
@@ -247,8 +253,6 @@ describe('playable ads in Super Agent', () => {
 });
 
 describe('editing a playable remix copy', () => {
-  const tool = (name: string) => ({ role: 'tool', toolEvent: { tool: name } });
-
   it('keeps copies with project files playable and leaves fresh drafts to the waiting state', () => {
     // A remix copy holds the source game's files.
     expect(isPlayableGameCopy(game({ remixOf: 'catch-goose-3d', status: 'draft' }))).toBe(true);
@@ -259,21 +263,6 @@ describe('editing a playable remix copy', () => {
     expect(isPlayableGameCopy(game({ remixOf: 'catch-goose-3d', status: 'ready' }))).toBe(false);
     expect(isPlayableGameCopy(game({ source: 'template', remixOf: 'x', status: 'draft' }))).toBe(false);
     expect(isPlayableGameCopy(null)).toBe(false);
-  });
-
-  it('reports the furthest edit step of the current turn, scoped to the games it attached', () => {
-    expect(GAME_EDIT_STEPS).toHaveLength(4);
-    const user = (...ids: string[]) => ({ role: 'user', attachments: ids.map(id => ({ kind: 'game-project', id })) });
-    expect(gameEditProgress([user('copy')])).toEqual({ step: 0, gameIds: ['copy'] });
-    const earlierTurn = [user('copy'), tool('openmotion_game_capture_cover')];
-    expect(gameEditProgress([...earlierTurn, user('copy'), tool('mcp__openmotion__openmotion_game_read_file')])?.step).toBe(0);
-    expect(gameEditProgress([...earlierTurn, user('copy'), tool('openmotion_game_write_files')])?.step).toBe(1);
-    expect(gameEditProgress([user('copy'), tool('openmotion_game_write_files'), tool('openmotion_game_playtest'), tool('openmotion_game_read_file')])?.step).toBe(2);
-    expect(gameEditProgress([user('copy'), tool('openmotion_game_validate'), tool('openmotion_present_artifact')])?.step).toBe(3);
-    // A turn that attached no game (a poster request, plain chat) edits no copy.
-    expect(gameEditProgress([...earlierTurn, { role: 'user', attachments: [{ kind: 'image', id: 'img' }] }])).toBeNull();
-    expect(gameEditProgress([...earlierTurn, { role: 'user' }])).toBeNull();
-    expect(gameEditProgress([])).toBeNull();
   });
 
   it('edits an attached copy in place unless a fresh template remix can run', () => {
@@ -297,7 +286,7 @@ describe('editing a playable remix copy', () => {
   it('asks the Agent to keep the copy playable and verify once when the user asks for changes', () => {
     const text = buildGameHiddenInstructions(game({ remixOf: 'tpl', status: 'ready' }), 'This workspace game g1 is a remix game copied from a complete, playable built-in template.', undefined, { builtInTemplateRemix: true, hasUserPromptText: true, locale: 'en' });
     expect(text).toContain('keep the copy playable while you work (do not set its status to "building"');
-    expect(text).toContain('verify once (openmotion_game_validate and a single openmotion_game_playtest)');
+    expect(text).toContain('verify once (opendesign_verify validate + a single playtest)');
   });
 
   it('keeps Fast Path zero-rebuild on compiled-bundle templates while directing custom edits to replaceAll=true', () => {
@@ -310,14 +299,14 @@ describe('editing a playable remix copy', () => {
     );
     expect(text).toContain('If NO custom modifications are requested, deliver immediately without reading workflow docs');
     expect(text).toContain('editableKind="compiled-bundle"');
-    expect(text).toContain('openmotion_game_write_files(id="cocos-copy", replaceAll=true, files=[...])');
+    expect(text).toContain('opendesign_file_write(action="write", studio="game", projectId="cocos-copy", files=[...], params={replaceAll:true})');
     expect(text).not.toContain('do not rewrite it from scratch');
   });
 
   it('frames Game Studio UI composer selections as neutral non-binding metadata while preserving single-player signal', () => {
     const adPrompt = buildDirectGamePrompt(game({ playableAd: true }), 'Build it');
     expect(adPrompt).toContain('neutral UI metadata, non-binding');
-    expect(adPrompt).toContain('openmotion_game_update_meta');
+    expect(adPrompt).toContain('opendesign_project_write(action="update_meta", studio="game"');
     expect(adPrompt).toContain('references/game-portrait-minigame.md');
     expect(adPrompt).not.toContain('format=playable ad (follow the openmotion-game playable-ad recipe');
     const prefix = formatModePromptPrefix(
@@ -326,6 +315,20 @@ describe('editing a playable remix copy', () => {
       [],
     );
     expect(prefix).toContain('Players: Single player');
-    expect(prefix).toContain('Format hint: Playable ad (UI default, non-binding)');
+    expect(prefix).toContain('Game type: Ad-revenue game (UI default, non-binding)');
+
+    const directive = buildModeHiddenDirective(
+      { id: 'game', label: 'Game', placeholder: '', icon: 'gamepad-line', tone: 'agent' } as any,
+      { ...DEFAULT_MODE_COMPOSER_OPTIONS, gameOrientation: 'portrait', gamePlayableAd: true },
+      [],
+    );
+    expect(directive).toContain('opendesign_catalog(kind="templates", action="search", studio="game")');
+    expect(directive).toContain('action="get"');
+    expect(directive).toMatch(/0 hits/i);
+    expect(directive).toMatch(/paged/i);
+    expect(directive).toMatch(/official localized titles?/i);
+    expect(directive).toMatch(/APK/i);
+    expect(directive).toMatch(/only when multiplayer or paid generation is asked/i);
+    expect(directive).not.toMatch(/Little Prince|Beardie Craft|小王子|胡子大叔/i);
   });
 });
