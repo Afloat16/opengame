@@ -50,7 +50,7 @@ test('metadata accepts valid SVG covers and rejects data-only dimensions without
     const cover = `cover-${i}.svg`;
     await writeFile(path.join(service.root, game.id, cover), svg(examples[i][1]));
     const updated = await service.updateMeta(game.id, { cover });
-    assert.equal(updated.cover, `/api/games/${game.id}/play/${cover}`);
+    assert.equal(updated.cover, `/api/games/${game.id}/play/${cover}?updatedAt=${encodeURIComponent(updated.updatedAt)}`);
   }
   const before = (await service.get(game.id)).cover;
   await writeFile(path.join(service.root, game.id, 'invalid.svg'), svg('data-width="1280" data-height="720"'));

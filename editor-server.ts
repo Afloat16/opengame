@@ -11,6 +11,9 @@ import { pluginRoot } from './hyperframes.ts';
 import { resolveDesignSystemFile } from './packages/design-system/index.js';
 import { isSpaRoutePath } from './shared/spa-routes.ts';
 import { currentProductId, type ProductId } from './shared/product-identity.ts';
+import { detectRequestCountry, injectRuntimeCountry, studioCountryVary } from './shared/runtime-country.ts';
+
+export { detectRequestCountry, injectRuntimeCountry };
 
 const gzipAsync = promisify(gzip);
 const brotliAsync = promisify(brotliCompress);
@@ -31,11 +34,12 @@ const mime: Record<string, string> = {
   '.map': 'application/json',
   '.ttf': 'font/ttf',
   '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
   '.txt': 'text/plain',
   '.md': 'text/plain; charset=utf-8',
 };
 
-const HASHED_ASSET_RE = /^\/editor-assets\/.+-[A-Za-z0-9_-]{6,}\.(?:js|css|woff2?|ttf|svg|png|jpg|webp|json)$/;
+const HASHED_ASSET_RE = /^\/editor-assets\/.+-[A-Za-z0-9_-]{6,}\.(?:js|css|woff2?|ttf|svg|png|jpg|webp|json|wasm)$/;
 const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json', '.txt', '.md']);
 const COMPRESS_MIN_BYTES = 1024;
 const COMPRESSED_MAX_SOURCE_BYTES = 8 * 1024 * 1024;
@@ -95,12 +99,13 @@ export function injectRuntimeProduct(html: string, product: ProductId): string {
   return `${tag}${html}`;
 }
 
-/** Only application bundle and design-system files are exposed, never Studio source or project files. */
+/** Serves the application bundle, design assets and local game preview clips. */
 export async function serveEditorFile(url: URL, res: ServerResponse, req?: IncomingMessage): Promise<boolean> {
   let relative: string;
   const designFile = resolveDesignSystemFile(url.pathname);
   if (isSpaRoutePath(url.pathname)) relative = 'studio/build/index.html';
   else if (designFile) relative = 'packages/design-system/' + designFile;
+  else if (/^\/game-preview-drafts\/[a-z0-9-]+\.mp4$/.test(url.pathname)) relative = 'library/game-previews/' + path.posix.basename(url.pathname);
   else if (url.pathname === '/favicon.svg') relative = 'packages/design-system/brand/favicon.svg';
   else if (/^\/editor-assets\/[a-zA-Z0-9_.-]+$/.test(url.pathname)) relative = 'studio/build' + url.pathname;
   else if (/^\/guide-assets\/viewer\.(js|css)$/.test(url.pathname)) relative = 'studio/build' + url.pathname;
@@ -124,13 +129,15 @@ export async function serveEditorFile(url: URL, res: ServerResponse, req?: Incom
 
     const isStudioIndex = relative === 'studio/build/index.html';
     const runtimeProduct = isStudioIndex ? currentProductId() : undefined;
-    const etag = `W/"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}${runtimeProduct ? `-${runtimeProduct}` : ''}"`;
+    const requestCountry = isStudioIndex ? detectRequestCountry(req) : undefined;
+    const etag = `W/"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}${runtimeProduct ? `-${runtimeProduct}` : ''}${requestCountry ? `-${requestCountry}` : ''}"`;
     const cacheControl = resolveCacheControl(url.pathname, designFile);
+    const varyHeader = isStudioIndex ? studioCountryVary : 'Accept-Encoding';
     const baseHeaders: Record<string, string | number> = {
       'Content-Type': type,
       'Cache-Control': cacheControl,
       ETag: etag,
-      Vary: 'Accept-Encoding',
+      Vary: varyHeader,
       ...(designFile && /\.(?:ttf|woff2?)$/.test(designFile) ? { 'Access-Control-Allow-Origin': '*' } : {}),
     };
 
@@ -140,7 +147,7 @@ export async function serveEditorFile(url: URL, res: ServerResponse, req?: Incom
       res.writeHead(304, {
         'Cache-Control': cacheControl,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: varyHeader,
       });
       res.end();
       return true;
@@ -148,8 +155,11 @@ export async function serveEditorFile(url: URL, res: ServerResponse, req?: Incom
 
     const loadPayload = async (): Promise<Buffer> => {
       const raw = await readFile(fullPath);
-      if (!runtimeProduct) return raw;
-      return Buffer.from(injectRuntimeProduct(raw.toString('utf8'), runtimeProduct), 'utf8');
+      if (!runtimeProduct && !requestCountry) return raw;
+      let html = raw.toString('utf8');
+      if (runtimeProduct) html = injectRuntimeProduct(html, runtimeProduct);
+      if (requestCountry) html = injectRuntimeCountry(html, requestCountry);
+      return Buffer.from(html, 'utf8');
     };
 
     const encoding =

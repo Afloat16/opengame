@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { sha256Canonical } from '../shared/idempotency-key.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -5,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { atomicJson, jsonFile } from '../phase1-versions.ts';
 import { withProcessLock } from '../shared/process-lock.ts';
+import { currentProductId, type ProductId } from '../shared/product-identity.ts';
 import type { AccountSummary } from '../shared/provider-directory.ts';
 import type {
   WebPublicationRecord,
@@ -12,12 +15,14 @@ import type {
   WebPublishFreshness,
   WebPublishListResponse,
   WebPublishMode,
+  WebPublishStats,
   WebPublishStatusResponse,
   WebPublishTarget,
   WebPublishTargetKind,
 } from '../shared/web-publish.ts';
 import { OpenDesignAccount, type OpenDesignWorkspaceInfo } from './account.ts';
 import { buildPublishBundle, stagePublishFiles, type PublishBundle } from './web-publish-bundle.ts';
+import { runtimeEnv } from '../shared/runtime-env.ts';
 
 type ShareReservation = {
   slug: string;
@@ -58,17 +63,24 @@ type LegacyCloudShareFile = {
 };
 
 export interface WebPublishAccountClient {
+  readLocalSessionState?(): Promise<{ identity?: string; signedIn: boolean }>;
   isSignedIn(): Promise<boolean>;
-  listWorkspaces(): Promise<OpenDesignWorkspaceInfo[]>;
+  listWorkspaces(signal?: AbortSignal, expectedIdentity?: string): Promise<OpenDesignWorkspaceInfo[]>;
   runWithEnv(
     args: string[],
     extraEnv?: Record<string, string>,
-    options?: { signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number; expectedIdentity?: string },
   ): Promise<string>;
   summary?: (refresh?: boolean) => Promise<AccountSummary>;
 }
 
+function publicationDigest(publication: WebPublicationRecord | undefined) {
+  return sha256Canonical(publication ? [publication.cloudProjectId, publication.workspaceId, publication.slug, publication.versionId, publication.status, publication.version] : null);
+}
+
+export type PublishAuthorization = { identity: string; publicationDigest: string; contentFingerprint?: string };
 type PublishOptions = {
+  authorization?: PublishAuthorization;
   filePath?: string;
   workspaceId?: string;
   mode?: WebPublishMode;
@@ -157,21 +169,83 @@ export function verifiedShareUrl(rawUrl: unknown, projectId: string, slug: strin
 
 /**
  * Game shares are meant to be played, not reviewed: with `kind=game` the cloud
- * share viewer hides its comments UI and shows the "Made with OpenMotion" bar
- * with one-click Remix. Other target kinds keep the default review viewer.
+ * share viewer hides its comments UI and shows the product bar with one-click
+ * Remix. Under OpenGame, also attach `product=opengame` and
+ * `od_entry_source=opengame_share_play` for share-to-play attribution without
+ * altering OpenMotion share URLs.
  */
 export const SHARE_VIEWER_KIND_PARAM = 'kind';
 export const SHARE_VIEWER_GAME_KIND = 'game';
+export const SHARE_VIEWER_PRODUCT_PARAM = 'product';
+export const SHARE_VIEWER_ENTRY_SOURCE_PARAM = 'od_entry_source';
+export const SHARE_VIEWER_OPENGAME_ENTRY_SOURCE = 'opengame_share_play';
 
-export function shareViewerUrlForTarget(kind: WebPublishTargetKind, url: string | null): string | null {
+export function shareViewerUrlForTarget(
+  kind: WebPublishTargetKind,
+  url: string | null,
+  product: ProductId = currentProductId(),
+): string | null {
   if (!url || kind !== 'game') return url;
   try {
     const parsed = new URL(url);
     parsed.searchParams.set(SHARE_VIEWER_KIND_PARAM, SHARE_VIEWER_GAME_KIND);
+    if (product === 'opengame') {
+      parsed.searchParams.set(SHARE_VIEWER_PRODUCT_PARAM, 'opengame');
+      parsed.searchParams.set(SHARE_VIEWER_ENTRY_SOURCE_PARAM, SHARE_VIEWER_OPENGAME_ENTRY_SOURCE);
+    }
     return parsed.toString();
   } catch {
     return url;
   }
+}
+
+export function parseShareStatsFromRecord(raw: unknown): WebPublishStats | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const nonNegInt = (val: unknown): number | null =>
+    typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : null;
+  const nullableNonNegInt = (val: unknown): number | null | undefined => {
+    if (val === null || val === undefined) return null;
+    return nonNegInt(val) ?? undefined;
+  };
+  const plays = nonNegInt(obj.plays);
+  const uniquePlayers = nonNegInt(obj.uniquePlayers);
+  const last7dPlays = nonNegInt(obj.last7dPlays);
+  const last7dUniquePlayers = nonNegInt(obj.last7dUniquePlayers);
+  const errorCount = nonNegInt(obj.errorCount);
+  const avgDurationSec = nullableNonNegInt(obj.avgDurationSec);
+  const lastPlayedAt = nullableNonNegInt(obj.lastPlayedAt);
+  const updatedAt = nullableNonNegInt(obj.updatedAt);
+  const mobileRatio =
+    obj.mobileRatio === null || obj.mobileRatio === undefined
+      ? null
+      : typeof obj.mobileRatio === 'number' && Number.isFinite(obj.mobileRatio) && obj.mobileRatio >= 0 && obj.mobileRatio <= 1
+        ? obj.mobileRatio
+        : undefined;
+  if (
+    plays === null
+    || uniquePlayers === null
+    || last7dPlays === null
+    || last7dUniquePlayers === null
+    || errorCount === null
+    || avgDurationSec === undefined
+    || mobileRatio === undefined
+    || lastPlayedAt === undefined
+    || updatedAt === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    plays,
+    uniquePlayers,
+    last7dPlays,
+    last7dUniquePlayers,
+    avgDurationSec,
+    mobileRatio,
+    errorCount,
+    lastPlayedAt,
+    updatedAt,
+  };
 }
 
 export function parseShareLinkFromRecord(
@@ -188,7 +262,7 @@ export function parseShareLinkFromRecord(
     const verified = verifiedShareUrl(candidate, projectId, slug);
     if (verified) return verified;
   }
-  const overrideOrigin = (env.OD_SHARE_VIEWER_URL || env.OM_CLOUD_SHARE_VIEWER_ORIGIN)?.trim();
+  const overrideOrigin = (env.OD_SHARE_VIEWER_URL || runtimeEnv.with(env).raw('cloudShareViewerOrigin'))?.trim();
   if (overrideOrigin && overrideOrigin.toLowerCase().startsWith('https://')) {
     try {
       const originUrl = new URL(overrideOrigin);
@@ -227,10 +301,12 @@ function normalizeStoredRecord(
   record: Partial<WebPublicationRecord>,
   fallbackKind: WebPublishTargetKind,
   fallbackId: string,
+  fallbackFilePath?: string,
 ): WebPublicationRecord {
   const targetKind = record.targetKind ?? fallbackKind;
   const targetId = record.targetId ?? record.projectId ?? fallbackId;
   const cloudProjectId = record.cloudProjectId ?? cloudProjectIdFor(targetKind, targetId);
+  const filePath = record.filePath ?? record.entryPath ?? fallbackFilePath ?? 'index.html';
   return {
     ...(record as WebPublicationRecord),
     schemaVersion: 1,
@@ -238,6 +314,8 @@ function normalizeStoredRecord(
     targetId,
     cloudProjectId,
     projectId: record.projectId ?? targetId,
+    filePath,
+    entryPath: record.entryPath ?? filePath,
   };
 }
 
@@ -303,6 +381,123 @@ function fromLegacyCloudShareRecord(raw: LegacyCloudShareFile): StoredPublishFil
   };
 }
 
+function webPublishStoreRoot(dataDirectory: string): string {
+  return path.join(path.resolve(dataDirectory), 'web-publications');
+}
+
+function stateFilePath(dataDirectory: string, kind: WebPublishTargetKind, targetId: string): string {
+  return path.join(webPublishStoreRoot(dataDirectory), `${storageKey(kind, targetId)}.json`);
+}
+
+function legacyDesignStateFilePath(dataDirectory: string, targetId: string): string {
+  return path.join(path.resolve(dataDirectory), 'design-projects', 'deployments', `${targetId}.json`);
+}
+
+function legacyCloudShareFilePath(dataDirectory: string, kind: WebPublishTargetKind, targetId: string): string | null {
+  if (kind !== 'game' && kind !== 'design') return null;
+  const legacyKind = kind === 'game' ? 'game-project' : 'design-project';
+  const safeKey = Buffer.from(`${legacyKind}:${targetId}`, 'utf8').toString('base64url');
+  return path.join(path.resolve(dataDirectory), 'cloud-shares', `${legacyKind}__${safeKey}.json`);
+}
+
+function parseStoredPublishFile(
+  raw: Partial<StoredPublishFile>,
+  kind: WebPublishTargetKind,
+  targetId: string,
+): StoredPublishFile {
+  const mapSource =
+    raw.publications && typeof raw.publications === 'object'
+      ? raw.publications
+      : raw.deployments && typeof raw.deployments === 'object'
+        ? raw.deployments
+        : {};
+  const publications: Record<string, WebPublicationRecord> = {};
+  for (const [entryKey, item] of Object.entries(mapSource)) {
+    if (item && typeof item === 'object') {
+      publications[entryKey] = normalizeStoredRecord(item, kind, targetId, entryKey);
+    }
+  }
+  return {
+    schemaVersion: 1,
+    reservations: raw.reservations && typeof raw.reservations === 'object' ? { ...raw.reservations } : {},
+    publications,
+  };
+}
+
+async function readStoredPublishState(
+  dataDirectory: string,
+  kind: WebPublishTargetKind,
+  targetId: string,
+): Promise<StoredPublishFile> {
+  const primary = stateFilePath(dataDirectory, kind, targetId);
+  if (!existsSync(primary)) {
+    if (kind === 'design') {
+      const legacyDesign = legacyDesignStateFilePath(dataDirectory, targetId);
+      if (existsSync(legacyDesign)) {
+        const raw = await jsonFile<Partial<StoredPublishFile>>(legacyDesign, {});
+        return parseStoredPublishFile(raw, kind, targetId);
+      }
+    }
+    const legacyCloud = legacyCloudShareFilePath(dataDirectory, kind, targetId);
+    if (legacyCloud && existsSync(legacyCloud)) {
+      const raw = await jsonFile<LegacyCloudShareFile>(legacyCloud, {});
+      return fromLegacyCloudShareRecord(raw) ?? { schemaVersion: 1, reservations: {}, publications: {} };
+    }
+  }
+  const raw = await jsonFile<Partial<StoredPublishFile>>(primary, {});
+  return parseStoredPublishFile(raw, kind, targetId);
+}
+
+/**
+ * Pick the active publication record for a target entry using the exact
+ * precedence rules exposed by `WebPublishService.status()`.
+ */
+export function selectActivePublication(
+  publicationsMap: Record<string, WebPublicationRecord>,
+  targetEntry: string,
+): { active: WebPublicationRecord | null; publications: WebPublicationRecord[] } {
+  const publications = Object.values(publicationsMap).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  const active =
+    publications.find(item => item.filePath === targetEntry && item.status === 'published')
+    ?? publications.find(item => item.status === 'published')
+    ?? publications.find(item => item.filePath === targetEntry)
+    ?? null;
+  return { active, publications };
+}
+
+/**
+ * Read cached play-count summary from the local web-publish store using the
+ * same storage key, legacy fallback, and entry-selection rules as
+ * `WebPublishService.status()`.
+ */
+export async function readCachedWebPublishShareStats(
+  dataDirectory: string,
+  kind: WebPublishTargetKind,
+  targetId: string,
+  entryPath = 'index.html',
+): Promise<{ status: 'published' | 'stopped'; plays: number; uniquePlayers: number } | undefined> {
+  let targetEntry: string;
+  try {
+    targetEntry = normalizeEntryPath(entryPath, 'index.html');
+  } catch {
+    targetEntry = 'index.html';
+  }
+  const state = await readStoredPublishState(dataDirectory, kind, targetId).catch(
+    (): StoredPublishFile => ({ schemaVersion: 1, reservations: {}, publications: {} }),
+  );
+  const { active } = selectActivePublication(state.publications, targetEntry);
+  if (!active || (active.status !== 'published' && active.status !== 'stopped')) {
+    return undefined;
+  }
+  const plays = typeof active.stats?.plays === 'number' && Number.isSafeInteger(active.stats.plays) && active.stats.plays >= 0
+    ? active.stats.plays
+    : 0;
+  const uniquePlayers = typeof active.stats?.uniquePlayers === 'number' && Number.isSafeInteger(active.stats.uniquePlayers) && active.stats.uniquePlayers >= 0
+    ? active.stats.uniquePlayers
+    : 0;
+  return { status: active.status, plays, uniquePlayers };
+}
+
 export class WebPublishService {
   readonly dataDirectory: string;
   readonly storeRoot: string;
@@ -310,10 +505,11 @@ export class WebPublishService {
   readonly legacyCloudShareRoot: string;
   private _account: WebPublishAccountClient;
   private hasExplicitAccount: boolean;
+  private readonly approvedAccount = new AsyncLocalStorage<string>();
 
   constructor(dataDirectory: string, account?: WebPublishAccountClient) {
     this.dataDirectory = path.resolve(dataDirectory);
-    this.storeRoot = path.join(this.dataDirectory, 'web-publications');
+    this.storeRoot = webPublishStoreRoot(this.dataDirectory);
     this.legacyDesignRoot = path.join(this.dataDirectory, 'design-projects', 'deployments');
     this.legacyCloudShareRoot = path.join(this.dataDirectory, 'cloud-shares');
     this.hasExplicitAccount = Boolean(account);
@@ -332,18 +528,16 @@ export class WebPublishService {
   }
 
   private stateFile(kind: WebPublishTargetKind, targetId: string): string {
-    return path.join(this.storeRoot, `${storageKey(kind, targetId)}.json`);
+    return stateFilePath(this.dataDirectory, kind, targetId);
   }
 
-  private legacyStateFile(targetId: string): string {
-    return path.join(this.legacyDesignRoot, `${targetId}.json`);
-  }
-
-  private legacyCloudShareFile(kind: WebPublishTargetKind, targetId: string): string | null {
-    if (kind !== 'game' && kind !== 'design') return null;
-    const legacyKind = kind === 'game' ? 'game-project' : 'design-project';
-    const safeKey = Buffer.from(`${legacyKind}:${targetId}`, 'utf8').toString('base64url');
-    return path.join(this.legacyCloudShareRoot, `${legacyKind}__${safeKey}.json`);
+  private shouldInjectWebSdk(
+    target: Pick<WebPublishTarget, 'kind'> & Partial<Pick<WebPublishTarget, 'sourcePath' | 'virtualEntryHtml'>>,
+  ): boolean {
+    if (target.kind !== 'game' || target.virtualEntryHtml !== undefined) return false;
+    if (!target.sourcePath) return false;
+    const wrapperRoot = `${path.join(this.dataDirectory, 'web-publish-cache', 'games')}${path.sep}`;
+    return !path.resolve(target.sourcePath).startsWith(wrapperRoot);
   }
 
   private lockFile(kind: WebPublishTargetKind, targetId: string): string {
@@ -365,44 +559,7 @@ export class WebPublishService {
   }
 
   private async readStoredState(kind: WebPublishTargetKind, targetId: string): Promise<StoredPublishFile> {
-    const primary = this.stateFile(kind, targetId);
-    if (!existsSync(primary)) {
-      if (kind === 'design' && existsSync(this.legacyStateFile(targetId))) {
-        const raw = await jsonFile<Partial<StoredPublishFile>>(this.legacyStateFile(targetId), {});
-        return this.parseStoredPublishFile(raw, kind, targetId);
-      }
-      const legacyCloud = this.legacyCloudShareFile(kind, targetId);
-      if (legacyCloud && existsSync(legacyCloud)) {
-        const raw = await jsonFile<LegacyCloudShareFile>(legacyCloud, {});
-        return fromLegacyCloudShareRecord(raw) ?? { schemaVersion: 1, reservations: {}, publications: {} };
-      }
-    }
-    const raw = await jsonFile<Partial<StoredPublishFile>>(primary, {});
-    return this.parseStoredPublishFile(raw, kind, targetId);
-  }
-
-  private parseStoredPublishFile(
-    raw: Partial<StoredPublishFile>,
-    kind: WebPublishTargetKind,
-    targetId: string,
-  ): StoredPublishFile {
-    const mapSource =
-      raw.publications && typeof raw.publications === 'object'
-        ? raw.publications
-        : raw.deployments && typeof raw.deployments === 'object'
-          ? raw.deployments
-          : {};
-    const publications: Record<string, WebPublicationRecord> = {};
-    for (const [entryKey, item] of Object.entries(mapSource)) {
-      if (item && typeof item === 'object') {
-        publications[entryKey] = normalizeStoredRecord(item, kind, targetId);
-      }
-    }
-    return {
-      schemaVersion: 1,
-      reservations: raw.reservations && typeof raw.reservations === 'object' ? { ...raw.reservations } : {},
-      publications,
-    };
+    return readStoredPublishState(this.dataDirectory, kind, targetId);
   }
 
   private async saveState(kind: WebPublishTargetKind, targetId: string, state: StoredPublishFile): Promise<void> {
@@ -414,17 +571,29 @@ export class WebPublishService {
     });
   }
 
+  private async verifyApprovedAccount() {
+    const expectedIdentity = this.approvedAccount.getStore();
+    if (expectedIdentity) {
+      const session = await this.account.readLocalSessionState?.();
+      if (!session?.signedIn || session.identity !== expectedIdentity) {
+        throw Object.assign(new Error('The approved OpenDesign account changed. Request a new approval.'), { code: 'PUBLISH_ACCOUNT_CHANGED', applied: false });
+      }
+    }
+    return expectedIdentity;
+  }
+
   private async runVelaJson(
     args: string[],
     workspaceId: string,
   ): Promise<Record<string, unknown>> {
+    const expectedIdentity = await this.verifyApprovedAccount();
     const stdout = await this.account.runWithEnv(
       args,
       {
         VELA_INVOCATION_SOURCE: 'open-design',
         ...(workspaceId ? { VELA_WORKSPACE_ID: workspaceId } : {}),
       },
-      { timeoutMs: 120_000 },
+      { timeoutMs: 120_000, expectedIdentity },
     );
     let parsed: unknown;
     try {
@@ -525,6 +694,7 @@ export class WebPublishService {
 
     let failure: unknown;
     try {
+      const expectedIdentity = await this.verifyApprovedAccount();
       await this.account.runWithEnv(
         [
           'team-projects',
@@ -539,7 +709,7 @@ export class WebPublishService {
           VELA_INVOCATION_SOURCE: 'open-design',
           VELA_WORKSPACE_ID: params.workspaceId,
         },
-        { timeoutMs: 60_000 },
+        { timeoutMs: 60_000, expectedIdentity },
       );
     } catch (error) {
       failure = error;
@@ -570,46 +740,58 @@ export class WebPublishService {
       ? normalizeEntryPath(options.filePath, target.entryPath)
       : normalizeEntryPath(target.entryPath, 'index.html');
     const defaultCloudProjectId = cloudProjectIdFor(target.kind, target.id);
+    const { active: initialActive } = selectActivePublication(state.publications, targetEntry);
 
-    if (options.refresh && accountSignedIn) {
-      const current = state.publications[targetEntry];
-      if (current) {
-        try {
-          const remoteProjectId = current.cloudProjectId || defaultCloudProjectId;
-          const remote = await this.runVelaJson(
-            ['share', 'status', current.slug, '--project-id', remoteProjectId, '--json'],
-            current.workspaceId,
+    let refreshFailed = false;
+    let refreshError: string | undefined;
+
+    if (options.refresh && accountSignedIn && initialActive) {
+      const currentEntryKey =
+        Object.entries(state.publications).find(
+          ([key, item]) => item === initialActive || (key === initialActive.filePath && item.slug === initialActive.slug),
+        )?.[0] ?? initialActive.filePath;
+      try {
+        const remoteProjectId = initialActive.cloudProjectId || defaultCloudProjectId;
+        const remote = await this.runVelaJson(
+          ['share', 'status', initialActive.slug, '--project-id', remoteProjectId, '--json'],
+          initialActive.workspaceId,
+        );
+        if (remote.status === 'active' || remote.status === 'stopped') {
+          const nextStatus = remote.status === 'stopped' ? 'stopped' : 'published';
+          const refreshedUrl = shareViewerUrlForTarget(
+            target.kind,
+            parseShareLinkFromRecord(remote, remoteProjectId, initialActive.slug) ?? initialActive.url,
           );
-          if (remote.status === 'active' || remote.status === 'stopped') {
-            const nextStatus = remote.status === 'stopped' ? 'stopped' : 'published';
-            const refreshedUrl = shareViewerUrlForTarget(
-              target.kind,
-              parseShareLinkFromRecord(remote, remoteProjectId, current.slug) ?? current.url,
-            );
-            await withProcessLock(this.lockFile(target.kind, target.id), async () => {
-              const latest = await this.readState(target.kind, target.id);
-              const entry = latest.publications[targetEntry];
-              if (entry && entry.slug === current.slug) {
-                entry.status = nextStatus;
-                entry.url = refreshedUrl;
-                entry.updatedAt = Date.now();
-                await this.saveState(target.kind, target.id, latest);
+          const refreshedStats = parseShareStatsFromRecord(remote.stats);
+          await withProcessLock(this.lockFile(target.kind, target.id), async () => {
+            const latest = await this.readState(target.kind, target.id);
+            const entry = latest.publications[currentEntryKey] ?? latest.publications[initialActive.filePath];
+            if (entry && entry.slug === initialActive.slug) {
+              entry.status = nextStatus;
+              entry.url = refreshedUrl;
+              if (refreshedStats) {
+                entry.stats = refreshedStats;
+                entry.statsFetchedAt = Date.now();
               }
-            });
-          }
-        } catch {
-          // Non-fatal: preserve locally persisted status if live refresh fails.
+              entry.updatedAt = Date.now();
+              await this.saveState(target.kind, target.id, latest);
+            }
+          });
+        } else {
+          refreshFailed = true;
+          refreshError = 'Unexpected cloud share status response';
         }
+      } catch (err) {
+        // Non-fatal: preserve locally persisted status while flagging that live refresh failed.
+        refreshFailed = true;
+        refreshError = err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Could not refresh live share status';
       }
     }
 
     const updated = await this.readState(target.kind, target.id);
-    const publications = Object.values(updated.publications).sort((a, b) => b.updatedAt - a.updatedAt);
-    const active =
-      publications.find(item => item.filePath === targetEntry && item.status === 'published')
-      ?? publications.find(item => item.status === 'published')
-      ?? publications.find(item => item.filePath === targetEntry)
-      ?? null;
+    const { active, publications } = selectActivePublication(updated.publications, targetEntry);
 
     let bundle: PublishBundle | null = null;
     if (target.sourcePath || target.virtualEntryHtml !== undefined) {
@@ -619,6 +801,7 @@ export class WebPublishService {
         targetId: target.id,
         sourcePath: target.sourcePath ?? '',
         entryPath: targetEntry,
+        injectWebSdk: this.shouldInjectWebSdk(target),
         ...(target.virtualEntryHtml !== undefined ? { virtualEntryHtml: target.virtualEntryHtml } : {}),
       }).catch(() => null);
     }
@@ -643,6 +826,9 @@ export class WebPublishService {
       fileCount: bundle?.fileCount ?? active?.fileCount ?? 0,
       totalBytes: bundle?.totalBytes ?? active?.totalBytes ?? 0,
       bundledAssetCount: bundle?.bundledAssetCount ?? active?.bundledAssetCount ?? 0,
+      ...((bundle?.optimization ?? active?.optimization)
+        ? { optimization: bundle?.optimization ?? active?.optimization }
+        : {}),
       ...(target.multiplayer !== undefined
         ? { multiplayer: target.multiplayer }
         : active?.multiplayer !== undefined
@@ -651,14 +837,32 @@ export class WebPublishService {
       publications,
       deployments: publications,
       active,
+      ...(refreshFailed ? { refreshFailed: true, ...(refreshError ? { refreshError } : {}) } : {}),
     };
+  }
+
+  private publishBundle(target: WebPublishTarget, filePath: string) {
+    return buildPublishBundle({
+      dataDirectory: this.dataDirectory,
+      kind: target.kind,
+      targetId: target.id,
+      sourcePath: target.sourcePath,
+      entryPath: filePath,
+      injectWebSdk: this.shouldInjectWebSdk(target),
+      ...(target.virtualEntryHtml !== undefined ? { virtualEntryHtml: target.virtualEntryHtml } : {}),
+    });
+  }
+
+  async publishSelection(target: WebPublishTarget, filePath?: string) {
+    const selection = await this.publicationSelection(target, filePath);
+    const bundle = await this.publishBundle(target, selection.filePath);
+    return { ...selection, contentFingerprint: bundle.contentFingerprint };
   }
 
   async publish(target: WebPublishTarget, options: PublishOptions = {}) {
     const filePath = normalizeEntryPath(options.filePath, target.entryPath || 'index.html');
-    return withProcessLock(this.operationLock(target, filePath), () =>
-      this.publishEntry(target, filePath, options),
-    );
+    const run = () => withProcessLock(this.operationLock(target, filePath), () => this.publishEntry(target, filePath, options));
+    return options.authorization ? this.approvedAccount.run(options.authorization.identity, run) : run();
   }
 
   private async publishEntry(target: WebPublishTarget, filePath: string, options: PublishOptions): Promise<{
@@ -668,14 +872,16 @@ export class WebPublishService {
     updated: boolean;
   }> {
     const mode: WebPublishMode = options.mode ?? 'publish';
-    const displayName = (options.name || target.title || filePath).trim().slice(0, 120) || 'OpenMotion Web';
-
-    const workspaces = await this.account.listWorkspaces();
-    const workspace = selectTargetWorkspace(workspaces, options.workspaceId);
+    if (!['publish', 'resume', 'new_link'].includes(mode)) throw new Error('INVALID_ARGUMENT: Unknown publish mode');
+    const defaultBrandName = currentProductId() === 'opengame' ? 'OpenGame Web' : 'OpenMotion Web';
+    const displayName = (options.name || target.title || filePath).trim().slice(0, 120) || defaultBrandName;
 
     const existingState = await this.readState(target.kind, target.id);
     const existingPublication = existingState.publications[filePath];
 
+    if (options.authorization && options.authorization.publicationDigest !== publicationDigest(existingPublication)) {
+      throw new Error('DEPLOY_CONFLICT: The public link changed. Request a new approval.');
+    }
     if (existingPublication?.status === 'stopped' && mode === 'publish') {
       throw new Error(
         'SHARE_STOPPED_RESUME_REQUIRED: Existing share link is stopped. Pass deployMode="resume" to reopen it or deployMode="new_link" to create a new link.',
@@ -683,14 +889,13 @@ export class WebPublishService {
     }
 
     const existingProjectId = existingPublication?.cloudProjectId || cloudProjectIdFor(target.kind, target.id);
-
-    const bundle = await buildPublishBundle({
-      dataDirectory: this.dataDirectory,
-      kind: target.kind,
-      targetId: target.id,
-      sourcePath: target.sourcePath,
-      entryPath: filePath,
-    });
+    const bundle = await this.publishBundle(target, filePath);
+    if (options.authorization && options.authorization.contentFingerprint !== bundle.contentFingerprint) {
+      throw new Error('DEPLOY_CONFLICT: The project content changed. Request a new approval.');
+    }
+    const expectedIdentity = await this.verifyApprovedAccount();
+    const workspaces = await this.account.listWorkspaces(undefined, expectedIdentity);
+    const workspace = selectTargetWorkspace(workspaces, options.workspaceId);
 
     const contentMatches =
       existingPublication?.contentFingerprint
@@ -734,6 +939,7 @@ export class WebPublishService {
         fileCount: bundle.fileCount,
         totalBytes: bundle.totalBytes,
         bundledAssetCount: bundle.bundledAssetCount,
+        ...(bundle.optimization ? { optimization: bundle.optimization } : {}),
         contentFingerprint: bundle.contentFingerprint,
         ...(target.multiplayer !== undefined ? { multiplayer: target.multiplayer } : {}),
         updatedAt: Date.now(),
@@ -836,6 +1042,7 @@ export class WebPublishService {
           '--metadata-json',
           JSON.stringify({
             source: 'open-design',
+            product: currentProductId(),
             projectId: cloudProjectId,
             targetKind: target.kind,
             targetId: target.id,
@@ -934,6 +1141,7 @@ export class WebPublishService {
         await this.stopPublication(existingPublication, existingProjectId);
       }
 
+      const wasExisting = Boolean(existingPublication && existingPublication.slug === reservation.slug);
       const record: WebPublicationRecord = {
         schemaVersion: 1,
         targetKind: target.kind,
@@ -959,12 +1167,15 @@ export class WebPublishService {
         fileCount: bundle.fileCount,
         totalBytes: bundle.totalBytes,
         bundledAssetCount: bundle.bundledAssetCount,
+        ...(bundle.optimization ? { optimization: bundle.optimization } : {}),
         contentFingerprint: bundle.contentFingerprint,
         ...(target.multiplayer !== undefined ? { multiplayer: target.multiplayer } : {}),
         sourceRevision: target.sourceRevision,
+        ...(wasExisting && existingPublication?.stats ? { stats: existingPublication.stats } : {}),
+        ...(wasExisting && existingPublication?.statsFetchedAt !== undefined
+          ? { statsFetchedAt: existingPublication.statsFetchedAt }
+          : {}),
       };
-
-      const wasExisting = Boolean(existingPublication && existingPublication.slug === reservation.slug);
       await withProcessLock(this.lockFile(target.kind, target.id), async () => {
         const latest = await this.readState(target.kind, target.id);
         latest.publications[filePath] = record;
@@ -993,12 +1204,32 @@ export class WebPublishService {
     return chosen?.filePath || chosen?.entryPath;
   }
 
+  async publicationSelection(target: Pick<WebPublishTarget, 'kind' | 'id' | 'entryPath'>, filePath?: string) {
+    const entry = normalizeEntryPath(filePath, target.entryPath || 'index.html');
+    const publication = (await this.readState(target.kind, target.id)).publications[entry];
+    return {
+      filePath: entry,
+      publication: publication?.url ?? undefined,
+      digest: publicationDigest(publication),
+    };
+  }
+
   async unpublish(
     target: Pick<WebPublishTarget, 'kind' | 'id' | 'entryPath'>,
-    options: { filePath?: string } = {},
+    options: { filePath?: string; authorization?: PublishAuthorization } = {},
   ): Promise<{ publication: WebPublicationRecord; deployment: WebPublicationRecord }> {
     const filePath = normalizeEntryPath(options.filePath, target.entryPath || 'index.html');
-    return withProcessLock(this.operationLock(target, filePath), () => this.unpublishEntry(target, filePath));
+    const run = () => withProcessLock(this.operationLock(target, filePath), async () => {
+      if (options.authorization) {
+        const selection = await this.publicationSelection(target, filePath);
+        if (selection.digest !== options.authorization.publicationDigest) {
+          throw new Error('DEPLOY_CONFLICT: The public link changed. Request a new approval.');
+        }
+        await this.verifyApprovedAccount();
+      }
+      return this.unpublishEntry(target, filePath);
+    });
+    return options.authorization ? this.approvedAccount.run(options.authorization.identity, run) : run();
   }
 
   private async stopPublication(current: WebPublicationRecord, cloudProjectId: string) {

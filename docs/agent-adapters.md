@@ -4,7 +4,7 @@
 
 Codex、Claude Code、DeepSeek Harness（DSH）与 WorkBuddy 从同一份已安装的 OpenMotion 运行时生成薄适配器。适配器包含宿主清单、连接配置、制作 Skills、AGENTS.md、CLAUDE.md 和产品文档，不包含服务源码、node_modules、Node、浏览器、FFmpeg、用户工程或账号凭据。
 
-各宿主分别启动 stdio MCP 进程，业务能力仍由同一份 `mcp.ts`、会话/工程、Model Gateway、Hyperframes 编辑器和渲染器提供。它们可以使用相同或不同的 `MOTION_DATA_DIR`；共用代码不代表共用一个 MCP 进程。macOS 同一数据目录的连接现在复用完整编辑器后台，各自保留工程绑定，Studio 仍只有一个活动工程；协议、版本或代码不兼容时拒绝复用，见 [共享编辑器](shared-editor.md)。Windows / Linux 保留原预览服务复用。Agent 仍需按最新工具契约读取会话、选择产物和校验 revision。
+各宿主分别启动 stdio MCP 进程，业务能力仍由同一份 `mcp.ts`、会话/工程、Model Gateway、Hyperframes 编辑器和渲染器提供。它们可以使用相同或不同的 `APP_DATA_DIR`；共用代码不代表共用一个 MCP 进程。macOS 同一数据目录的连接现在复用完整编辑器后台，各自保留工程绑定，Studio 仍只有一个活动工程；协议、版本或代码不兼容时拒绝复用，见 [共享编辑器](shared-editor.md)。Windows / Linux 保留原预览服务复用。Agent 仍需按最新工具契约读取会话、选择产物和校验 revision。
 
 新安装使用[源码安装指南](install.md)。Codex 运行源码自动安装脚本；其他宿主连接同一源码运行时并按下文生成适配器。生成配置与自动注册是不同操作。
 
@@ -31,10 +31,13 @@ Codex、Claude Code、DeepSeek Harness（DSH）与 WorkBuddy 从同一份已安�
 
 ```sh
 npx skills add ./skills --list
+# 推荐（OpenDesign Kernel v2 默认）：仅安装唯一顶层 opendesign Skill
+npx skills add ./skills --skill opendesign
+# 兼容旧版 39 工具（OPENDESIGN_MCP_KERNEL=legacy）：按需选择四个分域 Skill
 npx skills add ./skills --skill openmotion-video openmotion-game openmotion-design openmotion-media
 ```
 
-显式选择四个对称域 Skill（五条视频工作流统一通过 `openmotion-video/workflows/` 按需进入），保留同级目录结构。选择目标宿主后按 CLI 提示安装，不使用 `--all` 扩大安装范围。Skills CLI 有自己的 Node 要求；README 使用 CI 固定的 Node 26.11.1。
+安装器托管的宿主（Codex / Claude Code / WorkBuddy / DeepSeek Harness / 通用 Agent）现已默认注册 `opendesign` MCP（15 个 `opendesign_*` 工具）并只安装唯一顶层 `opendesign` Skill（4 个域手册收口在内部 `references/` 下）；老版本升级会自动迁移并清理托管的旧 `openmotion` MCP 与旧 `openmotion-*` / `openmotion-workflows` Skill。选择目标宿主后按 CLI 提示安装，不使用 `--all` 扩大安装范围。Skills CLI 有自己的 Node 要求；README 使用 CI 固定的 Node 26.11.1。
 
 此路径仅复制制作指引及 Skill 内参考，不安装运行时、浏览器或媒体工具，也不注册 MCP。需另按下文连接已安装应用，保留源码 checkout 的共享文档，并按运行时返回的路径读取固定引擎指南。完整安装与配置保护使用[源码安装指南](install.md)。本机验证的发现/文件安装不代表宿主模型已完成创作。
 

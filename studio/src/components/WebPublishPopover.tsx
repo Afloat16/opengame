@@ -1,6 +1,8 @@
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import qrcode from 'qrcode-generator';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { currentProductId } from '../../../shared/product-identity';
 import type { AccountSummary } from '../../../shared/provider-directory';
 import type {
   WebPublicationRecord,
@@ -8,14 +10,22 @@ import type {
   WebPublishStatusResponse,
   WebPublishTargetKind,
 } from '../../../shared/web-publish';
-import { useI18n } from '../i18n/I18n';
+import { useI18n, type Translate } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
-import { useAccountSummary } from '../motion/AccountSettings';
+import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
+import { useCloudDisklessMode } from '../utils/cloudRuntime';
+import { buildLoginUrl, useAccountSummary } from '../motion/AccountSettings';
 import { gatewayRequest } from '../motion/gatewayClient';
 import { notifyProvidersChanged } from '../motion/useProviderDirectory';
+import { publishAccountAttribution } from '../motion/pageTracking';
 import { newTrackingId, send } from '../motion/reporting';
+import { normalizeHookId, sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
+import { trackV2ElementClicked, trackV2ElementViewed } from '../motion/trackingV2';
+import { resolveRemixOutputRevision, useCopySyncedVersion } from '../motion/game/gameSkins';
 import { Popover } from './ui/Popover';
-import { WebPublishApiError, webPublishClient } from './webPublishClient';
+import { supportsHostedWebPublish, WebPublishApiError, webPublishClient, webPublishErrorKind, type WebPublishErrorKind } from './webPublishClient';
+import { WebPublishStatsStrip } from './WebPublishStatsStrip';
+import { normalizeWebPublishStats } from './webPublishStats';
 import './webPublishPopover.css';
 
 export interface WebPublishPopoverProps {
@@ -26,12 +36,17 @@ export interface WebPublishPopoverProps {
   embedUrl?: string;
   title?: string;
   revisionKey?: string;
+  revision?: string;
+  /** Freeze the explicitly pinned historical revision even if the game has a newer HEAD. */
+  pinRevision?: boolean;
   compact?: boolean;
   lazy?: boolean;
   disabled?: boolean;
   triggerLabel?: string;
-  triggerIcon?: string;
+  triggerIcon?: string | null;
   triggerClassName?: string;
+  showTriggerTitle?: boolean;
+  iconOnly?: boolean;
   autoOpen?: boolean;
   onAutoOpenConsumed?: () => void;
   side?: 'top' | 'bottom' | 'left' | 'right';
@@ -39,9 +54,81 @@ export interface WebPublishPopoverProps {
   onNotify?: (message: string, variant?: 'info' | 'error') => void;
   onCopyUrl?: (url: string) => void | Promise<void>;
   onOpenAccount?: () => void;
+  /** Optional external status observer so sibling surfaces (e.g. sidebar stats card) stay synced. */
+  onStatusChange?: (status: WebPublishStatusResponse | null) => void;
+  /** Optional observer of the popover opening and closing, so a parent can avoid covering it. */
+  onOpenChange?: (open: boolean) => void;
+  /** Optional play count provided by a parent surface so the Share trigger can display a live badge before opening. */
+  triggerPlaysCount?: number;
 }
 
 type ActiveOp = WebPublishMode | 'stop' | null;
+type PublishNoticeState = 'ready_to_copy' | 'copied' | null;
+
+export function buildShareOnXUrl(
+  url: string,
+  options: { title?: string; targetKind: WebPublishTargetKind },
+): string {
+  const cleanTitle = options.title?.trim();
+  const hashtag = options.targetKind === 'game' || currentProductId() === 'opengame' ? '#OpenGame' : '#OpenMotion';
+  const text = options.targetKind === 'game'
+    ? cleanTitle
+      ? `Play "${cleanTitle}" — made with ${hashtag}`
+      : `Play my new game — made with ${hashtag}`
+    : cleanTitle
+      ? `Check out "${cleanTitle}" — made with ${hashtag}`
+      : `Check out what I made with ${hashtag}`;
+  const intent = new URL('https://x.com/intent/tweet');
+  intent.searchParams.set('text', text);
+  intent.searchParams.set('url', url);
+  return intent.toString();
+}
+
+export function buildSharePitchText(
+  url: string,
+  options: { title?: string; targetKind: WebPublishTargetKind; t?: Translate },
+): string {
+  const cleanTitle = options.title?.trim();
+  const format: Translate = options.t ?? ((message, values) =>
+    message.replace(/\{(\w+)\}/g, (_match, key: string) => String(values?.[key] ?? '')));
+  if (options.targetKind === 'game') {
+    return cleanTitle
+      ? format('Play "{title}" — I made this playable game with OpenDesign: {url}', { title: cleanTitle, url })
+      : format('Play my new game made with OpenDesign: {url}', { url });
+  }
+  return cleanTitle
+    ? format('Check out "{title}" made with OpenDesign: {url}', { title: cleanTitle, url })
+    : format('Check out what I made with OpenDesign: {url}', { url });
+}
+
+function buildShareQrDataUrl(url: string): string | null {
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(url);
+    qr.make();
+    return qr.createDataURL(4, 2);
+  } catch {
+    return null;
+  }
+}
+
+function formatPublishError(err: unknown, fallback: string, t: (key: string) => string, hosted: boolean): string {
+  if (err instanceof WebPublishApiError && err.code === 'NETWORK_ERROR') {
+    return t(
+      hosted
+        ? 'Could not reach the cloud service. Check your connection and try again.'
+        : 'Could not reach the local OpenMotion service. Make sure the server is running and refresh the page.',
+    );
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function mergePublicationStatus(
   prev: WebPublishStatusResponse | null,
@@ -52,6 +139,7 @@ function mergePublicationStatus(
 ): WebPublishStatusResponse {
   const previousList = prev?.publications ?? [];
   const nextList = [publication, ...previousList.filter(item => item.filePath !== publication.filePath)];
+  const optimization = publication.optimization ?? prev?.optimization;
   return {
     ...(prev ?? {}),
     targetKind: prev?.targetKind ?? targetKind,
@@ -63,6 +151,7 @@ function mergePublicationStatus(
     fileCount: publication.fileCount,
     totalBytes: publication.totalBytes,
     bundledAssetCount: publication.bundledAssetCount ?? prev?.bundledAssetCount ?? 0,
+    ...(optimization ? { optimization } : {}),
     publications: nextList,
     deployments: nextList,
     active: publication,
@@ -84,12 +173,16 @@ export function WebPublishPopover({
   embedUrl,
   title,
   revisionKey,
+  revision,
+  pinRevision = false,
   compact = false,
   lazy = false,
   disabled = false,
   triggerLabel,
   triggerIcon = 'share-forward-line',
   triggerClassName,
+  showTriggerTitle = true,
+  iconOnly = false,
   autoOpen = false,
   onAutoOpenConsumed,
   side = 'bottom',
@@ -97,9 +190,19 @@ export function WebPublishPopover({
   onNotify,
   onCopyUrl,
   onOpenAccount,
+  onStatusChange,
+  onOpenChange,
+  triggerPlaysCount,
 }: WebPublishPopoverProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const sharePlayStatsEnabled = useCloudFeatureEnabled('sharePlayStats');
+  const showPlayStats = targetKind === 'game' && sharePlayStatsEnabled;
   const [open, setOpenState] = useState(false);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  useEffect(() => {
+    onOpenChangeRef.current?.(open);
+  }, [open]);
   // Opening the popover is the share intent; the operations below report their observed results.
   const openRef = useRef(false);
   const setOpen = useCallback((next: boolean) => {
@@ -107,32 +210,57 @@ export function WebPublishPopover({
     openRef.current = next;
     setOpenState(next);
   }, [targetKind]);
+  const hosted = useCloudDisklessMode();
+  const remixVersion = useCopySyncedVersion(targetKind === 'game' ? targetId : null);
+  const usesWebSession = hosted && supportsHostedWebPublish(targetKind);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const { account, refresh: refreshAccount, setAccount } = useAccountSummary({ eager: !lazy, enabled: !usesWebSession });
   const publishHookId = targetKind === 'game' ? 'game_publish_signin' as const : 'cloud_share_signin' as const;
-  const reportPublish = useCallback((action: 'publish' | 'resume' | 'new_link' | 'stop' | 'copy_link' | 'sign_in', outcome: 'success' | 'failure' | 'cancelled',
-    extra: { copied?: boolean; error_kind?: 'auth_required' | 'conflict' | 'other'; hook_id?: typeof publishHookId; entry_id?: string } = {}) => {
-    send('web_publish_result', { publish_target: targetKind, action, outcome, publish_attempt_id: newTrackingId(), ...extra });
-  }, [targetKind]);
-  const { account, refresh: refreshAccount, setAccount } = useAccountSummary({ eager: !lazy });
   const [status, setStatus] = useState<WebPublishStatusResponse | null>(null);
+  const resolvedAccountState: AccountSummary['state'] | undefined =
+    usesWebSession ? (sessionExpired ? 'signed-out' : 'signed-in') : account?.state ?? status?.accountState ?? (status ? (status.accountSignedIn ? 'signed-in' : 'signed-out') : undefined);
+  const accountStateRef = useRef<AccountSummary['state'] | undefined>(resolvedAccountState);
+  accountStateRef.current = resolvedAccountState;
+  const reportPublish = useCallback((action: 'publish' | 'resume' | 'new_link' | 'stop' | 'copy_link' | 'sign_in', outcome: 'success' | 'failure' | 'cancelled',
+    extra: { copied?: boolean; error_kind?: WebPublishErrorKind; hook_id?: typeof publishHookId; entry_id?: string; accountState?: AccountSummary['state'] } = {}) => {
+    const { accountState: explicitAccountState, ...rest } = extra;
+    send('web_publish_result', {
+      publish_target: targetKind,
+      action,
+      outcome,
+      publish_attempt_id: newTrackingId(),
+      ...publishAccountAttribution(explicitAccountState ?? accountStateRef.current),
+      ...rest,
+    });
+  }, [targetKind]);
   const [loading, setLoading] = useState(false);
   const [activeOp, setActiveOp] = useState<ActiveOp>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [publishNotice, setPublishNotice] = useState<PublishNoticeState>(null);
   const [prepublishEnabled, setPrepublishEnabled] = useState(true);
-  const currentTargetKey = `${targetKind}:${targetId}:${filePath ?? ''}`;
+  const currentTargetKey = `${targetKind}:${targetId}:${filePath ?? ''}:${revision ?? ''}`;
   const deployAfterSignInTargetRef = useRef<string | null>(null);
   const prevAccountStateRef = useRef<AccountSummary['state'] | undefined>(undefined);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoRefreshedKeyRef = useRef<string | null>(null);
+  const statusGenerationRef = useRef(0);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   useEffect(() => {
+    statusGenerationRef.current += 1;
     deployAfterSignInTargetRef.current = null;
     setOpen(false);
     setStatus(null);
+    setSessionExpired(false);
     setError(null);
     setPrepublishEnabled(true);
     setCopied(false);
-  }, [targetKind, targetId, filePath]);
+    setPublishNotice(null);
+    signInEntryIdRef.current = newTrackingId();
+  }, [targetKind, targetId, filePath, revision]);
 
   useEffect(() => {
     if (!autoOpen) return;
@@ -144,109 +272,171 @@ export function WebPublishPopover({
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
   }, []);
 
-  const refreshStatus = useCallback(async (refreshRemote = false) => {
+  const refreshStatus = useCallback(async (refreshRemote = false, options: { silent?: boolean } = {}) => {
     if (!targetId) return;
-    setLoading(true);
-    setError(null);
+    if (!options.silent) {
+      statusGenerationRef.current += 1;
+      setLoading(true);
+      setError(null);
+    }
+    const requestGeneration = statusGenerationRef.current;
     try {
+      if (targetKind === 'game') await resolveRemixOutputRevision(targetId, revision);
       const next = await webPublishClient.getStatus(targetKind, targetId, {
         filePath,
         sourcePath,
         embedUrl,
         title,
+        ...(pinRevision && revision ? { revision } : {}),
         refresh: refreshRemote,
       });
+      if (requestGeneration !== statusGenerationRef.current) return;
+      setSessionExpired(false);
       setStatus(next);
+      if (refreshRemote && !options.silent && next.refreshFailed) {
+        onNotifyRef.current?.(t(showPlayStats
+          ? 'Could not refresh play stats. Showing last known data.'
+          : 'Could not check share status'), 'error');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('Could not check share status'));
+      if (requestGeneration !== statusGenerationRef.current) return;
+      setSessionExpired(err instanceof WebPublishApiError && err.status === 401);
+      if (!options.silent) {
+        const msg = formatPublishError(err, t('Could not check share status'), t, hosted);
+        if (refreshRemote) onNotifyRef.current?.(msg, 'error');
+        else setError(msg);
+      }
     } finally {
-      setLoading(false);
+      if (!options.silent && requestGeneration === statusGenerationRef.current) {
+        setLoading(false);
+      }
     }
-  }, [embedUrl, filePath, sourcePath, t, targetId, targetKind, title]);
+  }, [embedUrl, filePath, hosted, pinRevision, revision, showPlayStats, sourcePath, t, targetId, targetKind, title]);
 
   useEffect(() => {
-    if (!open) return;
-    void refreshAccount();
+    if (!open) {
+      setPublishNotice(null);
+      autoRefreshedKeyRef.current = null;
+      return;
+    }
+    if (!usesWebSession) void refreshAccount();
     void refreshStatus(false);
-  }, [open, targetId, filePath, revisionKey, refreshAccount, refreshStatus]);
+  }, [usesWebSession, open, targetId, filePath, revisionKey, remixVersion, refreshAccount, refreshStatus]);
 
   const copyUrl = useCallback(async (url: string, notifyUser = true) => {
+    let copiedLink = false;
     try {
       if (notifyUser && onCopyUrl) {
         await onCopyUrl(url);
+        copiedLink = true;
       } else {
-        await navigator.clipboard.writeText(url);
+        if (!navigator.clipboard?.writeText) {
+          throw new Error('Clipboard API unavailable');
+        }
+        const shareText = buildSharePitchText(url, {
+          title: title || status?.title || status?.active?.name,
+          targetKind,
+          t,
+        });
+        await navigator.clipboard.writeText(shareText);
+        copiedLink = true;
         if (notifyUser) onNotify?.(t('Share link copied'), 'info');
       }
+    } catch {
+      copiedLink = false;
+    }
+
+    if (copiedLink) {
       setCopied(true);
+      setPublishNotice(prev => (prev === 'ready_to_copy' ? 'copied' : prev));
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
       // A copy that follows a publish is part of that publish result.
-      if (notifyUser) reportPublish('copy_link', 'success');
+      if (notifyUser) reportPublish('copy_link', 'success', { copied: true });
       return true;
-    } catch {
-      if (notifyUser) { reportPublish('copy_link', 'failure'); onNotify?.(t('Could not copy share link'), 'error'); }
-      return false;
     }
-  }, [onCopyUrl, onNotify, reportPublish, t]);
+
+    setCopied(false);
+    if (notifyUser) {
+      reportPublish('copy_link', 'failure', { copied: false });
+      onNotify?.(t('Could not copy share link'), 'error');
+    }
+    return false;
+  }, [onCopyUrl, onNotify, reportPublish, status?.active?.name, status?.title, t, targetKind, title]);
 
   const runMutation = useCallback(async (op: Exclude<ActiveOp, null>, copyOnSuccess = false) => {
     if (activeOp) return;
+    statusGenerationRef.current += 1;
     setActiveOp(op);
     setError(null);
+    setPublishNotice(null);
     try {
       if (op === 'stop') {
         const stopped = await webPublishClient.unpublish(targetKind, targetId, { filePath, sourcePath, embedUrl });
+        statusGenerationRef.current += 1;
         setStatus(prev => mergePublicationStatus(prev, targetKind, targetId, stopped.publication, prev?.freshness ?? 'unknown'));
         reportPublish('stop', 'success');
         onNotify?.(t('Share link disabled'), 'info');
         return;
       }
 
+      const outputRevision = targetKind === 'game' ? await resolveRemixOutputRevision(targetId, revision) : undefined;
+      const shouldPinRevision = Boolean(pinRevision && revision && outputRevision === revision);
       const published = await webPublishClient.publish(targetKind, targetId, {
         filePath,
         sourcePath,
         embedUrl,
         deployMode: op,
+        ...(usesWebSession && outputRevision ? { revision: outputRevision, ...(shouldPinRevision ? { pinRevision: true } : {}) } : {}),
         name: title,
       });
+      statusGenerationRef.current += 1;
+      if (op === 'new_link' || op === 'publish') {
+        autoRefreshedKeyRef.current = `${currentTargetKey}:${published.publication.slug}`;
+      }
       setStatus(prev =>
         mergePublicationStatus(
           prev,
           targetKind,
           targetId,
           published.publication,
-          published.publication.contentFingerprint ? 'fresh' : (prev?.freshness ?? 'unknown'),
+          usesWebSession && op !== 'resume' ? 'current' : published.publication.contentFingerprint ? 'fresh' : (prev?.freshness ?? 'unknown'),
         ),
       );
 
       const copiedLink = Boolean(published.url && copyOnSuccess) && await copyUrl(published.url!, false);
       reportPublish(op, 'success', { copied: copiedLink });
-      if (published.url && copyOnSuccess) {
+      if (copiedLink) {
+        setPublishNotice('copied');
         onNotify?.(t('Deployed and copied share link'), 'info');
+      } else if (published.url && copyOnSuccess) {
+        setPublishNotice('ready_to_copy');
+        onNotify?.(t('Published — click Copy share link'), 'info');
       } else if (op === 'resume') {
         onNotify?.(t('Share link reopened'), 'info');
       } else {
         onNotify?.(t('Cloud preview link updated'), 'info');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('Cloud share operation failed');
+      const msg = formatPublishError(err, t('Cloud share operation failed'), t, hosted);
       setError(msg);
-      const authRequired = err instanceof WebPublishApiError && (err.status === 401 || err.code === 'AUTH_REQUIRED');
-      reportPublish(op, 'failure', { error_kind: authRequired ? 'auth_required' : err instanceof WebPublishApiError && err.status === 409 ? 'conflict' : 'other' });
-      if (err instanceof WebPublishApiError && (err.status === 401 || err.code === 'AUTH_REQUIRED')) {
-        void refreshAccount();
+      const errorKind = webPublishErrorKind(err);
+      reportPublish(op, 'failure', { error_kind: errorKind });
+      if (errorKind === 'auth_required') {
+        if (usesWebSession) setSessionExpired(true);
+        else void refreshAccount();
       }
-      if (err instanceof WebPublishApiError && err.status === 409) {
+      if (errorKind === 'conflict') {
         void refreshStatus(false);
       }
     } finally {
       setActiveOp(null);
     }
-  }, [activeOp, copyUrl, embedUrl, filePath, onNotify, refreshAccount, refreshStatus, reportPublish, sourcePath, t, targetId, targetKind, title]);
+  }, [hosted, usesWebSession, revision, pinRevision, activeOp, copyUrl, currentTargetKey, embedUrl, filePath, onNotify, refreshAccount, refreshStatus, reportPublish, sourcePath, t, targetId, targetKind, title]);
 
   // Automatically continue deploying as soon as an in-popover OpenDesign sign-in completes for this exact target.
   useEffect(() => {
+    if (usesWebSession) return;
     const nextState = account?.state;
     const prevState = prevAccountStateRef.current;
     prevAccountStateRef.current = nextState;
@@ -260,23 +450,63 @@ export function WebPublishPopover({
         void refreshStatus(false);
       }
     }
-  }, [account?.state, currentTargetKey, open, refreshStatus, runMutation]);
+  }, [usesWebSession, account?.state, currentTargetKey, open, refreshStatus, runMutation]);
+
+  const publishStudio = targetKind === 'game' ? 'game' : targetKind === 'motion' ? 'motion' : targetKind === 'design' ? 'design' : 'super_agent';
+  const publishWorkType = targetKind === 'game' ? 'game' : targetKind === 'motion' ? 'motion' : targetKind === 'design' ? 'design' : 'prototype';
+  const canonicalPublishHookId = normalizeHookId(publishHookId) ?? 'other_hook';
+  const validWorkId = sanitizeV2EntityId(targetId);
+  const signInEntryIdRef = useRef<string>(newTrackingId());
 
   const handleAccountAction = async (action: 'login' | 'cancel') => {
+    if (usesWebSession) {
+      if (action !== 'login') return;
+      const clickedEntryId = signInEntryIdRef.current;
+      signInEntryIdRef.current = newTrackingId();
+      trackV2ElementClicked(
+        {
+          page: 'studio',
+          area: 'publish_popover',
+          element: 'sign_in',
+          hook_id: canonicalPublishHookId,
+          entry_id: clickedEntryId,
+          ...(validWorkId ? { work_id: validWorkId } : {}),
+        },
+        { studio: publishStudio, workType: publishWorkType },
+      );
+      window.location.assign(buildLoginUrl(undefined, { hookId: canonicalPublishHookId, entryId: clickedEntryId, studio: publishStudio, workType: publishWorkType }));
+      return;
+    }
     setAuthBusy(true);
     setError(null);
     const targetAtSignIn = currentTargetKey;
     deployAfterSignInTargetRef.current = action === 'login' ? targetAtSignIn : null;
-    const entryId = action === 'login' ? newTrackingId() : undefined;
+    const entryId = action === 'login' ? signInEntryIdRef.current : undefined;
     if (action === 'login' && entryId) {
+      signInEntryIdRef.current = newTrackingId();
       send('ui_click', { page_name: 'creative_studio', area: 'web_publish', element: 'sign_in', publish_target: targetKind, hook_id: publishHookId, entry_id: entryId });
+      trackV2ElementClicked(
+        {
+          page: 'studio',
+          area: 'publish_popover',
+          element: 'sign_in',
+          hook_id: canonicalPublishHookId,
+          entry_id: entryId,
+          ...(validWorkId ? { work_id: validWorkId } : {}),
+        },
+        { studio: publishStudio, workType: publishWorkType },
+      );
     }
     try {
       const payload = action === 'login' && entryId ? { hookId: publishHookId, entryId } : {};
       const next = await gatewayRequest<AccountSummary>(`settings/account/${action}`, 'POST', payload);
-      // The sign-in itself is reported by the connector (account_sign_in_result); this records that it started from sharing.
-      reportPublish('sign_in', action === 'cancel' ? 'cancelled' : 'success', entryId ? { hook_id: publishHookId, entry_id: entryId } : {});
+      accountStateRef.current = next.state;
       setAccount(next);
+      // The sign-in itself is reported by the connector (account_sign_in_result); this records that it started from sharing.
+      reportPublish('sign_in', action === 'cancel' ? 'cancelled' : 'success', {
+        accountState: next.state,
+        ...(entryId ? { hook_id: publishHookId, entry_id: entryId } : {}),
+      });
       notifyProvidersChanged();
       window.dispatchEvent(new Event('motion:account-changed'));
       if (action === 'login' && next.state === 'signed-in' && deployAfterSignInTargetRef.current === targetAtSignIn) {
@@ -292,8 +522,8 @@ export function WebPublishPopover({
     }
   };
 
-  const accountResolved = account !== null || status !== null;
-  const accountState = account?.state ?? status?.accountState ?? (status?.accountSignedIn ? 'signed-in' : 'signed-out');
+  const accountResolved = account !== null || status !== null || (usesWebSession && sessionExpired);
+  const accountState = resolvedAccountState ?? 'signed-out';
   const signedIn = accountState === 'signed-in';
   const authorizing = accountState === 'authorizing';
   const signInGateReportedRef = useRef(false);
@@ -302,14 +532,36 @@ export function WebPublishPopover({
     if (accountResolved && !authorizing && !signInGateReportedRef.current) {
       signInGateReportedRef.current = true;
       send('surface_view', { page_name: 'creative_studio', area: 'entitlement_gate', element: 'gate_card', hook_id: publishHookId, publish_target: targetKind });
+      trackV2ElementViewed(
+        {
+          page: 'studio',
+          area: 'publish_popover',
+          element: 'gate',
+          hook_id: canonicalPublishHookId,
+          entry_id: signInEntryIdRef.current,
+          ...(validWorkId ? { work_id: validWorkId } : {}),
+        },
+        { studio: publishStudio, workType: publishWorkType },
+      );
     }
-  }, [open, accountResolved, signedIn, authorizing, publishHookId, targetKind]);
+  }, [open, accountResolved, signedIn, authorizing, publishHookId, canonicalPublishHookId, targetKind, validWorkId, publishStudio, publishWorkType]);
   const mutating = activeOp !== null;
   const pub = status?.active ?? null;
   const linkStatus = pub?.status ?? 'none';
   const isPublished = linkStatus === 'published';
   const isStopped = linkStatus === 'stopped';
   const linkAccessOn = isPublished || (linkStatus === 'none' && prepublishEnabled);
+
+  // Stale-while-revalidate remote stats once per open when the cached snapshot is older than 60s.
+  useEffect(() => {
+    if (!showPlayStats || !open || !signedIn || !isPublished || !pub || mutating) return;
+    const refreshKey = `${currentTargetKey}:${pub.slug}`;
+    if (autoRefreshedKeyRef.current === refreshKey) return;
+    const stale = !pub.statsFetchedAt || Date.now() - pub.statsFetchedAt > 60_000;
+    if (!stale) return;
+    autoRefreshedKeyRef.current = refreshKey;
+    void refreshStatus(true, { silent: true });
+  }, [showPlayStats, open, signedIn, isPublished, pub, mutating, currentTargetKey, refreshStatus]);
 
   const handleToggleLinkAccess = () => {
     if (!signedIn || mutating) return;
@@ -318,8 +570,28 @@ export function WebPublishPopover({
     else setPrepublishEnabled(v => !v);
   };
 
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  useEffect(() => {
+    if (!status) return;
+    onStatusChangeRef.current?.(status);
+  }, [status]);
+
   const fileCount = status?.fileCount ?? pub?.fileCount ?? 0;
   const bundledAssetCount = status?.bundledAssetCount ?? pub?.bundledAssetCount ?? 0;
+  const optimization = status?.optimization ?? pub?.optimization ?? null;
+  const showOptimizationSummary = Boolean(
+    optimization && (optimization.originalFileCount > fileCount || optimization.savedBytes >= 1024),
+  );
+  const triggerPlays = isPublished
+    ? (normalizeWebPublishStats(pub?.stats)?.plays ?? triggerPlaysCount ?? 0)
+    : !status && typeof triggerPlaysCount === 'number'
+      ? triggerPlaysCount
+      : 0;
+  const triggerLive = isPublished || (!status && typeof triggerPlaysCount === 'number');
+  const shareLabel = triggerLabel ?? t('Share');
+  const shareQrUrl = useMemo(() => (isPublished && pub?.url ? buildShareQrDataUrl(pub.url) : null), [isPublished, pub?.url]);
 
   return (
     <Popover
@@ -330,7 +602,19 @@ export function WebPublishPopover({
       initialFocus={false}
       aria-label={t('Cloud share')}
       className="om-web-publish-popover"
-      trigger={
+      tooltip={iconOnly ? shareLabel : undefined}
+      trigger={iconOnly ? (
+        <IconButton
+          variant="plain"
+          type="button"
+          disabled={disabled}
+          className={triggerClassName}
+          data-active={open || undefined}
+          aria-label={shareLabel}
+          aria-expanded={open}
+          icon={<RemixIcon name={triggerIcon ?? 'share-forward-line'} size={17} />}
+        />
+      ) : (
         <Button
           variant={compact ? 'plain' : 'ghost'}
           type="button"
@@ -344,16 +628,22 @@ export function WebPublishPopover({
           }
           data-primary={compact || triggerClassName ? undefined : true}
           data-active={open || undefined}
-          data-live={isPublished || undefined}
-          aria-label={triggerLabel ?? t('Share')}
-          title={triggerLabel ?? t('Share')}
+          data-live={triggerLive || undefined}
+          aria-label={shareLabel}
+          title={showTriggerTitle ? shareLabel : undefined}
           aria-expanded={open}
         >
-          <RemixIcon name={triggerIcon} size={14} />
-          <span className="om-web-publish-trigger-label">{triggerLabel ?? t('Share')}</span>
-          {isPublished && <span className="om-web-publish-dot" aria-hidden="true" />}
+          {triggerIcon && <RemixIcon name={triggerIcon} size={14} />}
+          <span className="om-web-publish-trigger-label">{shareLabel}</span>
+          {showPlayStats && triggerPlays > 0 ? (
+            <span className="om-web-publish-trigger-count" data-testid="web-publish-trigger-count">
+              {triggerPlays.toLocaleString(locale)}
+            </span>
+          ) : triggerLive ? (
+            <span className="om-web-publish-dot" aria-hidden="true" />
+          ) : null}
         </Button>
-      }
+      )}
     >
       <div className="om-web-publish-head">
         <div className="om-web-publish-head-title">
@@ -363,7 +653,7 @@ export function WebPublishPopover({
               {t('Changes pending')}
             </span>
           )}
-          {isPublished && status?.freshness === 'fresh' && (
+          {isPublished && (status?.freshness === 'fresh' || status?.freshness === 'current') && (
             <span className="om-web-publish-freshness" data-state="fresh">
               {t('Up to date')}
             </span>
@@ -401,7 +691,9 @@ export function WebPublishPopover({
           <div className="om-web-publish-row">
             <div className="om-web-publish-row-text">
               <strong>{t('Link access')}</strong>
-              <span>{t('Recipients can view and play this live preview — not your conversation or code.')}</span>
+              <span>{targetKind === 'motion'
+                ? t('Anyone with the link can watch the video preview in a browser.')
+                : t('Recipients can view and play this live preview — not your conversation or code.')}</span>
             </div>
             <Button
               variant="plain"
@@ -417,6 +709,17 @@ export function WebPublishPopover({
             </Button>
           </div>
 
+          {isPublished && pub?.url && publishNotice && (
+            <div className="om-web-publish-confirm" role="status" data-state={publishNotice}>
+              <RemixIcon name="checkbox-circle-line" size={14} />
+              <span>
+                {publishNotice === 'ready_to_copy'
+                  ? t('Published! Click below to copy your share link.')
+                  : t('Published and share link copied.')}
+              </span>
+            </div>
+          )}
+
           {isPublished && pub?.url && (
             <div className="om-web-publish-url-row">
               <RemixIcon name="link" size={13} />
@@ -430,6 +733,26 @@ export function WebPublishPopover({
               >
                 <RemixIcon name="external-link-line" size={13} />
               </a>
+            </div>
+          )}
+
+          {showPlayStats && isPublished && pub?.url && (
+            <WebPublishStatsStrip stats={pub.stats} isLive />
+          )}
+
+          {shareQrUrl && (
+            <div className="om-web-publish-qr-card">
+              <img
+                className="om-web-publish-qr-img"
+                src={shareQrUrl}
+                alt={t('Scan to play on phone')}
+                width={76}
+                height={76}
+              />
+              <div className="om-web-publish-qr-copy">
+                <strong>{t('Scan to play on phone')}</strong>
+                <span>{t('Scan with your phone camera to open directly')}</span>
+              </div>
             </div>
           )}
 
@@ -449,11 +772,44 @@ export function WebPublishPopover({
                   className="om-button om-web-publish-full"
                   data-primary
                   disabled={mutating}
-                  onClick={() => void copyUrl(pub.url!)}
+                  onClick={() => {
+                    trackV2ElementClicked(
+                      {
+                        page: 'studio',
+                        area: 'publish_popover',
+                        element: 'copy_link',
+                        ...(validWorkId ? { work_id: validWorkId } : {}),
+                        ...(pub.slug ? { share_id: pub.slug } : {}),
+                      },
+                      { studio: publishStudio, workType: publishWorkType },
+                    );
+                    void copyUrl(pub.url!);
+                  }}
                 >
                   <RemixIcon name={copied ? 'check-line' : 'link'} size={15} />
                   <span>{t(copied ? 'Share link copied' : 'Copy share link')}</span>
                 </Button>
+                <a
+                  className="om-web-publish-full om-web-publish-x-link"
+                  href={buildShareOnXUrl(pub.url, { title: title || status?.title || pub.name, targetKind })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    trackV2ElementClicked(
+                      {
+                        page: 'studio',
+                        area: 'publish_popover',
+                        element: 'share',
+                        ...(validWorkId ? { work_id: validWorkId } : {}),
+                        ...(pub.slug ? { share_id: pub.slug } : {}),
+                      },
+                      { studio: publishStudio, workType: publishWorkType },
+                    );
+                  }}
+                >
+                  <RemixIcon name="share-forward-line" size={15} />
+                  <span>{t('Share on X')}</span>
+                </a>
                 {status?.freshness === 'outdated' && (
                   <Button
                     variant="ghost"
@@ -493,7 +849,18 @@ export function WebPublishPopover({
                   type="button"
                   className="om-button om-web-publish-full"
                   disabled={mutating}
-                  onClick={() => void runMutation('new_link', true)}
+                  onClick={() => {
+                    trackV2ElementClicked(
+                      {
+                        page: 'studio',
+                        area: 'publish_popover',
+                        element: 'regenerate_link',
+                        ...(validWorkId ? { work_id: validWorkId } : {}),
+                      },
+                      { studio: publishStudio, workType: publishWorkType },
+                    );
+                    void runMutation('new_link', true);
+                  }}
                 >
                   <RemixIcon
                     name={activeOp === 'new_link' ? 'loader-4-line' : 'upload-line'}
@@ -509,7 +876,7 @@ export function WebPublishPopover({
                 type="button"
                 className="om-button om-web-publish-full"
                 data-primary
-                disabled={mutating || loading || !prepublishEnabled}
+                disabled={mutating || loading || !prepublishEnabled || (usesWebSession && !status)}
                 onClick={() => void runMutation('publish', true)}
               >
                 <RemixIcon
@@ -517,7 +884,9 @@ export function WebPublishPopover({
                   size={15}
                   className={activeOp === 'publish' ? 'om-web-publish-spin' : undefined}
                 />
-                <span>{t(activeOp === 'publish' ? 'Deploying to OpenDesign Cloud…' : 'Deploy & copy link')}</span>
+                <span>{activeOp === 'publish'
+                  ? t('Deploying to OpenDesign Cloud…')
+                  : targetKind === 'motion' ? t('Publish preview & copy link') : t('Deploy & copy link')}</span>
               </Button>
             )}
           </div>
@@ -527,7 +896,9 @@ export function WebPublishPopover({
           <div className="om-web-publish-row-text">
             <strong>{t('Link access')}</strong>
             <span>
-              {t('Sign in with your OpenDesign account to deploy this interactive preview and generate a shareable cloud link.')}
+              {targetKind === 'motion'
+                ? t('Sign in to OpenDesign to publish the video preview and get a share link.')
+                : t('Sign in with your OpenDesign account to deploy this interactive preview and generate a shareable cloud link.')}
             </span>
           </div>
 
@@ -555,6 +926,15 @@ export function WebPublishPopover({
                 <RemixIcon name={copied ? 'check-line' : 'link'} size={15} />
                 <span>{t(copied ? 'Share link copied' : 'Copy share link')}</span>
               </Button>
+              <a
+                className="om-web-publish-full om-web-publish-x-link"
+                href={buildShareOnXUrl(pub.url, { title: title || status?.title || pub.name, targetKind })}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <RemixIcon name="share-forward-line" size={15} />
+                <span>{t('Share on X')}</span>
+              </a>
             </>
           )}
 
@@ -638,6 +1018,21 @@ export function WebPublishPopover({
             )}
           </div>
         </>
+      )}
+
+      {showOptimizationSummary && optimization && (
+        <div className="om-web-publish-opt-summary">
+          <RemixIcon name="sparkling-line" size={13} />
+          <span>
+            {t('Optimized · {from} → {to} files', {
+              from: optimization.originalFileCount.toLocaleString(locale),
+              to: fileCount.toLocaleString(locale),
+            })}
+            {optimization.savedBytes >= 1024
+              ? ` · ${t('Saved {size}', { size: formatCompactBytes(optimization.savedBytes) })}`
+              : ''}
+          </span>
+        </div>
       )}
 
       {status && (
