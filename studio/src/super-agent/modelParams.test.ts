@@ -109,6 +109,17 @@ describe('Super Agent SSOT modelParams', () => {
     expect(resolveEffectiveMediaModel(models, routes, 'audio', kokoroTts.id)?.id).toBe(kokoroTts.id);
   });
 
+  it('sends the executable catalog ID when a template supplies a provider model ID', () => {
+    const selectedModelId = sunoMusic.modelId;
+    const effectiveModel = resolveEffectiveMediaModel(
+      [kokoroTts, sunoMusic], { audio: kokoroTts.id }, 'audio', selectedModelId,
+    );
+    expect(effectiveModel?.id).toBe(sunoMusic.id);
+    expect(buildMediaHiddenDirective({
+      modality: 'audio', effectiveModel, selectedModelId, wireParameters: {},
+    })).toContain(`model="${sunoMusic.id}"`);
+  });
+
   it('splits primary and advanced SSOT tiers and respects first-frame lock and always-on audio', () => {
     const imageSchema = resolveSuperAgentModelSchema(nanoBanana, 'image');
     expect(imageSchema.primaryFields.map(f => f.key)).toEqual(['aspect_ratio', 'resolution']);
@@ -189,12 +200,15 @@ describe('Super Agent SSOT modelParams', () => {
 
   it('migrates compatible SSOT parameters across models and drops incompatible values', () => {
     // Seedance (`ratio`) -> Wan 2.2 (`aspect_ratio`) via standardKey='aspectRatio' + shared `seed`
+    const transfers: Record<string, string> = {};
     const migratedVideo = migrateModelParameters(
       seedance,
       wan22,
       { ratio: '16:9', resolution: '1080p', bitrate_mode: 'high', seed: 42 },
-      'video',
+      'video', false, undefined,
+      (from, to) => { transfers[from] = to; },
     );
+    expect(transfers).toEqual({ ratio: 'aspect_ratio', seed: 'seed' });
     expect(migratedVideo).toEqual({
       aspect_ratio: '16:9',
       seed: 42,
@@ -244,7 +258,7 @@ describe('Super Agent SSOT modelParams', () => {
       wireParameters: submitted.wireParameters,
       sceneNote: 'audioType=Voiceover',
     });
-    expect(providerDirective).toContain('openmotion_assets_use');
+    expect(providerDirective).toContain('opendesign_capability_run');
     expect(providerDirective).toContain('mode="text-to-speech"');
     expect(providerDirective).toContain('"voice":"af_bella"');
     expect(providerDirective).toContain('"speed":1.2');
@@ -340,8 +354,8 @@ describe('Super Agent SSOT modelParams', () => {
       ],
     });
     expect(directiveWithRefs).toContain('references=[{"assetId":"asset-1","versionId":"ver-1"}]');
-    expect(directiveWithRefs).toContain('openmotion_present_artifact(kind="asset", assetId=..., versionId=...)');
-    expect(directiveWithRefs).toContain('keep calling openmotion_assets_use(action="status", jobId=...) sequentially');
+    expect(directiveWithRefs).toContain('opendesign_present(target="artifact", assetId=..., versionId=...)');
+    expect(directiveWithRefs).toContain('keep calling opendesign_job_read(action="status", jobId=...) sequentially');
 
     const ttsDirective = buildMediaHiddenDirective({
       modality: 'audio',
@@ -351,7 +365,7 @@ describe('Super Agent SSOT modelParams', () => {
       sceneNote: 'audioType=Voiceover',
     });
     expect(ttsDirective).toContain('exact spoken narration words as prompt');
-    expect(ttsDirective).toContain('openmotion_present_artifact(kind="asset", assetId=..., versionId=...)');
+    expect(ttsDirective).toContain('opendesign_present(target="artifact", assetId=..., versionId=...)');
     expect(ttsDirective).toContain('NEVER call schedule');
 
     // Ready account image models rank ahead of ready codex:image-generation when routes.image is unset.
