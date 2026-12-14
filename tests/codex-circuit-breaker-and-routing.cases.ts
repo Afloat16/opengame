@@ -63,15 +63,15 @@ function fakeTracker() {
 }
 
 async function withTelemetryEnvUnlocked<T>(fn: () => Promise<T>): Promise<T> {
-  const prevTelemetry = process.env.OPENMOTION_TELEMETRY;
+  const prevTelemetry = process.env.APP_TELEMETRY;
   const prevDnt = process.env.DO_NOT_TRACK;
-  delete process.env.OPENMOTION_TELEMETRY;
+  delete process.env.APP_TELEMETRY;
   delete process.env.DO_NOT_TRACK;
   try {
     return await fn();
   } finally {
-    if (prevTelemetry === undefined) delete process.env.OPENMOTION_TELEMETRY;
-    else process.env.OPENMOTION_TELEMETRY = prevTelemetry;
+    if (prevTelemetry === undefined) delete process.env.APP_TELEMETRY;
+    else process.env.APP_TELEMETRY = prevTelemetry;
     if (prevDnt === undefined) delete process.env.DO_NOT_TRACK;
     else process.env.DO_NOT_TRACK = prevDnt;
   }
@@ -1027,4 +1027,61 @@ test('paid OpenDesign account and opendesign API key outrank local Codex for def
   const dualProviderStatus = await gateway.status(false, { host: codexHost });
   assert.equal(dualProviderStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'opendesign:seedream-5.0-flash');
   assert.equal(dualProviderStatus.capabilities.find(c => c.modality === 'audio')?.selectedModelId, 'atlascloud:suno/chirp-v4');
+}));
+
+test('timeout-triggered Codex circuit-open fast-fail classifies as PROVIDER_UNAVAILABLE instead of TIMEOUT', () => fixture(async store => {
+  const { tracking, events } = fakeTracker();
+  let codexExecCalls = 0;
+  const gateway = new ModelGateway(store, {
+    tracking,
+    maxConcurrentJobs: 1,
+    codexCircuitCooldownMs: 60_000,
+    detect: async () => availableCodexAgent(),
+    codex: async () => {
+      codexExecCalls++;
+      throw withErrorMeta(new Error('Codex image generation timed out after 180s'), {
+        upstreamCode: 'timeout',
+        errorSource: 'local',
+      });
+    },
+  });
+
+  try {
+    const jobs = [];
+    for (let i = 0; i < 3; i++) {
+      jobs.push(await gateway.submit({ modality: 'image', model: 'codex:image-generation', prompt: `Timeout burst ${i}`, library: {} }, codexHost));
+    }
+    for (let step = 0; step < 8; step++) {
+      await gateway.tick();
+      await Promise.all([...gateway.active.values()].map(t => t.done));
+      const states = await Promise.all(jobs.map(j => gateway.getJob(j.id).then(r => r.state)));
+      if (states.every(s => s === 'failed')) break;
+    }
+
+    assert.equal(codexExecCalls, 2, '2 consecutive timeouts should trip circuit and stop queued job 3');
+    while (tracking.pending() > 0) await tracking.flush();
+    const results = events.filter(e => e.event === 'media_generation_result');
+    for (const id of [jobs[0].id, jobs[1].id]) {
+      const timedOut = results.find(e => e.properties.job_id === id);
+      assert.equal(timedOut?.properties.upstream_error_code, 'timeout');
+      assert.equal(timedOut?.properties.error_code, 'TIMEOUT');
+      assert.equal(timedOut?.properties.failure_phase, 'generating');
+    }
+    const fastFailed = results.find(e => e.properties.job_id === jobs[2].id);
+    assert.equal(fastFailed?.properties.upstream_error_code, 'codex_circuit_open');
+    assert.equal(fastFailed?.properties.error_code, 'PROVIDER_UNAVAILABLE');
+    assert.equal(fastFailed?.properties.error_category, 'provider_unavailable');
+    assert.equal(fastFailed?.properties.failure_phase, 'precheck');
+
+    // Also verify message-only fallback when upstreamCode metadata is absent.
+    assert.equal(
+      mediaGenerationError(
+        new Error('CODEX_IMAGE_CIRCUIT_OPEN: Local Codex image generation is paused due to repeated failures (timeout) (5m cooldown).'),
+        'precheck',
+      ),
+      'PROVIDER_UNAVAILABLE',
+    );
+  } finally {
+    await gateway.close();
+  }
 }));
