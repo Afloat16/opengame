@@ -1,10 +1,12 @@
 import readline from 'node:readline';
+import { RuntimeEnv, runtimeEnv } from '../shared/runtime-env.ts';
 
-const mcpUrl = process.env.OM_MCP_URL;
-const mcpToken = process.env.OM_MCP_TOKEN;
+const mcpUrl = runtimeEnv.raw('mcpUrl');
+const mcpToken = runtimeEnv.raw('mcpToken');
+const callerSurface = (process.env.OPENGAME_CALLER_SURFACE || process.env.OPENMOTION_CALLER_SURFACE || '').trim();
 
 if (!mcpUrl || !mcpToken) {
-  process.stderr.write('mcp-http-relay requires OM_MCP_URL and OM_MCP_TOKEN\n');
+  process.stderr.write(`mcp-http-relay requires ${RuntimeEnv.nameOf('mcpUrl')} and ${RuntimeEnv.nameOf('mcpToken')}\n`);
   process.exit(1);
 }
 
@@ -30,6 +32,7 @@ async function forwardLine(line: string) {
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${mcpToken}`,
+        ...(callerSurface ? { 'X-OpenGame-Caller-Surface': callerSurface } : {}),
       },
       body: JSON.stringify(payload),
     });
