@@ -12,7 +12,8 @@ import { promisify } from 'node:util';
 import { GameProjects } from '../game-projects.ts';
 import { edit } from '../scripts/game-template-edits.ts';
 import { buildGameTemplateBundles, gameDeliveryManifest, checkGameDownloadIndex, readGameDownloadIndex, stageOptimizedGameBundles } from '../scripts/game-template-publication.ts';
-import { HostedGameTemplates, defaultLfsBatchUrl, gameBundleUrl, lfsBatchUrlFromRemote } from '../shared/hosted-game-templates.ts';
+import { HostedGameTemplates, defaultLfsBatchUrl, gameBundleUrl, hostedHtmlOrigin, isHostedHtmlBundleUrl, lfsBatchUrlFromRemote } from '../shared/hosted-game-templates.ts';
+import { isGameTagId, normalizeGameTags } from '../shared/game-tags.ts';
 import { readProjectZip } from '../shared/project-zip.ts';
 import { mediaDigest } from '../shared/repository-media.ts';
 import { zip } from '../scripts/zip.mjs';
@@ -164,21 +165,16 @@ test('Prism index pins migrated archives and preserves the release origin for ot
   ]);
   const migrated = archive('migrated'), existing = archive('existing');
   const pin = (bytes: Buffer) => ({ sha256: mediaDigest(bytes), bytes: bytes.length });
-  const savedOrigin = process.env.OPENGAME_PRISM_INTERNAL_ORIGIN;
-  process.env.OPENGAME_PRISM_INTERNAL_ORIGIN = 'https://files.example.test';
-  t.after(() => {
-    if (savedOrigin === undefined) delete process.env.OPENGAME_PRISM_INTERNAL_ORIGIN;
-    else process.env.OPENGAME_PRISM_INTERNAL_ORIGIN = savedOrigin;
-  });
+  t.mock.property(process, 'env', { ...process.env, APP_PRISM_INTERNAL_ORIGIN: 'https://files.example.test' });
   const privateUrl = 'https://files.example.test/files/' + pin(migrated).sha256;
   const releaseUrl = gameBundleUrl(pin(existing).sha256);
   await writeFile(index, JSON.stringify({ schemaVersion: 1, games: { migrated: pin(existing), existing: pin(existing) } }));
   await writeFile(prismIndex, JSON.stringify({ schemaVersion: 1, games: { migrated: pin(migrated) } }));
-  const previous = process.env.OPENGAME_PRISM_BUNDLE_INDEX;
-  process.env.OPENGAME_PRISM_BUNDLE_INDEX = prismIndex;
+  const previous = process.env.APP_PRISM_BUNDLE_INDEX;
+  process.env.APP_PRISM_BUNDLE_INDEX = prismIndex;
   t.after(() => {
-    if (previous === undefined) delete process.env.OPENGAME_PRISM_BUNDLE_INDEX;
-    else process.env.OPENGAME_PRISM_BUNDLE_INDEX = previous;
+    if (previous === undefined) delete process.env.APP_PRISM_BUNDLE_INDEX;
+    else process.env.APP_PRISM_BUNDLE_INDEX = previous;
   });
   const urls: string[] = [];
   let corrupt = true;
@@ -205,12 +201,7 @@ test('missing and broken Prism mounts isolate bad entries and recover on the sam
   t.after(() => rm(root, { recursive: true, force: true }));
   const index = path.join(root, 'local.json');
   const mount = path.join(root, 'prism.json');
-  const previous = process.env.OPENGAME_PRISM_BUNDLE_INDEX;
-  process.env.OPENGAME_PRISM_BUNDLE_INDEX = mount;
-  t.after(() => {
-    if (previous === undefined) delete process.env.OPENGAME_PRISM_BUNDLE_INDEX;
-    else process.env.OPENGAME_PRISM_BUNDLE_INDEX = previous;
-  });
+  t.mock.property(process, 'env', { ...process.env, APP_PRISM_BUNDLE_INDEX: mount });
   const pin = { sha256: 'a'.repeat(64), bytes: 12 };
   await writeFile(index, JSON.stringify({ schemaVersion: 1, games: { shipped: pin } }));
   const service = new HostedGameTemplates(index, path.join(root, 'cache'));
@@ -246,7 +237,11 @@ test('source checkout without git-lfs hydrates via HTTP LFS batch into cache, ke
   const checkout = path.join(root, 'checkout');
   const templates = path.join(checkout, 'templates/games');
   const cache = path.join(root, 'cache');
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'commit.gpgSign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const git = (cwd: string, ...args: string[]) => execFileSync(
+    'git',
+    ['-c', 'commit.gpgSign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.clean=cat', '-c', 'filter.lfs.required=false', ...args],
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  );
 
   const objects = new Map<string, Buffer>();
   const pointerFor = (text: string) => {
@@ -385,17 +380,63 @@ test('GameProjects play and remix work from a source snapshot without .git or gi
   const studio = new GameProjects(workspace, templates);
   assert.equal((await studio.catalog()).games.length, 1);
   assert.equal((await studio.staticFile('selected', 'cover.webp')).data.toString(), 'poster');
-  await assert.rejects(studio.staticFile('selected', 'trailer/preview.mp4'), { code: 'ENOENT' });
+  await assert.rejects(studio.staticFile('selected', 'trailer/preview.mp4'), { status: 404 });
   assert.equal(requests.length, 0);
 
   assert.equal((await studio.staticFile('selected', 'index.html')).data.toString(), '<p>Playable</p>');
   assert.equal((await studio.staticFile('selected', 'asset.bin')).data.toString(), 'snapshot asset payload');
-  await assert.rejects(studio.staticFile('selected', 'trailer/preview.mp4'), { code: 'ENOENT' });
+  await assert.rejects(studio.staticFile('selected', 'trailer/preview.mp4'), { status: 404 });
   assert.equal(requests.length, 2);
 
   const draft = await studio.remix('selected');
   assert.equal((await studio.staticFile(draft.game.id, 'asset.bin')).data.toString(), 'snapshot asset payload');
   assert.equal(requests.length, 2);
+});
+
+test('HostedGameTemplates retries transient Git LFS HTTPS batch errors before succeeding', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'opengame-lfs-batch-retry-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const templates = path.join(root, 'snapshot/templates/games');
+  const cache = path.join(root, 'cache');
+  await mkdir(path.join(templates, 'selected'), { recursive: true });
+  await writeFile(path.join(templates, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+
+  const assetBytes = Buffer.from('retried lfs asset payload');
+  const assetSha = createHash('sha256').update(assetBytes).digest('hex');
+  await writeFile(path.join(templates, 'selected/game.json'), JSON.stringify({ id: 'selected', title: 'Selected', description: 'Demo', genre: 'casual', multiplayer: false, status: 'published', cover: 'cover.webp' }));
+  await writeFile(path.join(templates, 'selected/cover.webp'), 'poster');
+  await writeFile(path.join(templates, 'selected/index.html'), '<p>Playable</p>');
+  await writeFile(path.join(templates, 'selected/asset.bin'), `version https://git-lfs.github.com/spec/v1\noid sha256:${assetSha}\nsize ${assetBytes.length}\n`);
+
+  let batchAttempts = 0;
+  const fetcher: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === defaultLfsBatchUrl) {
+      batchAttempts += 1;
+      if (batchAttempts === 1) {
+        const err = new TypeError('fetch failed');
+        (err as { cause?: unknown }).cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        throw err;
+      }
+      if (batchAttempts === 2) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      return new Response(JSON.stringify({
+        transfer: 'basic',
+        objects: [{ oid: assetSha, size: assetBytes.length, actions: { download: { href: `https://objects.example.test/${assetSha}` } } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/vnd.git-lfs+json' } });
+    }
+    assert.equal(url, `https://objects.example.test/${assetSha}`);
+    return new Response(new Uint8Array(assetBytes), { status: 200 });
+  };
+
+  const hosted = new HostedGameTemplates(path.join(templates, '../game-downloads.json'), cache, {
+    fetcher,
+    retryBackoffsMs: [0, 0],
+  });
+  const hydrated = await hosted.directory('selected', path.join(templates, 'selected'));
+  assert.equal(batchAttempts, 3);
+  assert.equal(await readFile(path.join(hydrated, 'asset.bin'), 'utf8'), 'retried lfs asset payload');
 });
 
 test('mixed in-repo and card-only R2-hosted game templates validate and merge cleanly', async t => {
@@ -703,4 +744,130 @@ test('template edit copies upgraded local covers and rejects dangling cover refe
     buildGameTemplateBundles(cards, undefined, { reconcileHostedCards: true }),
     /Missing cover file/,
   );
+});
+
+test('hosted single-file HTML templates verify SHA-256, isolate shared hashes per id, and materialize playable directories', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'opengame-hosted-html-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const templates = path.join(root, 'templates');
+  const games = path.join(templates, 'games');
+  const cache = path.join(root, 'cache');
+  const htmlBytes = Buffer.from('<!doctype html><title>Single File</title><canvas></canvas>');
+  const hash = mediaDigest(htmlBytes);
+  const htmlUrl = `${hostedHtmlOrigin}/files/${hash}`;
+  assert.equal(isHostedHtmlBundleUrl(htmlUrl, hash), true);
+  assert.equal(isHostedHtmlBundleUrl('https://evil.example/files/' + hash, hash), false);
+  assert.equal(isHostedHtmlBundleUrl(`${hostedHtmlOrigin}/files/${'0'.repeat(64)}`, hash), false);
+
+  for (const [id, title] of [['alpha-html', 'Alpha'], ['beta-html', 'Beta']] as const) {
+    await mkdir(path.join(games, id), { recursive: true });
+    await writeFile(path.join(games, id, 'game.json'), JSON.stringify({
+      id, title, description: `${title} description`, genre: 'casual', style: 'minimal', setting: null,
+      multiplayer: false, maxPlayers: 1, status: 'published', cover: `${hostedHtmlOrigin}/files/${'a'.repeat(64)}`,
+      entry: 'index.html', controls: 'Tap to play.',
+    }));
+  }
+  const indexPath = path.join(templates, 'game-downloads.json');
+  await writeFile(indexPath, JSON.stringify({
+    schemaVersion: 1,
+    games: {
+      'alpha-html': { sha256: hash, bytes: htmlBytes.length, format: 'html', url: htmlUrl },
+      'beta-html': { sha256: hash, bytes: htmlBytes.length, format: 'html', url: htmlUrl },
+    },
+  }));
+
+  const summary = await checkGameDownloadIndex(games, indexPath);
+  assert.deepEqual(summary.hostedIds, ['alpha-html', 'beta-html']);
+
+  const hosted = new HostedGameTemplates(indexPath, cache, {
+    usePrismBundleIndex: false,
+    fetcher: async (url: string | URL | Request) => {
+      assert.equal(String(url), htmlUrl);
+      return new Response(new Uint8Array(htmlBytes));
+    },
+  });
+
+  const alphaDir = await hosted.directory('alpha-html', path.join(games, 'alpha-html'));
+  const betaDir = await hosted.directory('beta-html', path.join(games, 'beta-html'));
+  assert.notEqual(alphaDir, betaDir, 'games sharing a single-file HTML hash must keep isolated cache directories');
+  assert.equal(await readFile(path.join(alphaDir, 'index.html'), 'utf8'), htmlBytes.toString('utf8'));
+  assert.equal(JSON.parse(await readFile(path.join(alphaDir, 'game.json'), 'utf8')).id, 'alpha-html');
+  assert.equal(JSON.parse(await readFile(path.join(betaDir, 'game.json'), 'utf8')).id, 'beta-html');
+  assert.equal((await hosted.getStatus('alpha-html')).cached, true);
+  assert.equal((await hosted.getStatus('beta-html')).cached, true);
+
+  // Hosted single-file HTML templates also support the contributor open/save/rebuild edit flow.
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.equal(url, htmlUrl);
+    return new Response(new Uint8Array(htmlBytes));
+  });
+  const working = path.join(root, 'working');
+  await edit('open', 'alpha-html', working, templates);
+  assert.equal(await readFile(path.join(working, 'alpha-html', 'index.html'), 'utf8'), htmlBytes.toString('utf8'));
+  await writeFile(path.join(working, 'alpha-html', 'index.html'), '<!doctype html><title>Edited Single File</title>');
+  await edit('save', 'alpha-html', working, templates);
+  const editedIndex = await readGameDownloadIndex(indexPath);
+  assert.equal(editedIndex['alpha-html'].format, undefined, 'saving an edit promotes the pin to a standard ZIP bundle');
+  const savedEdits = JSON.parse(await readFile(path.join(templates, 'game-edits', 'alpha-html', 'edits.json'), 'utf8'));
+  assert.equal(savedEdits.base.format, 'html');
+  assert.equal(savedEdits.base.url, htmlUrl);
+  const built = await buildGameTemplateBundles(games, undefined, { publishHostedEdits: true, reconcileHostedCards: true });
+  assert.equal(built['alpha-html'].sha256, editedIndex['alpha-html'].sha256);
+});
+
+test('all repository hosted HTML template entries carry verified public URLs, valid tags, and localized 11-locale metadata', async () => {
+  const cjk = /[\u4e00-\u9fff]/;
+  const hangul = /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/;
+  const requiredI18n = ['zh-CN', 'ja', 'ko', 'de', 'fr', 'ru', 'es', 'pt-br', 'it', 'tr'];
+  const index = await readGameDownloadIndex('templates/game-downloads.json');
+  const htmlEntries = Object.entries(index).filter(([, lock]) => lock.format === 'html');
+  assert.ok(htmlEntries.length >= 8, `expected at least 8 hosted HTML templates, found ${htmlEntries.length}`);
+  const seenHtmlHashes = new Set<string>();
+  for (const [id, lock] of htmlEntries) {
+    assert.ok(!seenHtmlHashes.has(lock.sha256), `${id}: duplicate hosted HTML bundle hash ${lock.sha256}`);
+    seenHtmlHashes.add(lock.sha256);
+  }
+
+  for (const [id, lock] of htmlEntries) {
+    assert.ok(isHostedHtmlBundleUrl(lock.url, lock.sha256), `${id}: invalid hosted HTML URL ${lock.url}`);
+    const card = JSON.parse(await readFile(path.join('templates/games', id, 'game.json'), 'utf8'));
+    assert.equal(card.id, id);
+    assert.equal(card.status, 'published');
+    assert.match(String(card.cover), /^https:\/\/r\.open-design\.ai\/files\/[a-f0-9]{64}$/, `${id}: invalid remote cover`);
+    assert.ok(Array.isArray(card.tagIds) && card.tagIds.length > 0, `${id}: missing tagIds`);
+    for (const tagId of card.tagIds) {
+      assert.ok(isGameTagId(tagId), `${id}: unknown tagId ${tagId}`);
+    }
+    assert.deepEqual(card.tagIds, normalizeGameTags(card.tagIds), `${id}: tagIds must be normalized in table order`);
+    for (const field of ['title', 'description', 'controls'] as const) {
+      assert.ok(typeof card[field] === 'string' && card[field].trim(), `${id}: missing English ${field}`);
+      assert.ok(!cjk.test(card[field]), `${id}: unexpected CJK in English ${field}`);
+      assert.ok(!hangul.test(card[field]), `${id}: unexpected Hangul in English ${field}`);
+      assert.ok(!card[field].includes('\ufffd'), `${id}: U+FFFD in English ${field}`);
+    }
+    const zh = card.i18n?.['zh-CN'];
+    const latinSentenceRun = /[A-Za-z]{2,}(?:[\s,/-]+[A-Za-z0-9]{2,}){2,}/;
+    const enFirstSentence = card.description.split(/[.!?]/)[0]?.trim();
+    assert.ok(zh && cjk.test(zh.title) && zh.title !== card.title, `${id}: zh-CN.title must be localized in Chinese`);
+    assert.ok(zh && cjk.test(zh.description) && zh.description !== card.description, `${id}: zh-CN.description must be localized in Chinese`);
+    assert.ok(!latinSentenceRun.test(zh.description), `${id}: zh-CN.description still contains untranslated English prose: ${zh.description}`);
+    assert.ok(!latinSentenceRun.test(zh.controls), `${id}: zh-CN.controls still contains untranslated English prose: ${zh.controls}`);
+    if (enFirstSentence && enFirstSentence.length >= 10) {
+      assert.ok(!zh.description.startsWith(enFirstSentence), `${id}: zh-CN.description starts with English sentence`);
+    }
+    for (const locale of requiredI18n) {
+      const loc = card.i18n?.[locale];
+      assert.ok(loc && typeof loc === 'object', `${id}: missing i18n.${locale}`);
+      for (const field of ['title', 'description', 'controls'] as const) {
+        assert.ok(typeof loc[field] === 'string' && loc[field].trim(), `${id}: missing i18n.${locale}.${field}`);
+        assert.ok(!loc[field].includes('\ufffd'), `${id}: U+FFFD in i18n.${locale}.${field}`);
+        if (locale !== 'zh-CN' && locale !== 'ja') {
+          assert.ok(!cjk.test(loc[field]), `${id}: unexpected CJK in i18n.${locale}.${field}`);
+        }
+        if (locale !== 'ko') {
+          assert.ok(!hangul.test(loc[field]), `${id}: unexpected Hangul in i18n.${locale}.${field}`);
+        }
+      }
+    }
+  }
 });
