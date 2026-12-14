@@ -63,15 +63,15 @@ function fakeTracker() {
 }
 
 async function withTelemetryEnvUnlocked<T>(fn: () => Promise<T>): Promise<T> {
-  const prevTelemetry = process.env.OPENMOTION_TELEMETRY;
+  const prevTelemetry = process.env.APP_TELEMETRY;
   const prevDnt = process.env.DO_NOT_TRACK;
-  delete process.env.OPENMOTION_TELEMETRY;
+  delete process.env.APP_TELEMETRY;
   delete process.env.DO_NOT_TRACK;
   try {
     return await fn();
   } finally {
-    if (prevTelemetry === undefined) delete process.env.OPENMOTION_TELEMETRY;
-    else process.env.OPENMOTION_TELEMETRY = prevTelemetry;
+    if (prevTelemetry === undefined) delete process.env.APP_TELEMETRY;
+    else process.env.APP_TELEMETRY = prevTelemetry;
     if (prevDnt === undefined) delete process.env.DO_NOT_TRACK;
     else process.env.DO_NOT_TRACK = prevDnt;
   }
@@ -904,5 +904,184 @@ process.stdin.on('end', () => {
     assert.equal(guiStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'codex:image-generation', 'Studio GUI (no host) keeps auto-routing');
   } finally {
     await gwHost.close();
+  }
+}));
+
+test('paid OpenDesign account and opendesign API key outrank local Codex for default image routing while preserving explicit routes and Free/Go fallback', t => fixture(async store => {
+  const gateway = gatewayFor(store);
+  gateway.options.detect = async () => availableCodexAgent();
+  t.after(() => gateway.close());
+
+  const accountImageModels = [
+    {
+      id: 'account:gpt-image-2.6-flare',
+      provider: 'account' as const,
+      modelId: 'gpt-image-2.6-flare',
+      label: 'GPT Image 2.6 Flare',
+      modality: 'image' as const,
+      mode: 'text-to-image',
+      source: 'live' as const,
+      supportsImageReference: true,
+    },
+    {
+      id: 'account:seedream-5.0-flash',
+      provider: 'account' as const,
+      modelId: 'seedream-5.0-flash',
+      label: 'Seedream 5.0 Flash',
+      modality: 'image' as const,
+      mode: 'text-to-image',
+      source: 'live' as const,
+      supportsImageReference: true,
+    },
+  ];
+
+  let accountSummary: { state: 'signed-in' | 'signed-out'; plan?: string; billingUnavailable?: boolean } = {
+    state: 'signed-in',
+    plan: 'plus',
+    billingUnavailable: false,
+  };
+  let liveAccountModels = accountImageModels;
+  t.mock.method(gateway.account, 'summary', async () => accountSummary);
+  t.mock.method(gateway.account, 'mediaModels', async () => liveAccountModels);
+  t.mock.method(gateway.account, 'entitledLiveMediaModelIds', async () => []);
+
+  // 1. Paid member + local Codex on Codex host, no explicit route -> account wins (Plan A: seedream-5.0-flash).
+  const paidStatus = await gateway.status(false, { host: codexHost });
+  const paidImageCap = paidStatus.capabilities.find(c => c.modality === 'image');
+  assert.equal(paidImageCap?.selectedModelId, 'account:seedream-5.0-flash');
+  assert.equal(paidImageCap?.modelIds[0], 'account:seedream-5.0-flash');
+  const paidSubmit = await gateway.submit({ modality: 'image', prompt: 'Paid member default', library: {} }, codexHost);
+  assert.equal(paidSubmit.model.id, 'account:seedream-5.0-flash');
+
+  // 2. Paid member + explicit model: 'codex:image-generation' -> explicit model still wins.
+  const explicitModelSubmit = await gateway.submit(
+    { modality: 'image', model: 'codex:image-generation', prompt: 'Explicit Codex call', library: {} },
+    codexHost,
+  );
+  assert.equal(explicitModelSubmit.model.id, 'codex:image-generation');
+
+  // 3. Paid member + explicit saved routes.image = 'codex:image-generation' -> explicit route still wins.
+  await gateway.setRoute('image', 'codex:image-generation');
+  const explicitRouteStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(explicitRouteStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'codex:image-generation');
+  const explicitRouteSubmit = await gateway.submit({ modality: 'image', prompt: 'Explicit saved route', library: {} }, codexHost);
+  assert.equal(explicitRouteSubmit.model.id, 'codex:image-generation');
+  await gateway.setRoute('image', null);
+
+  // 4. OpenDesign API key configured alongside paid account + Codex -> account (rank 0) still beats opendesign (rank 1) > codex (rank 2).
+  await gateway.configureProvider('opendesign', { apiKey: 'od-key-priority-test', baseUrl: 'https://cloud.example' });
+  gateway.options.fetcher = (async () => Response.json({
+    models: [
+      { model: 'gpt-image-2.6-flare', kind: 'image', capabilities: { edits: true } },
+      { model: 'seedream-5.0-flash', kind: 'image', capabilities: { edits: true } },
+    ],
+  })) as Fetcher;
+  await gateway.listModels({ provider: 'opendesign' });
+  const bothOfficialStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(bothOfficialStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'account:seedream-5.0-flash');
+
+  // 5. Signed-out + OpenDesign API key + Codex on Codex host -> opendesign beats codex.
+  accountSummary = { state: 'signed-out' };
+  liveAccountModels = [];
+  const odKeyStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(odKeyStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'opendesign:seedream-5.0-flash');
+  const odKeySubmit = await gateway.submit({ modality: 'image', prompt: 'OD key default', library: {} }, codexHost);
+  assert.equal(odKeySubmit.model.id, 'opendesign:seedream-5.0-flash');
+
+  // Disable opendesign key so we can test Free/Go and signed-out Codex fallback cleanly.
+  await gateway.configureProvider('opendesign', { enabled: false });
+
+  // 6. Free/Go member (mediaEntitlement === 'not-included', image not entitled) + Codex on Codex host -> falls back to codex.
+  accountSummary = { state: 'signed-in', plan: 'free', billingUnavailable: false };
+  liveAccountModels = accountImageModels;
+  const freeStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(freeStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'codex:image-generation');
+  const freeSubmit = await gateway.submit({ modality: 'image', prompt: 'Free member fallback', library: {} }, codexHost);
+  assert.equal(freeSubmit.model.id, 'codex:image-generation');
+
+  // 7. Signed-in with unknown entitlement (billingUnavailable: true, e.g. fresh sign-in with 403 billing read)
+  //    must NOT outrank a working local Codex default.
+  accountSummary = { state: 'signed-in', billingUnavailable: true };
+  liveAccountModels = accountImageModels;
+  const unknownEntitlementStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(unknownEntitlementStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'codex:image-generation');
+  const unknownEntitlementSubmit = await gateway.submit({ modality: 'image', prompt: 'Unknown entitlement fallback', library: {} }, codexHost);
+  assert.equal(unknownEntitlementSubmit.model.id, 'codex:image-generation');
+
+  // 8. Signed-out + no opendesign key + Codex on Codex host -> still auto-selects codex.
+  accountSummary = { state: 'signed-out' };
+  liveAccountModels = [];
+  const signedOutStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(signedOutStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'codex:image-generation');
+
+  // 9. Non-image modalities (e.g. audio with both AtlasCloud and OpenDesign keys) keep existing BYOK precedence.
+  await gateway.configureProvider('atlascloud', { apiKey: 'atlas-key-audio-test', enabled: true });
+  await gateway.configureProvider('opendesign', { apiKey: 'od-key-priority-test', baseUrl: 'https://cloud.example', enabled: true });
+  gateway.options.fetcher = (async () => Response.json({
+    models: [
+      { model: 'seedream-5.0-flash', kind: 'image', capabilities: { edits: true } },
+      { model: 'elevenlabs-v3', kind: 'audio', capabilities: { text_to_speech: true } },
+    ],
+  })) as Fetcher;
+  await gateway.listModels({ provider: 'opendesign' });
+  const dualProviderStatus = await gateway.status(false, { host: codexHost });
+  assert.equal(dualProviderStatus.capabilities.find(c => c.modality === 'image')?.selectedModelId, 'opendesign:seedream-5.0-flash');
+  assert.equal(dualProviderStatus.capabilities.find(c => c.modality === 'audio')?.selectedModelId, 'atlascloud:suno/chirp-v4');
+}));
+
+test('timeout-triggered Codex circuit-open fast-fail classifies as PROVIDER_UNAVAILABLE instead of TIMEOUT', () => fixture(async store => {
+  const { tracking, events } = fakeTracker();
+  let codexExecCalls = 0;
+  const gateway = new ModelGateway(store, {
+    tracking,
+    maxConcurrentJobs: 1,
+    codexCircuitCooldownMs: 60_000,
+    detect: async () => availableCodexAgent(),
+    codex: async () => {
+      codexExecCalls++;
+      throw withErrorMeta(new Error('Codex image generation timed out after 180s'), {
+        upstreamCode: 'timeout',
+        errorSource: 'local',
+      });
+    },
+  });
+
+  try {
+    const jobs = [];
+    for (let i = 0; i < 3; i++) {
+      jobs.push(await gateway.submit({ modality: 'image', model: 'codex:image-generation', prompt: `Timeout burst ${i}`, library: {} }, codexHost));
+    }
+    for (let step = 0; step < 8; step++) {
+      await gateway.tick();
+      await Promise.all([...gateway.active.values()].map(t => t.done));
+      const states = await Promise.all(jobs.map(j => gateway.getJob(j.id).then(r => r.state)));
+      if (states.every(s => s === 'failed')) break;
+    }
+
+    assert.equal(codexExecCalls, 2, '2 consecutive timeouts should trip circuit and stop queued job 3');
+    while (tracking.pending() > 0) await tracking.flush();
+    const results = events.filter(e => e.event === 'media_generation_result');
+    for (const id of [jobs[0].id, jobs[1].id]) {
+      const timedOut = results.find(e => e.properties.job_id === id);
+      assert.equal(timedOut?.properties.upstream_error_code, 'timeout');
+      assert.equal(timedOut?.properties.error_code, 'TIMEOUT');
+      assert.equal(timedOut?.properties.failure_phase, 'generating');
+    }
+    const fastFailed = results.find(e => e.properties.job_id === jobs[2].id);
+    assert.equal(fastFailed?.properties.upstream_error_code, 'codex_circuit_open');
+    assert.equal(fastFailed?.properties.error_code, 'PROVIDER_UNAVAILABLE');
+    assert.equal(fastFailed?.properties.error_category, 'provider_unavailable');
+    assert.equal(fastFailed?.properties.failure_phase, 'precheck');
+
+    // Also verify message-only fallback when upstreamCode metadata is absent.
+    assert.equal(
+      mediaGenerationError(
+        new Error('CODEX_IMAGE_CIRCUIT_OPEN: Local Codex image generation is paused due to repeated failures (timeout) (5m cooldown).'),
+        'precheck',
+      ),
+      'PROVIDER_UNAVAILABLE',
+    );
+  } finally {
+    await gateway.close();
   }
 }));

@@ -71,10 +71,10 @@ describe('WebMCP registration and invocation tracking', () => {
     expect(JSON.stringify(track.mock.calls)).not.toContain('PRIVATE_ACTION');
   });
 
-  it('covers exactly the 31 public descriptors through the real registrar, preserving schema, signals and replies', async () => {
+  it('covers exactly the 32 public descriptors through the real registrar, preserving schema, signals and replies', async () => {
     const original = [...buildOpenMotionWebMcpTools(vi.fn()), ...buildStudioTools({ current: {} as never })];
     expect([...webMcpToolNames].sort()).toEqual(original.map(tool => tool.name).sort());
-    expect(webMcpToolNames).toHaveLength(31);
+    expect(webMcpToolNames).toHaveLength(32);
     const exposed = phase1Tools.filter(tool => !tool.name.startsWith('openmotion_game_'));
     expect(original.slice(0, exposed.length).map(tool => tool.inputSchema)).toEqual(exposed.map(tool => tool.inputSchema));
     const reply = { ok: true, privateResult: 'PRIVATE_CONTENT' };
@@ -110,6 +110,27 @@ describe('WebMCP registration and invocation tracking', () => {
     }
     expect(JSON.stringify(track.mock.calls)).not.toContain('PRIVATE');
     expect(track.mock.calls.every(([event]) => event.startsWith('webmcp_'))).toBe(true);
+  });
+
+  it('exposes the export-only cloud project archive schema when cloud mode is enabled', async () => {
+    const request = vi.fn();
+    const archiveTool = buildOpenMotionWebMcpTools(request, {
+      cloud: true,
+      publicOrigin: 'https://motion.example.test',
+    }).find(tool => tool.name === 'openmotion_project_archive')!;
+    expect(archiveTool).toBeDefined();
+    expect(archiveTool.description).toContain('https://motion.example.test/motion-api/project-archives/import');
+    expect(archiveTool.description).not.toContain('sourcePath');
+    const rejected = await archiveTool.execute({ action: 'import', sourcePath: '/tmp/a.zip', requestId: 'req-1' });
+    expect(rejected).toMatchObject({ isError: true, error: { code: 'INVALID_ARGUMENT', applied: false } });
+    expect(request).not.toHaveBeenCalled();
+
+    const relativeTools = buildOpenMotionWebMcpTools(request, { cloud: true, publicOrigin: '' });
+    const relativeArchive = relativeTools.find(tool => tool.name === 'openmotion_project_archive')!;
+    const relativeGetProject = relativeTools.find(tool => tool.name === 'openmotion_get_project')!;
+    expect(relativeArchive.description).toContain('POST /motion-api/project-archives/import?requestId=<stable-id>');
+    expect(relativeGetProject.description).toContain('(/mcp)');
+    expect(relativeGetProject.description).not.toContain('open-design.ai');
   });
 
   it('reports export actions and closed error dimensions without forwarding arbitrary error fields', async () => {
