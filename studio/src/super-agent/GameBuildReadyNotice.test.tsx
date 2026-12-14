@@ -24,8 +24,13 @@ const building: BuildWaitRecord = {
   chatId: 'chat-1', artifactId: 'game:g1', title: 'Fruit Catch', startedAt: 1000, phase: 'building', updatedAt: 0,
 };
 
-function conversation(state: string, buildPhase?: string) {
-  return { conversation: { state, artifacts: [{ id: 'game:g1', ...(buildPhase ? { buildPhase } : {}) }] } } as unknown as Awaited<ReturnType<typeof getSuperAgentChat>>;
+function conversation(state: string, buildPhase?: string, title?: string) {
+  return {
+    conversation: {
+      state,
+      artifacts: [{ id: 'game:g1', ...(buildPhase ? { buildPhase } : {}), ...(title !== undefined ? { title } : {}) }],
+    },
+  } as unknown as Awaited<ReturnType<typeof getSuperAgentChat>>;
 }
 
 async function flush() {
@@ -85,6 +90,36 @@ describe('GameBuildReadyNotice', () => {
     unmount();
   });
 
+  it('follows the game name the agent gives while the run is still going', async () => {
+    writeBuildWait({ ...building, title: 'Make a game where a basket catches falling fruit and the speed keeps rising' });
+    chatFetch.mockResolvedValue(conversation('running', 'building', '  Orchard Catch  '));
+    const unmount = mount();
+    await flush();
+    expect(readBuildWait()).toMatchObject({ phase: 'building', title: 'Orchard Catch' });
+    expect(notify).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it('keeps the current name when the artifact has no title yet', async () => {
+    writeBuildWait(building);
+    chatFetch.mockResolvedValue(conversation('running', 'building', '   '));
+    const unmount = mount();
+    await flush();
+    expect(readBuildWait()).toMatchObject({ phase: 'building', title: 'Fruit Catch' });
+    unmount();
+  });
+
+  it('finishes with the final game name and announces it', async () => {
+    writeBuildWait({ ...building, title: 'Make a game where a basket catches falling fruit' });
+    chatFetch.mockResolvedValue(conversation('idle', 'ready', 'Orchard Catch'));
+    const unmount = mount();
+    await flush();
+    expect(readBuildWait()).toMatchObject({ phase: 'ready', title: 'Orchard Catch', notified: true });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith('Your game is ready', 'Orchard Catch');
+    unmount();
+  });
+
   it('stops following a chat that was deleted', async () => {
     writeBuildWait(building);
     chatFetch.mockRejectedValue(new Error('CONVERSATION_NOT_FOUND'));
@@ -106,6 +141,48 @@ describe('GameBuildReadyNotice', () => {
     expect(readBuildWait()?.notified).toBe(true);
     await flush();
     expect(notify).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it('resolves a superseded versioned building placeholder to its ready replacement while polling', async () => {
+    writeBuildWait({ ...building, artifactId: 'game:g1@1', title: 'Draft Game' });
+    chatFetch.mockResolvedValue({
+      conversation: {
+        state: 'idle',
+        artifacts: [
+          {
+            id: 'game:g1@1',
+            kind: 'game-project',
+            projectId: 'g1',
+            buildPhase: 'building',
+            playableRevision: '1',
+            title: 'Draft Game',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+          {
+            id: 'game:g1@4',
+            kind: 'game-project',
+            projectId: 'g1',
+            buildPhase: 'ready',
+            playableRevision: '4',
+            title: 'Orchard Catch',
+            createdAt: 2000,
+            updatedAt: 2000,
+            presentedAt: 2000,
+          },
+        ],
+      },
+    } as unknown as Awaited<ReturnType<typeof getSuperAgentChat>>);
+    const unmount = mount();
+    await flush();
+    expect(readBuildWait()).toMatchObject({
+      artifactId: 'game:g1@4',
+      phase: 'ready',
+      title: 'Orchard Catch',
+      notified: true,
+    });
+    expect(notify).toHaveBeenCalledWith('Your game is ready', 'Orchard Catch');
     unmount();
   });
 });
