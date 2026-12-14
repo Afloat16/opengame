@@ -447,16 +447,16 @@ test('openmotion-game prioritizes multimodal discovery, 3-view->3D slot, and man
   assert.match(gameStart.content, /\*\*Audio & BGM\*\*[\s\S]*game-audio\.md/);
   assert.match(gameStart.content, /BGM-only generation does not upgrade/);
 
-  // Shared gameAssetInstructions stays aligned with SKILL.md (read-only discovery first + mandatory sign-in/subscription handoff)
+  // Shared gameAssetInstructions stays aligned with Kernel v2 (read-only discovery first + mandatory sign-in/subscription handoff)
   assert.doesNotMatch(gameAssetInstructions, /Pure code-driven gameplay-first games.*without calling/);
-  assert.doesNotMatch(gameAssetInstructions, /do not call openmotion_open_preview/);
+  assert.doesNotMatch(gameAssetInstructions, /do not call (?:openmotion_open_preview|opendesign_present)/);
   assert.doesNotMatch(gameAssetInstructions, /build a playable code-placeholder prototype first/i);
   assert.doesNotMatch(gameAssetInstructions, /Pause in one turn with two clear choices/i);
   assert.match(gameAssetInstructions, /do not proactively offer or fall back to code-placeholder assets to bypass official multimodal generation/i);
   assert.match(gameAssetInstructions, /read-only live capability discovery first/);
   assert.match(gameAssetInstructions, /orthographic 3-view turnaround images into Image-to-3D/);
-  assert.match(gameAssetInstructions, /agent_media_signed_out.*MUST call openmotion_open_preview/);
-  assert.match(gameAssetInstructions, /agent_media_upgrade_free.*agent_media_upgrade_go.*MUST call openmotion_open_preview/);
+  assert.match(gameAssetInstructions, /agent_media_signed_out.*MUST call opendesign_present/);
+  assert.match(gameAssetInstructions, /agent_media_upgrade_free.*agent_media_upgrade_go.*MUST call opendesign_present/);
   assert.match(gameAssetInstructions, /requires subscribing to OpenDesign Plus/);
   assert.match(gameAssetInstructions, /looping BGM/);
 
@@ -492,15 +492,13 @@ test('openmotion-game prioritizes multimodal discovery, 3-view->3D slot, and man
   const discoverModalities = (capabilityDiscoverTool.inputSchema as { properties: { modality: { enum: string[] } } }).properties.modality.enum;
   assert.ok(!mediaUseModalities.includes('3d'), 'openmotion_media_use modality enum must not silently claim 3d support');
   assert.ok(discoverModalities.includes('3d'), 'openmotion_capability_discover modality enum must support 3d');
-  for (const [label, text] of [
-    ['openmotion-game/SKILL.md', gameStart.content],
-    ['shared/game-contract.ts#gameAssetInstructions', gameAssetInstructions],
-  ] as const) {
-    assert.match(text, /openmotion_capability_discover\([^)]*modality:\s*"3d"|openmotion_capability_discover\([^)]*modality="3d"/, `${label} must route 3D discovery via openmotion_capability_discover`);
-    assert.doesNotMatch(text, /openmotion_media_use\([^)]*modality\s*[:=]\s*["']3d["']/, `${label} must never pass modality "3d" to openmotion_media_use`);
-    assert.doesNotMatch(text, /\(\+\s*["']3d["']\s+on 3D briefs\)/, `${label} must not imply passing "3d" into openmotion_media_use`);
-    assert.doesNotMatch(text, /refreshAccount\s*[:=]\s*true/, `${label} must not reference nonexistent refreshAccount parameter on openmotion_media_use`);
-  }
+  assert.match(gameStart.content, /openmotion_capability_discover\([^)]*modality:\s*"3d"|openmotion_capability_discover\([^)]*modality="3d"/, 'openmotion-game/SKILL.md must route 3D discovery via openmotion_capability_discover');
+  assert.doesNotMatch(gameStart.content, /openmotion_media_use\([^)]*modality\s*[:=]\s*["']3d["']/, 'openmotion-game/SKILL.md must never pass modality "3d" to openmotion_media_use');
+  assert.doesNotMatch(gameStart.content, /\(\+\s*["']3d["']\s+on 3D briefs\)/, 'openmotion-game/SKILL.md must not imply passing "3d" into openmotion_media_use');
+  assert.doesNotMatch(gameStart.content, /refreshAccount\s*[:=]\s*true/, 'openmotion-game/SKILL.md must not reference nonexistent refreshAccount parameter on openmotion_media_use');
+  assert.match(gameAssetInstructions, /opendesign_discover\([^)]*target="capabilities",\s*modality="3d"/, 'shared/game-contract.ts#gameAssetInstructions must route 3D discovery via opendesign_discover(target="capabilities", modality="3d")');
+  assert.doesNotMatch(gameAssetInstructions, /openmotion_(?:game|media|assets|open|capability|present)/, 'shared/game-contract.ts#gameAssetInstructions must not emit legacy openmotion_* tool names');
+  assert.doesNotMatch(gameAssetInstructions, /openmotion:\/\//, 'shared/game-contract.ts#gameAssetInstructions must use opendesign:// workflow URIs');
 
   // Playable ad MRAID dual-gate invariant: execute the documented lifecycle snippet directly against a mock MRAID container.
   assert.match(playable.content, /mraidReady\s*&&\s*mraidViewable/);
@@ -627,7 +625,42 @@ test('openmotion-game prioritizes multimodal discovery, 3-view->3D slot, and man
     assert.match(prompt, /without startsWith\('\/'\) guards/, `${label} must align with cloud-publish asset loading guard`);
     assert.match(prompt, /\$\{gameIntentPrecedenceInstructions\}/, `${label} must keep PR #246 intent precedence`);
     assert.match(prompt, /\$\{wechatPublishInstructions\}/, `${label} must keep PR #246 WeChat publish contract`);
+    assert.match(prompt, /\$\{gameSdkAndPlaygamaInstructions\}/, `${label} must route OpenDesignGameSDK and Playgama workflows`);
   }
+  assert.match(superAgentSource, /const gameSdkAndPlaygamaInstructions =[\s\S]*id="game\/sdk"[\s\S]*id="game\/playgama"/);
+
+  const gameSdk = await getWorkflow('sdk', 'game');
+  assert.match(gameSdk.content, /window\.OpenDesignGameSDK/);
+  for (const code of ['AD001', 'AD002', 'AD003', 'AD004']) {
+    assert.match(gameSdk.content, new RegExp(`\\b${code}\\b`), `game-sdk.md must document ${code}`);
+  }
+  assert.match(gameSdk.content, /window\.__OM_ADS_TEST__/);
+  assert.match(gameSdk.content, /"ads"\s*:\s*\{/);
+
+  const opendesignGameStart = await readFile(new URL('opendesign/references/game/start.md', skillRoot), 'utf8');
+  assert.match(opendesignGameStart, /opendesign:\/\/workflow\/game\/sdk/);
+  assert.match(opendesignGameStart, /opendesign:\/\/workflow\/game\/playgama/);
+  assert.match(opendesignGameStart, /"playgama"/);
+  // Read-only game consultation grounding, search resilience, localized titles, and anti-leakage (G-04/G-05/G-06)
+  assert.match(opendesignGameStart, /opendesign_catalog\(kind="templates"/);
+  assert.match(opendesignGameStart, /action="get"/);
+  assert.match(opendesignGameStart, /APK/i);
+  assert.match(opendesignGameStart, /0 hits/i);
+  assert.match(opendesignGameStart, /paged/i);
+  assert.match(opendesignGameStart, /official localized title/i);
+  assert.match(opendesignGameStart, /only when the user actually asks for multiplayer or paid generation/i);
+  const gameLookupDoc = await readFile(new URL('openmotion-game/references/game-lookup.md', skillRoot), 'utf8');
+  for (const [label, doc] of [
+    ['opendesign/references/game/start.md', opendesignGameStart],
+    ['openmotion-game/SKILL.md', gameStart.content],
+    ['openmotion-game/references/game-lookup.md', gameLookupDoc],
+  ] as const) {
+    assert.doesNotMatch(doc, /Little Prince|Beardie Craft|小王子|胡子大叔/i, `${label} must stay general without hardcoded game titles`);
+  }
+  assert.match(gameLookupDoc, /opendesign_catalog\(kind="templates", action="search", studio="game"/);
+  assert.match(gameLookupDoc, /action="get"/);
+  assert.match(gameLookupDoc, /APK/i);
+  assert.match(gameLookupDoc, /official localized/i);
 
   // Specialist reference docs stay decoupled (zero sibling links or sibling section refs).
   const findSiblingRefLinks = (body: string, relFile: string): string[] => {
@@ -705,4 +738,11 @@ test('thin routers obey size budget, isolate model scaffolding, and video helper
     const text = await readFile(new URL(name, scriptsDir), 'utf8');
     assert.doesNotMatch(text, /skills\/openmotion-(?:director|production|recreate|template-to-video|video-to-template)\b/, name);
   }
+});
+
+test('native preview guidance handles OAuth workspace recovery in a built-in browser', async () => {
+  const native = await getWorkflow('native');
+  assert.match(native.content, /Auth\/workspace gate in built-in browser/);
+  assert.match(native.content, /do not misreport the project as broken or loop on retries/);
+  assert.match(native.content, /Never volunteer this cookie-isolation detail unprompted/);
 });
