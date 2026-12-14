@@ -37,7 +37,7 @@ export const openDesignVideoModels: readonly OpenDesignVideoEntry[] = [
     label: 'Magi-2',
     badge: 'New',
     tagline: '1080p cinematic video with built-in synchronized audio.',
-    durations: { min: 4, max: 5, default: 4 },
+    durations: { min: 4, max: 5, default: 5 },
     resolutions: ['1080p'],
     ratios: ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'],
   },
@@ -163,16 +163,19 @@ export function defaultVideoFeatureChoices(feature: VideoFeatureId): VideoFeatur
 
 export function videoFeaturePrompt(feature: VideoFeatureId, prompt: string, choices: VideoFeatureChoices = {}): string {
   const userText = prompt.trim();
-  if (!userText) return '';
+  return userText ? videoFeaturePromptPrefix(feature, choices) + userText : '';
+}
+
+export function videoFeaturePromptPrefix(feature: VideoFeatureId, choices: VideoFeatureChoices = {}): string {
   const spec = videoFeatures[feature];
   const parts = spec.controls.map(control => {
     const selected = control.choices.find(choice => choice.value === choices[control.key]) ?? defaultVideoFeatureChoice(control);
     return selected.prompt;
   });
   if (feature === 'camera-control') {
-    return `Camera direction: ${parts.join(', ')}. Scene: ${userText}`;
+    return `Camera direction: ${parts.join(', ')}. Scene: `;
   }
-  return `Multi-shot direction: ${parts.join(', ')}. Story: ${userText}`;
+  return `Multi-shot direction: ${parts.join(', ')}. Story: `;
 }
 
 /** Pure capability check (provider-agnostic): whether a model can run this video feature. */

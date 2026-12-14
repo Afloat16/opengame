@@ -18,6 +18,7 @@ import {
   type ExternalPlayableEntry,
   type ExternalPlayableProbe,
 } from '../../../../shared/external-playable-feed';
+import { apiUrl } from '../../../../shared/api-paths';
 import type { GameCard } from '../../../../shared/game-contract';
 import { genreCovers } from './gameCatalog';
 
@@ -29,10 +30,10 @@ export {
   type ExternalPlayableProbe,
 };
 
-export const EXTERNAL_PLAYABLE_FEED_ENDPOINT = '/motion-api/games/external-feed';
+export const EXTERNAL_PLAYABLE_FEED_ENDPOINT = apiUrl('games/external-feed');
 
 export function externalCoverProxyUrl(gameId: string): string {
-  return `/motion-api/games/external-cover/${encodeURIComponent(gameId)}`;
+  return apiUrl(`games/external-cover/${encodeURIComponent(gameId)}`);
 }
 
 const COVER_ORIGIN_FAILURE_THRESHOLD = 3;
@@ -171,6 +172,7 @@ export function resetExternalCoverOriginHealthForTest(): void {
     if (entry.proxy.timer !== null) clearTimeout(entry.proxy.timer);
   }
   coverOriginFailures.clear();
+  warmedExternalOrigins.clear();
   notifyCoverHealthListeners();
 }
 
@@ -193,12 +195,9 @@ function applyCatalog(catalog: ExternalPlayableCatalog) {
   const nextGames: GameCard[] = [];
   for (const item of catalog.games) {
     const card = toExternalPlayableGameCard(item, catalog.generatedAt, genreCovers[item.genre] ?? null);
-    // Keep card.cover on the same-origin proxy URL so non-leaderboard surfaces (posters,
-    // assets, tiles) never break when a third-party cover CDN is blocked; LeaderboardRow
-    // reads externalMeta.coverUrl directly first and falls back to this proxy and local art.
-    card.cover = isAllowedExternalCoverUrl(item.coverUrl, item.provider)
-      ? externalCoverProxyUrl(item.id)
-      : (genreCovers[item.genre] ?? null);
+    if (isAllowedExternalCoverUrl(item.coverUrl, item.provider)) {
+      card.cover = externalCoverProxyUrl(item.id);
+    }
     nextMeta.set(item.id, item);
     nextGameById.set(item.id, card);
     nextGames.push(card);
@@ -281,18 +280,57 @@ export function useExternalPlayableGames(enabled = true): GameCard[] {
   return games;
 }
 
+const PLAYGAMA_EXPORT_SLUG_RE = /^\/export\/game\/([a-z0-9][a-z0-9-]{0,120})\/?$/i;
+const warmedExternalOrigins = new Set<string>();
+
+function isPlaygamaHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'playgama.com' || lower.endsWith('.playgama.com');
+}
+
+function preconnectOriginOnce(origin: string): void {
+  if (!origin || warmedExternalOrigins.has(origin)) return;
+  warmedExternalOrigins.add(origin);
+  preconnect(origin);
+}
+
 /**
- * Warm DNS + TLS connections to external H5 game hosts (and known companion asset CDNs) before navigation.
+ * Derive the inner Playgama game bundle subdomain (`https://<slug>.games.playgama.com`) from
+ * a `/export/game/<slug>` embed URL so hover/active preconnect warms the gameplay host too.
  */
-export function warmExternalGameOrigins(embedUrl: string | null | undefined): void {
+export function playgamaGameSubdomainOrigin(embedUrl: string | null | undefined): string | null {
+  if (!embedUrl) return null;
+  try {
+    const parsed = new URL(embedUrl);
+    if (parsed.protocol !== 'https:' || !isPlaygamaHostname(parsed.hostname)) return null;
+    const match = PLAYGAMA_EXPORT_SLUG_RE.exec(parsed.pathname);
+    return match ? `https://${match[1].toLowerCase()}.games.playgama.com` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Warm non-CORS DNS + TLS connections to external H5 game hosts (and companion asset CDNs)
+ * before iframe navigation. Pass `includeGameSubdomain` on hover/focus or active lookahead so
+ * per-game subdomains are warmed on intent without opening a burst of connections on mount.
+ */
+export function warmExternalGameOrigins(
+  embedUrl: string | null | undefined,
+  options?: { includeGameSubdomain?: boolean },
+): void {
   if (!embedUrl) return;
   try {
     const parsed = new URL(embedUrl);
     if (parsed.protocol !== 'https:') return;
-    preconnect(parsed.origin);
-    if (parsed.hostname === 'playgama.com' || parsed.hostname.endsWith('.playgama.com')) {
-      preconnect('https://static.playgama.com');
-      preconnect('https://api.playgama.com');
+    preconnectOriginOnce(parsed.origin);
+    if (isPlaygamaHostname(parsed.hostname)) {
+      preconnectOriginOnce('https://static.playgama.com');
+      preconnectOriginOnce('https://api.playgama.com');
+      if (options?.includeGameSubdomain) {
+        const gameSubdomain = playgamaGameSubdomainOrigin(embedUrl);
+        if (gameSubdomain) preconnectOriginOnce(gameSubdomain);
+      }
     }
   } catch {
     /* ignore malformed external urls */
