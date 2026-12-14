@@ -13,44 +13,51 @@ export type OpenDesignVideoEntry = {
   tagline: string;
   durations: { min: number; max: number; default: number };
   resolutions: readonly string[];
+  ratios: readonly string[];
 };
 
 /**
  * OpenDesign video models verified against core/amr + live API.
  * Order reflects menu priority: flagship & newly onboarded models first.
+ * TODO(OPEND-5839): `durations`, `resolutions`, and `ratios` below are offline-only fallback bounds;
+ * live `/api/v1/media/models` capabilities always take precedence in `videoFeatureParameters()`.
  */
 export const openDesignVideoModels: readonly OpenDesignVideoEntry[] = [
   {
     modelId: 'doubao-seedance-2-5-260628',
     label: 'Seedance 2.5',
     badge: 'Popular',
-    tagline: '4–30s cinematic video up to 1080p with native audio.',
+    tagline: 'Cinematic video up to 1080p with native audio.',
     durations: { min: 4, max: 30, default: 5 },
     resolutions: ['480p', '720p', '1080p'],
+    ratios: ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9', 'adaptive'],
   },
   {
     modelId: 'magi-2',
     label: 'Magi-2',
     badge: 'New',
-    tagline: '4–30s 1080p cinematic video with built-in synchronized audio.',
-    durations: { min: 4, max: 30, default: 5 },
+    tagline: '1080p cinematic video with built-in synchronized audio.',
+    durations: { min: 4, max: 5, default: 5 },
     resolutions: ['1080p'],
+    ratios: ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'],
   },
   {
     modelId: 'doubao-seedance-2-5-flash-261115',
     label: 'Seedance 2.5 Flash',
     badge: 'New',
-    tagline: 'Fast 4–30s generation at 480p/720p with native audio.',
+    tagline: 'Fast generation at 480p/720p with native audio.',
     durations: { min: 4, max: 30, default: 5 },
     resolutions: ['480p', '720p'],
+    ratios: ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9', 'adaptive'],
   },
   {
     modelId: 'wan-2.7',
     label: 'Wan 2.7',
     badge: 'Popular',
-    tagline: '2–15s 720p/1080p video with built-in synchronized audio.',
+    tagline: '720p/1080p video with built-in synchronized audio.',
     durations: { min: 2, max: 15, default: 5 },
     resolutions: ['720p', '1080p'],
+    ratios: ['16:9', '9:16', '1:1', '4:3', '3:4', 'adaptive'],
   },
 ];
 
@@ -156,16 +163,19 @@ export function defaultVideoFeatureChoices(feature: VideoFeatureId): VideoFeatur
 
 export function videoFeaturePrompt(feature: VideoFeatureId, prompt: string, choices: VideoFeatureChoices = {}): string {
   const userText = prompt.trim();
-  if (!userText) return '';
+  return userText ? videoFeaturePromptPrefix(feature, choices) + userText : '';
+}
+
+export function videoFeaturePromptPrefix(feature: VideoFeatureId, choices: VideoFeatureChoices = {}): string {
   const spec = videoFeatures[feature];
   const parts = spec.controls.map(control => {
     const selected = control.choices.find(choice => choice.value === choices[control.key]) ?? defaultVideoFeatureChoice(control);
     return selected.prompt;
   });
   if (feature === 'camera-control') {
-    return `Camera direction: ${parts.join(', ')}. Scene: ${userText}`;
+    return `Camera direction: ${parts.join(', ')}. Scene: `;
   }
-  return `Multi-shot direction: ${parts.join(', ')}. Story: ${userText}`;
+  return `Multi-shot direction: ${parts.join(', ')}. Story: `;
 }
 
 /** Pure capability check (provider-agnostic): whether a model can run this video feature. */

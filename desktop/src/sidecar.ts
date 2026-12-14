@@ -3,6 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { RuntimeEnv, runtimeEnv } from '../../shared/runtime-env.ts';
 import type { DesktopLogger } from './logger.ts';
 
 const HEALTH_POLL_INTERVALS_MS = [40, 80, 120, 180, 250] as const;
@@ -21,7 +22,7 @@ export function resolveSidecarRuntimeBinary(options: {
   exists?: (candidate: string) => boolean;
 } = {}): string {
   const env = options.env ?? process.env;
-  const override = env.MOTION_NODE_BINARY?.trim();
+  const override = runtimeEnv.with(env).get('nodeBinary');
   if (override) return override;
 
   const platform = options.platform ?? process.platform;
@@ -49,36 +50,54 @@ export function resolveSidecarRuntimeBinary(options: {
   return execPath;
 }
 
-export function augmentDesktopPath(basePath = process.env.PATH || ''): string {
-  if (process.platform === 'win32') return basePath;
+export function augmentDesktopPath(basePath = process.env.PATH || '', platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
   const home = os.homedir();
-  const candidates = [
-    '/opt/homebrew/bin',
-    '/opt/homebrew/sbin',
-    '/usr/local/bin',
-    path.join(home, '.local', 'bin'),
-    path.join(home, '.volta', 'bin'),
-    path.join(home, '.asdf', 'shims'),
-  ];
-  const nvmDir = path.join(home, '.nvm', 'versions', 'node');
-  if (existsSync(nvmDir)) {
-    try {
-      const versions = readdirSync(nvmDir).sort().reverse();
-      if (versions[0]) {
-        candidates.push(path.join(nvmDir, versions[0], 'bin'));
+  const delimiter = platform === 'win32' ? ';' : path.delimiter;
+  const candidates = platform === 'win32'
+    ? [
+        path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Microsoft', 'WinGet', 'Links'),
+        path.join(home, 'scoop', 'shims'),
+        path.join(env.ProgramData || 'C:\\ProgramData', 'chocolatey', 'bin'),
+        path.join(env.ProgramFiles || 'C:\\Program Files', 'ffmpeg', 'bin'),
+        path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'ffmpeg', 'bin'),
+        path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'ffmpeg', 'bin'),
+      ]
+    : [
+        '/opt/homebrew/bin',
+        '/opt/homebrew/sbin',
+        '/usr/local/bin',
+        path.join(home, '.local', 'bin'),
+        path.join(home, '.volta', 'bin'),
+        path.join(home, '.asdf', 'shims'),
+      ];
+  if (platform !== 'win32') {
+    const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+    if (existsSync(nvmDir)) {
+      try {
+        const versions = readdirSync(nvmDir).sort().reverse();
+        if (versions[0]) {
+          candidates.push(path.join(nvmDir, versions[0], 'bin'));
+        }
+      } catch {
+        // Ignore unreadable nvm directory.
       }
-    } catch {
-      // Ignore unreadable nvm directory.
     }
   }
-  const existing = basePath.split(path.delimiter).filter(Boolean);
+  const existing = basePath.split(delimiter).filter(Boolean);
+  const existingKeys = new Set(existing.map(dir => (platform === 'win32' ? dir.toLowerCase() : dir)));
   const merged = [...existing];
   for (const dir of candidates) {
-    if (existsSync(dir) && !merged.includes(dir)) {
-      merged.unshift(dir);
+    const key = platform === 'win32' ? dir.toLowerCase() : dir;
+    if (existsSync(dir) && !existingKeys.has(key)) {
+      existingKeys.add(key);
+      if (platform === 'win32') {
+        merged.push(dir);
+      } else {
+        merged.unshift(dir);
+      }
     }
   }
-  return merged.join(path.delimiter);
+  return merged.join(delimiter);
 }
 
 export async function findFreePort(host = '127.0.0.1'): Promise<number> {
@@ -195,8 +214,8 @@ export class DesktopSidecarManager {
   async start(options: {
     onProgress?: (stage: 'engine' | 'agents' | 'account' | 'ready', message: string) => void;
   } = {}): Promise<{ appUrl: string; apiOrigin: string; managed: boolean }> {
-    const devUrl = process.env.MOTION_DESKTOP_DEV_URL?.trim();
-    const devApi = process.env.MOTION_DESKTOP_API_URL?.trim();
+    const devUrl = runtimeEnv.get('desktopDevUrl');
+    const devApi = runtimeEnv.get('desktopApiUrl');
     if (devUrl && devApi) {
       this._appUrl = devUrl;
       this._origin = devApi;
@@ -226,17 +245,19 @@ export class DesktopSidecarManager {
       ...process.env,
       PATH: augmentDesktopPath(process.env.PATH || ''),
       ELECTRON_RUN_AS_NODE: '1',
-      PORT: String(port),
-      HOST: '127.0.0.1',
-      MOTION_PARENT_PID: String(process.pid),
-      MOTION_DATA_DIR: this.dataDir,
-      MOTION_DESKTOP_APP: '1',
-      MOTION_SHARED_EDITOR: '0',
-      MOTION_DESKTOP_LOG_DIR: this.logDir,
-      MOTION_HEADLESS: '1',
-      MOTION_OPEN_BROWSER: '0',
       HYPERFRAMES_HEADLESS: '1',
-      MOTION_DEPLOYMENT_MODE: process.env.MOTION_DEPLOYMENT_MODE || 'local',
+      ...RuntimeEnv.childEnv({
+        port,
+        host: '127.0.0.1',
+        parentPid: process.pid,
+        dataDir: this.dataDir,
+        desktopApp: '1',
+        sharedEditor: '0',
+        desktopLogDir: this.logDir,
+        headless: '1',
+        openBrowser: '0',
+        deploymentMode: runtimeEnv.get('deploymentMode') || 'local',
+      }),
     };
 
     const nodeBin = resolveSidecarRuntimeBinary({ env });

@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { uuid } from '../tracking/core.ts';
 import type { HostContext } from '../tracking/host.ts';
 import { withProcessLock } from './process-lock.ts';
+import { workbuddyConfigDirectory } from '../scripts/workbuddy-config.mjs';
 import {
   ERROR_CODE_PATTERN,
   SESSION_ID_PATTERN,
@@ -108,8 +109,8 @@ function resolveClaudeConfigDir(explicit?: string, env: NodeJS.ProcessEnv = proc
 }
 
 function resolveWorkbuddyConfigDir(explicit?: string, env: NodeJS.ProcessEnv = process.env): string {
-  const configured = explicit?.trim() || env.WORKBUDDY_CONFIG_DIR?.trim();
-  return configured ? path.resolve(configured) : path.join(os.homedir(), '.workbuddy');
+  const configured = explicit?.trim();
+  return configured ? path.resolve(configured) : workbuddyConfigDirectory(os.homedir(), env);
 }
 
 function parseTraceIdFromTraceparent(value: unknown): string | undefined {
@@ -594,7 +595,7 @@ export function parseClaudeSessionTurns(
     const turnId = typeof rec.uuid === 'string' && SHORT_ID_PATTERN.test(rec.uuid)
       ? rec.uuid
       : `claude_turn_${rawTurns.length}`;
-    current = {
+    const turn: RawTurn = {
       turnId,
       startedMs: ts,
       endedMs: ts,
@@ -614,7 +615,8 @@ export function parseClaudeSessionTurns(
       hasAssistantActivity: false,
       closedByNextUser: false,
     };
-    rawTurns.push(current);
+    rawTurns.push(turn);
+    return turn;
   };
 
   for (const rec of records) {
@@ -693,7 +695,7 @@ export function parseClaudeSessionTurns(
       }
 
       if (rec.isMeta === true || !extracted.text) continue;
-      startTurn(rec, extracted.text);
+      current = startTurn(rec, extracted.text);
       continue;
     }
 

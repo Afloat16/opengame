@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import http from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { DesignError, DesignProjects, designHttp } from '../design-projects.ts';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  DesignError,
+  DesignProjects,
+  allowDesignExportNoSandbox,
+  designExportSandboxWarning,
+  buildBlockedResourceWarning,
+  designHttp,
+  dispatchDesignTool,
+  isAllowedVisualExportRequest,
+  launchDesignHeadlessBrowser,
+} from '../design-projects.ts';
 import { readProjectZip } from '../shared/project-zip.ts';
 import { browserExecutable } from '../browser.ts';
 
@@ -121,6 +134,26 @@ test('design project lifecycle: create blank/template, revision conflict, idempo
     const removed = await service.remove(dup.id, 'req-del-ok');
     assert.equal(removed.deletedId, dup.id);
   } finally { await cleanup(); }
+});
+
+test('files an Agent changed in place become one Agent version, and unchanged files add none (OPEND-6489)', async () => {
+  const { service, cleanup } = await tempService();
+  try {
+    const created = await service.create({ requestId: 'req-agent', title: 'Deck' });
+    assert.equal((await service.recordAgentChange(created.id)).version, null, 'nothing changed since creation');
+
+    await writeFile(path.join(service.projectDir(created.id), created.entry), '<!doctype html><html><body><h1>Agent edit</h1></body></html>');
+    const recorded = await service.recordAgentChange(created.id);
+    assert.equal(recorded.version?.source, 'agent');
+    assert.equal(recorded.project.revision, (await service.get(created.id)).revision);
+    assert.equal((await service.listVersions(created.id)).currentVersionId, recorded.version?.id);
+
+    assert.equal((await service.recordAgentChange(created.id)).version, null, 'the same files are not recorded twice');
+    assert.equal(await service.shelfProject(created.id), undefined, 'a project kept on disk has no Shelf project');
+    await assert.rejects(service.recordAgentChange('00000000-0000-4000-8000-0000000000ff'), (e: unknown) => e instanceof DesignError && e.code === 'NOT_FOUND');
+  } finally {
+    await cleanup();
+  }
 });
 
 test('version restore switches between distinct snapshots with identical files and entry', async () => {
@@ -696,6 +729,918 @@ test('sandboxed design raw and template preview routes expose CORS headers for s
     assert.equal(tplPreflight.headers.get('access-control-allow-origin'), '*');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await cleanup();
+  }
+});
+
+const execFileAsync = promisify(execFile);
+
+test('importPath rejects corrupt ZIP without triggering unhandledRejection under strict mode', async () => {
+  const { dir, cleanup } = await tempService();
+  try {
+    const corruptZip = path.join(dir, 'corrupt.zip');
+    await writeFile(corruptZip, Buffer.from('not-a-valid-zip-file'));
+    const moduleUrl = pathToFileURL(path.resolve('design-projects.ts')).href;
+    const script = `
+      import assert from 'node:assert/strict';
+      import http from 'node:http';
+      import { DesignError, DesignProjects, designHttp } from ${JSON.stringify(moduleUrl)};
+
+      const dataDir = ${JSON.stringify(dir)};
+      const corruptZip = ${JSON.stringify(corruptZip)};
+      const service = new DesignProjects(dataDir);
+
+      // 1. Direct importPath call must reject cleanly without an unhandled rejection.
+      await assert.rejects(
+        () => service.importPath(corruptZip),
+        err => err instanceof DesignError && err.code === 'INVALID_ARGUMENT',
+      );
+
+      // 2. HTTP JSON sourcePath import route must return 400 without crashing the server.
+      const server = http.createServer(async (req, res) => {
+        const url = new URL(req.url || '/', 'http://127.0.0.1');
+        const handled = await designHttp(req, res, url, dataDir, 'http://127.0.0.1', async () => ({ sourcePath: corruptZip }));
+        if (!handled) { res.writeHead(404); res.end(); }
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      try {
+        const res = await fetch(\`http://127.0.0.1:\${port}/api/design/import\`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePath: corruptZip }),
+        });
+        assert.equal(res.status, 400);
+        const body = await res.json();
+        assert.equal(body.error?.code, 'INVALID_ARGUMENT');
+      } finally {
+        await new Promise(resolve => server.close(resolve));
+      }
+
+      // Let an extra timer turn pass so strict mode would crash if any dangling rejection existed.
+      await new Promise(resolve => setTimeout(resolve, 25));
+      process.stdout.write('STRICT_OK');
+    `;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ['--experimental-strip-types', '--unhandled-rejections=strict', '--input-type=module', '-e', script],
+      { timeout: 15_000 },
+    );
+    assert.equal(stdout, 'STRICT_OK');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('visual export rejects non-HTML and missing filePath entries before rendering', async () => {
+  const { service, cleanup } = await tempService();
+  try {
+    const project = await service.create({ requestId: 'exp-entry-create', scenario: 'prototype', title: 'Entry Validation' });
+    await service.write(project.id, {
+      requestId: 'exp-entry-files',
+      expectedRevision: project.revision,
+      files: [
+        { path: 'diagram.svg', content: '<svg xmlns="http://www.w3.org/2000/svg"><script>fetch("http://127.0.0.1:9/x")</script></svg>' },
+        { path: 'notes.txt', content: 'plain text' },
+      ],
+    });
+
+    for (const format of ['png', 'pdf', 'pptx'] as const) {
+      await assert.rejects(
+        () => service.exportProject(project.id, { format, filePath: 'diagram.svg' }),
+        (error: unknown) => error instanceof DesignError && error.code === 'INVALID_ARGUMENT' && error.status === 400,
+        `${format} export must reject SVG entry because isolated HTML CSP only applies to text/html`,
+      );
+      await assert.rejects(
+        () => service.exportProject(project.id, { format, filePath: 'notes.txt' }),
+        (error: unknown) => error instanceof DesignError && error.code === 'INVALID_ARGUMENT' && error.status === 400,
+        `${format} export must reject text entry`,
+      );
+      await assert.rejects(
+        () => service.exportProject(project.id, { format, filePath: 'missing.html' }),
+        (error: unknown) => error instanceof DesignError && error.code === 'NOT_FOUND' && error.status === 404,
+        `${format} export must reject missing entry`,
+      );
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test('visual export isolates network traffic against loopback SSRF probes and reports blocked external resources', { timeout: 60_000 }, async t => {
+  if (!await browserExecutable().catch(() => null)) {
+    t.skip('Chrome or Chromium is unavailable');
+    return;
+  }
+  const { dir, service, cleanup } = await tempService();
+  let probeTcpHits = 0;
+  let probeHttpHits = 0;
+  const probeEvents: string[] = [];
+  const probeServer = http.createServer((req, res) => {
+    probeHttpHits++;
+    probeEvents.push(`http ${req.method} ${req.url}`);
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ssrf-hit');
+  });
+  probeServer.on('connection', socket => {
+    probeTcpHits++;
+    probeEvents.push(`tcp ${socket.remoteAddress}:${socket.remotePort}`);
+  });
+  await new Promise<void>(resolve => probeServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: probePort } = probeServer.address() as { port: number };
+  const probeOrigin = `http://127.0.0.1:${probePort}`;
+
+  const apiServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks: Buffer[] = [];
+    const readBody = async () => {
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    };
+    const handled = await designHttp(req, res, url, dir, 'http://127.0.0.1', readBody);
+    if (!handled) { res.writeHead(404); res.end(); }
+  });
+  await new Promise<void>(resolve => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+
+  try {
+    const project = await service.create({ requestId: 'ssrf-create', scenario: 'deck', title: 'SSRF Isolation Deck' });
+    await service.write(project.id, {
+      requestId: 'ssrf-write',
+      expectedRevision: project.revision,
+      files: [{
+        path: 'index.html',
+        content: `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="preconnect" href="${probeOrigin}" />
+  <link rel="preconnect" href="https://127.0.0.1:${probePort}" />
+  <link rel="dns-prefetch" href="https://ssrf-probe.invalid" />
+  <link rel="stylesheet" href="${probeOrigin}/external.css" />
+  <style>
+    @font-face { font-family: BlockedFont; src: url("${probeOrigin}/blocked.woff2"); }
+    html, body { margin: 0; font-family: BlockedFont, sans-serif; }
+    .slide { display: none; width: 1920px; height: 1080px; background: #102040; color: #fff; }
+    .slide.active { display: block; }
+  </style>
+</head>
+<body>
+  <section class="slide active">
+    <h1>Slide One</h1>
+    <img src="${probeOrigin}/pixel.png" alt="" />
+    <iframe src="${probeOrigin}/ssrf-probe"></iframe>
+  </section>
+  <section class="slide">
+    <h1>Slide Two</h1>
+  </section>
+  <script>
+    fetch('${probeOrigin}/ssrf-fetch').catch(() => {});
+    try { navigator.sendBeacon('${probeOrigin}/ssrf-beacon', '1'); } catch {}
+    try { new WebSocket('ws://127.0.0.1:${probePort}/ssrf-ws'); } catch {}
+    try { window.open('${probeOrigin}/ssrf-popup'); } catch {}
+  </script>
+</body>
+</html>`,
+      }],
+    });
+
+    const pdf = await service.exportProject(project.id, { format: 'pdf' });
+    assert.equal(pdf.data.subarray(0, 4).toString('utf8'), '%PDF');
+    assert.equal(probeTcpHits, 0, 'PDF export must make zero TCP connections to external/loopback probe');
+    assert.equal(probeHttpHits, 0, 'PDF export must make zero HTTP requests to external/loopback probe');
+    assert.ok((pdf as { blockedExternalResources?: string[] }).blockedExternalResources?.length, 'PDF export should report blocked external resources');
+    assert.ok((pdf as { warnings?: string[] }).warnings?.length, 'PDF export should report a missing-resource warning');
+
+    const png = await service.exportProject(project.id, { format: 'png' });
+    assert.deepEqual(png.data.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    assert.equal(probeTcpHits, 0, 'PNG export must make zero TCP connections to external/loopback probe');
+    assert.equal(probeHttpHits, 0, 'PNG export must make zero HTTP requests to external/loopback probe');
+
+    const pptx = await service.exportProject(project.id, { format: 'pptx' });
+    assert.equal(pptx.data.subarray(0, 2).toString('utf8'), 'PK');
+    const pptxEntries = readProjectZip(pptx.data);
+    assert.ok(pptxEntries.has('ppt/slides/slide1.xml'));
+    assert.ok(pptxEntries.has('ppt/slides/slide2.xml'));
+    assert.equal(probeTcpHits, 0, 'PPTX export must make zero TCP connections to external/loopback probe');
+    assert.equal(probeHttpHits, 0, 'PPTX export must make zero HTTP requests to external/loopback probe');
+
+    // HTTP endpoint surfaces warning headers when external resources are blocked.
+    const httpRes = await fetch(`http://127.0.0.1:${apiPort}/api/design/projects/${project.id}/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'pdf' }),
+    });
+    assert.equal(httpRes.status, 200);
+    assert.ok(Number(httpRes.headers.get('x-openmotion-blocked-external-resources')) > 0);
+    assert.match(httpRes.headers.get('x-openmotion-export-warning') ?? '', /blocked/i);
+    assert.equal(probeTcpHits, 0, `HTTP PDF export must make zero TCP connections (${probeEvents.join('; ')})`);
+    assert.equal(probeHttpHits, 0, `HTTP PDF export must make zero HTTP requests (${probeEvents.join('; ')})`);
+
+    // MCP dispatch returns blockedExternalResources and warnings.
+    const mcpResult = await dispatchDesignTool('motion_design_project', {
+      action: 'export', projectId: project.id, format: 'png',
+    }, dir, 'http://127.0.0.1') as { blockedExternalResources?: string[]; warnings?: string[] };
+    assert.ok(mcpResult.blockedExternalResources?.length);
+    assert.ok(mcpResult.warnings?.length);
+    assert.equal(probeTcpHits, 0, `MCP PNG export must make zero TCP connections (${probeEvents.join('; ')})`);
+    assert.equal(probeHttpHits, 0, `MCP PNG export must make zero HTTP requests (${probeEvents.join('; ')})`);
+  } finally {
+    await new Promise<void>(resolve => apiServer.close(() => resolve()));
+    await new Promise<void>(resolve => probeServer.close(() => resolve()));
+    await cleanup();
+  }
+});
+
+test('visual export renders local images, local fonts, data/blob images, and multi-slide decks cleanly under isolation', { timeout: 60_000 }, async t => {
+  if (!await browserExecutable().catch(() => null)) {
+    t.skip('Chrome or Chromium is unavailable');
+    return;
+  }
+  const { service, cleanup } = await tempService();
+  try {
+    const project = await service.create({ requestId: 'local-assets-create', scenario: 'deck', title: 'Local Assets Deck' });
+    // Tiny valid 1x1 PNG pixel for both local file and inline data/blob URLs.
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    );
+    await mkdir(path.join(project.path, 'assets'), { recursive: true });
+    await mkdir(path.join(project.path, 'fonts'), { recursive: true });
+    await writeFile(path.join(project.path, 'assets/badge.png'), tinyPng);
+    await copyFile(path.resolve('tests/fixtures/fonts/orbitron.ttf'), path.join(project.path, 'fonts/orbitron.ttf'));
+
+    const hydrated = await service.get(project.id);
+    const dataUri = `data:image/png;base64,${tinyPng.toString('base64')}`;
+    await service.write(project.id, {
+      requestId: 'local-assets-write',
+      expectedRevision: hydrated.revision,
+      files: [
+        { path: 'theme.css', content: ':root { --theme-ready: 1; } html, body { margin: 0; padding: 0; }' },
+        { path: 'data.json', content: JSON.stringify({ ok: true }) },
+        {
+          path: 'reference-ok.html',
+          content: '<!doctype html><html><body style="margin:0;width:1920px;height:1080px;background:#0a9955"></body></html>',
+        },
+        {
+          path: 'index.html',
+          content: `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="./theme.css?v=1" />
+  <style>
+    @font-face {
+      font-family: 'LocalOrbitron';
+      src: url('./fonts/orbitron.ttf') format('truetype');
+    }
+    .slide { display: none; width: 1920px; height: 1080px; font-family: 'LocalOrbitron', monospace; }
+    .slide.active { display: block; }
+    #status { width: 1920px; height: 1080px; background: #cc2222; }
+    #slide-two { background: #1c4ed8; color: #fff; }
+  </style>
+</head>
+<body>
+  <section class="slide active" id="status">
+    <img id="local-img" src="./assets/badge.png" alt="" style="opacity:0" />
+    <img id="data-img" src="${dataUri}" alt="" style="opacity:0" />
+    <img id="blob-img" alt="" style="opacity:0" />
+  </section>
+  <section class="slide" id="slide-two">
+    <h1>Slide Two</h1>
+  </section>
+  <script type="application/json" id="speaker-notes">["First slide note", "Second slide note"]</script>
+  <script>
+    (async () => {
+      const waitImg = img => img.complete && img.naturalWidth > 0
+        ? Promise.resolve(true)
+        : new Promise(resolve => {
+            img.addEventListener('load', () => resolve(img.naturalWidth > 0), { once: true });
+            img.addEventListener('error', () => resolve(false), { once: true });
+          });
+      const blobBytes = Uint8Array.from(atob('${tinyPng.toString('base64')}'), ch => ch.charCodeAt(0));
+      const blobImg = document.getElementById('blob-img');
+      blobImg.src = URL.createObjectURL(new Blob([blobBytes], { type: 'image/png' }));
+
+      const [localOk, dataOk, blobOk, jsonRes, fontFaces] = await Promise.all([
+        waitImg(document.getElementById('local-img')),
+        waitImg(document.getElementById('data-img')),
+        waitImg(blobImg),
+        fetch('./data.json').then(r => r.json()).catch(() => ({ ok: false })),
+        document.fonts.load('48px "LocalOrbitron"').catch(() => []),
+      ]);
+      const cssOk = getComputedStyle(document.documentElement).getPropertyValue('--theme-ready').trim() === '1';
+      if (localOk && dataOk && blobOk && jsonRes.ok === true && cssOk && fontFaces.length > 0) {
+        document.getElementById('status').style.background = '#0a9955';
+      }
+    })();
+  </script>
+</body>
+</html>`,
+        },
+      ],
+    });
+
+    const referencePng = await service.exportProject(project.id, { format: 'png', filePath: 'reference-ok.html' });
+    const exportedPng = await service.exportProject(project.id, { format: 'png' });
+    assert.deepEqual(exportedPng.data, referencePng.data, 'Local CSS, image, font, JSON fetch, data: image and blob: image must all load in isolated export');
+    assert.equal(exportedPng.blockedExternalResources, undefined);
+    assert.equal(exportedPng.warnings, undefined);
+
+    const exportedPdf = await service.exportProject(project.id, { format: 'pdf' });
+    assert.equal(exportedPdf.data.subarray(0, 4).toString('utf8'), '%PDF');
+    assert.equal(exportedPdf.blockedExternalResources, undefined);
+
+    const exportedPptx = await service.exportProject(project.id, { format: 'pptx' });
+    assert.equal(exportedPptx.data.subarray(0, 2).toString('utf8'), 'PK');
+    const pptxFiles = readProjectZip(exportedPptx.data);
+    assert.ok(pptxFiles.has('ppt/slides/slide1.xml'));
+    assert.ok(pptxFiles.has('ppt/slides/slide2.xml'));
+    assert.ok(pptxFiles.has('ppt/notesSlides/notesSlide1.xml'));
+    assert.ok(pptxFiles.has('ppt/notesSlides/notesSlide2.xml'));
+    assert.equal(exportedPptx.blockedExternalResources, undefined);
+
+    // Same-snapshot HTML iframe shells (used by shipped dashboard templates) render cleanly while staying isolated.
+    const shellProject = await service.create({ requestId: 'iframe-shell-create', scenario: 'deck', title: 'Iframe Shell' });
+    await service.write(shellProject.id, {
+      requestId: 'iframe-shell-write',
+      expectedRevision: shellProject.revision,
+      files: [
+        {
+          path: 'index.html',
+          content: '<!doctype html><html><head><style>html,body{margin:0;width:1920px;height:1080px;background:#cc2222}iframe{width:100%;height:100%;border:0;display:block}</style></head><body><iframe src="./assets/template.html"></iframe></body></html>',
+        },
+        {
+          path: 'assets/template.html',
+          content: '<!doctype html><html><body style="margin:0;width:1920px;height:1080px;background:#0a9955"></body></html>',
+        },
+      ],
+    });
+    const shellPng = await service.exportProject(shellProject.id, { format: 'png' });
+    assert.deepEqual(shellPng.data, referencePng.data, 'Same-snapshot HTML iframe shell must render inner HTML template');
+    assert.equal(shellPng.blockedExternalResources, undefined);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('launchDesignHeadlessBrowser keeps sandbox enabled by default and allows downgrade only on opted-in Linux exports', async () => {
+  const launched: Array<Record<string, unknown>> = [];
+  const probes: string[] = [];
+  let active = true;
+  let browserClosed = 0;
+  const fakeBrowser = {
+    async newPage() {
+      return {
+        async goto(url: string) { probes.push(url); },
+        async waitForFunction() { return { async jsonValue() { return { active }; } }; },
+        async close() {},
+      };
+    },
+    async close() { browserClosed++; },
+  } as any;
+  const okPuppeteer = {
+    launch: async (opts: Record<string, unknown>) => {
+      launched.push(opts);
+      return fakeBrowser;
+    },
+  };
+
+  for (const platform of ['linux', 'darwin', 'win32'] as const) {
+    launched.length = 0;
+    await launchDesignHeadlessBrowser(okPuppeteer, {
+      executablePath: '/usr/bin/chrome',
+      mode: 'export',
+      allowedOrigin: 'http://127.0.0.1:45678',
+      env: {},
+      platform,
+    });
+    assert.equal(launched.length, 1);
+    const args = launched[0].args as string[];
+    assert.equal(launched[0].pipe, true);
+    assert.ok(args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+    assert.ok(args.includes('--disable-background-networking'));
+    assert.ok(args.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'));
+    assert.ok(args.includes('--proxy-server=http://127.0.0.1:45678'));
+    assert.ok(args.includes('--proxy-bypass-list=<-loopback>;127.0.0.1:45678'));
+    assert.ok(!args.includes('--no-sandbox'), `default ${platform} launch must keep sandbox enabled`);
+    assert.ok(!args.includes('--disable-gpu-sandbox'), `default ${platform} launch must not disable GPU sandbox`);
+    assert.ok(!args.includes('--disable-setuid-sandbox'));
+  }
+  assert.deepEqual(probes, ['chrome://sandbox/']);
+
+  active = false;
+  await assert.rejects(
+    () => launchDesignHeadlessBrowser(okPuppeteer, {
+      executablePath: '/usr/bin/chrome',
+      mode: 'export',
+      allowedOrigin: 'http://127.0.0.1:45678',
+      env: {},
+      platform: 'linux',
+    }),
+    (error: unknown) => error instanceof DesignError
+      && error.code === 'UNSUPPORTED'
+      && error.status === 503
+      && error.message.includes('Could not verify active Chromium PID and network namespaces and Seccomp-BPF sandboxing'),
+  );
+  assert.equal(browserClosed, 1);
+  active = true;
+
+  // Linux sandbox startup error must NOT silently auto-fallback to --no-sandbox.
+  let attempts = 0;
+  const failingPuppeteer = {
+    launch: async () => {
+      attempts++;
+      throw new Error('Failed to launch the browser process: No usable sandbox / zygote namespace error');
+    },
+  };
+  await assert.rejects(
+    () => launchDesignHeadlessBrowser(failingPuppeteer, {
+      executablePath: '/usr/bin/chrome',
+      mode: 'export',
+      allowedOrigin: 'http://127.0.0.1:45678',
+      env: {},
+      platform: 'linux',
+    }),
+    (error: unknown) => error instanceof DesignError
+      && error.code === 'UNSUPPORTED'
+      && error.status === 503
+      && error.message.includes('unprivileged user namespaces')
+      && !error.message.includes('OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT=1'),
+  );
+  assert.equal(attempts, 1, 'must fail closed without automatic --no-sandbox retry');
+
+  // Explicit opt-in applies only on Linux + export mode.
+  assert.equal(allowDesignExportNoSandbox({ OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' }, 'linux'), true);
+  assert.equal(allowDesignExportNoSandbox({ OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' }, 'darwin'), false);
+  assert.equal(allowDesignExportNoSandbox({ OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' }, 'win32'), false);
+  assert.equal(allowDesignExportNoSandbox({ OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: 'true' }, 'linux'), false);
+
+  launched.length = 0;
+  probes.length = 0;
+  await launchDesignHeadlessBrowser(okPuppeteer, {
+    executablePath: '/usr/bin/chrome',
+    mode: 'export',
+    allowedOrigin: 'http://127.0.0.1:45678',
+    env: { OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' },
+    platform: 'linux',
+  });
+  assert.match(designExportSandboxWarning({ OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' }, 'linux') ?? '', /WARNING: Chromium sandbox disabled/);
+  assert.equal(designExportSandboxWarning({}, 'linux'), undefined);
+  const linuxOptInArgs = launched[0].args as string[];
+  assert.ok(linuxOptInArgs.includes('--no-sandbox'));
+  assert.ok(linuxOptInArgs.includes('--disable-setuid-sandbox'));
+  assert.ok(!linuxOptInArgs.includes('--disable-gpu-sandbox'));
+  assert.deepEqual(probes, []);
+
+  for (const mode of ['cloud', 'hybrid', 'unknown']) {
+    const env = { APP_DEPLOYMENT_MODE: mode, OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' };
+    assert.match(designExportSandboxWarning(env, 'linux') ?? '', /WARNING: Ignoring/);
+    assert.equal(allowDesignExportNoSandbox(env, 'linux'), false);
+    launched.length = 0;
+    await launchDesignHeadlessBrowser(okPuppeteer, {
+      executablePath: '/usr/bin/chrome',
+      mode: 'export',
+      allowedOrigin: 'http://127.0.0.1:45678',
+      env,
+      platform: 'linux',
+    });
+    const args = launched[0].args as string[];
+    assert.ok(!args.includes('--no-sandbox'));
+    assert.ok(!args.includes('--disable-setuid-sandbox'));
+  }
+
+  // Non-Linux export and comment-preview NEVER drop the sandbox even when the env var is set.
+  for (const platform of ['darwin', 'win32'] as const) {
+    launched.length = 0;
+    await launchDesignHeadlessBrowser(okPuppeteer, {
+      executablePath: '/usr/bin/chrome',
+      mode: 'export',
+      allowedOrigin: 'http://127.0.0.1:45678',
+      env: { OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' },
+      platform,
+    });
+    const args = launched[0].args as string[];
+    assert.ok(!args.includes('--no-sandbox'), `export on ${platform} must never disable sandbox`);
+    assert.ok(!args.includes('--disable-setuid-sandbox'));
+  }
+  launched.length = 0;
+  probes.length = 0;
+  await launchDesignHeadlessBrowser(okPuppeteer, {
+    executablePath: '/usr/bin/chrome',
+    mode: 'comment-preview',
+    env: { OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' },
+    platform: 'linux',
+  });
+  const previewArgs = launched[0].args as string[];
+  assert.ok(!previewArgs.includes('--no-sandbox'), 'comment-preview on linux must never disable sandbox');
+  assert.ok(!previewArgs.includes('--disable-setuid-sandbox'));
+  assert.deepEqual(probes, ['chrome://sandbox/']);
+
+  active = false;
+  await assert.rejects(
+    () => launchDesignHeadlessBrowser(okPuppeteer, {
+      executablePath: '/usr/bin/chrome',
+      mode: 'comment-preview',
+      env: { OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT: '1' },
+      platform: 'linux',
+    }),
+    /Could not verify active Chromium PID and network namespaces and Seccomp-BPF sandboxing/,
+  );
+  assert.equal(browserClosed, 2);
+});
+
+test('isAllowedVisualExportRequest enforces snapshot-only origins, single entry navigation, and CSP-scoped data/blob types', () => {
+  const baseUrl = 'http://127.0.0.1:41234';
+  const pageUrl = `${baseUrl}/index.html`;
+
+  assert.equal(isAllowedVisualExportRequest({
+    url: pageUrl, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: true, loadedEntry: false,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: pageUrl, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: true, loadedEntry: true,
+  }), false, 'second main-frame navigation must be blocked');
+  assert.equal(isAllowedVisualExportRequest({
+    url: `${baseUrl}/other.html`, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: true, loadedEntry: false,
+  }), false, 'navigation to non-entry page must be blocked');
+  assert.equal(isAllowedVisualExportRequest({
+    url: `${baseUrl}/assets/template.html`, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: false, loadedEntry: true, subframeNavigations: 0,
+  }), true, 'same-snapshot HTML subframe must be allowed for iframe-shell templates');
+  assert.equal(isAllowedVisualExportRequest({
+    url: pageUrl, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: false, loadedEntry: true, subframeNavigations: 0,
+  }), false, 'self-embedding subframe must be blocked');
+  assert.equal(isAllowedVisualExportRequest({
+    url: `${baseUrl}/diagram.svg`, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: false, loadedEntry: true, subframeNavigations: 0,
+  }), false, 'non-HTML local subframe must be blocked');
+  assert.equal(isAllowedVisualExportRequest({
+    url: `${baseUrl}/assets/template.html`, baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: false, loadedEntry: true, subframeNavigations: 16,
+  }), false, 'subframe navigations beyond the cap must be blocked');
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'http://127.0.0.1:43610/ssrf-probe', baseUrl, pageUrl, resourceType: 'document', isNavigation: true, isMainFrame: false, loadedEntry: true, subframeNavigations: 0,
+  }), false, 'external/other-port subframe navigation must be blocked');
+
+  assert.equal(isAllowedVisualExportRequest({
+    url: `${baseUrl}/styles.css?v=2`, baseUrl, pageUrl, resourceType: 'stylesheet', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'http://127.0.0.1:43610/ssrf', baseUrl, pageUrl, resourceType: 'fetch', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'http://127.0.0.1:41234.evil.example/x.js', baseUrl, pageUrl, resourceType: 'script', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'file:///etc/passwd', baseUrl, pageUrl, resourceType: 'fetch', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'data:image/png;base64,AA==', baseUrl, pageUrl, resourceType: 'image', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'data:font/woff2;base64,AA==', baseUrl, pageUrl, resourceType: 'font', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'data:audio/wav;base64,AA==', baseUrl, pageUrl, resourceType: 'media', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'data:text/javascript,alert(1)', baseUrl, pageUrl, resourceType: 'script', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'data:text/html,<h1>x</h1>', baseUrl, pageUrl, resourceType: 'document', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'blob:null/1234-5678', baseUrl, pageUrl, resourceType: 'image', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: `blob:${baseUrl}/1234-5678`, baseUrl, pageUrl, resourceType: 'media', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), true);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'blob:null/1234-5678', baseUrl, pageUrl, resourceType: 'script', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'blob:null/1234-5678', baseUrl, pageUrl, resourceType: 'font', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+  assert.equal(isAllowedVisualExportRequest({
+    url: 'blob:https://evil.example/1234-5678', baseUrl, pageUrl, resourceType: 'image', isNavigation: false, isMainFrame: true, loadedEntry: true,
+  }), false);
+});
+
+test('blocked-resource warnings report exact totals and stay well formed when samples are truncated', () => {
+  const urls = (count: number) => Array.from({ length: count }, (_, index) => `https://cdn${index}.example/app.css`);
+
+  // One resource: no "more" suffix, no stray punctuation.
+  const single = buildBlockedResourceWarning(urls(1));
+  assert.equal(
+    single,
+    'Isolated export blocked 1 external resource(s): https://cdn0.example/app.css. Bundle local copies in the project if they are required.',
+  );
+
+  // Up to three resources are previewed without a remainder count.
+  for (const count of [2, 3]) {
+    const warning = buildBlockedResourceWarning(urls(count));
+    assert.match(warning, new RegExp(`blocked ${count} external resource\\(s\\): `));
+    assert.doesNotMatch(warning, /more/);
+  }
+
+  // Above the preview length the remainder is the real difference.
+  for (const count of [5, 20]) {
+    const warning = buildBlockedResourceWarning(urls(count), count);
+    assert.ok(warning.includes(` (+${count - 3} more)`), warning);
+  }
+
+  // 25 blocked URLs but only 20 stored samples: the total still comes from the counter.
+  const truncatedSamples = urls(20);
+  const truncated = buildBlockedResourceWarning(truncatedSamples, 25);
+  assert.ok(truncated.startsWith('Isolated export blocked 25 external resource(s): '), truncated);
+  assert.ok(truncated.includes(' (+22 more)'), truncated);
+  assert.doesNotMatch(truncated, /\+1[0-9]+\+/, 'must never render a malformed "(+N+ more)" remainder');
+
+  // Only the higher tracking cap produces a lower-bound label, stated in words.
+  const lowerBound = buildBlockedResourceWarning(truncatedSamples, 500, true);
+  assert.ok(lowerBound.startsWith('Isolated export blocked at least 500 external resource(s): '), lowerBound);
+  assert.ok(lowerBound.includes(' (+497 or more)'), lowerBound);
+  assert.doesNotMatch(lowerBound, /\+\+|\+\d+\+/);
+
+  // A total lower than the stored samples is clamped instead of producing a negative remainder.
+  assert.ok(buildBlockedResourceWarning(urls(4), 2).includes('blocked 4 external resource(s)'));
+});
+
+test('exportProject reports an accurate blocked-resource count above the stored sample cap', { timeout: 90_000 }, async t => {
+  if (!await browserExecutable().catch(() => null)) {
+    t.skip('Chrome or Chromium is unavailable');
+    return;
+  }
+  const { dir, service, cleanup } = await tempService();
+  const probe = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end();
+  });
+  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', () => resolve()));
+  const probeOrigin = `http://127.0.0.1:${(probe.address() as { port: number }).port}`;
+  const apiServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks: Buffer[] = [];
+    const readBody = async () => {
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    };
+    const handled = await designHttp(req, res, url, dir, 'http://127.0.0.1', readBody);
+    if (!handled) { res.writeHead(404); res.end(); }
+  });
+  await new Promise<void>(resolve => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  try {
+    const project = await service.create({ requestId: 'blocked-count-create', scenario: 'prototype', title: 'Blocked Count' });
+    const images = Array.from({ length: 25 }, (_, index) => `<img src="${probeOrigin}/pixel-${index}.png" alt="" />`).join('\n    ');
+    await service.write(project.id, {
+      requestId: 'blocked-count-write',
+      expectedRevision: project.revision,
+      files: [{
+        path: 'index.html',
+        content: `<!doctype html><html><head><style>html,body{margin:0;width:1440px;height:900px}</style></head><body>\n    ${images}\n  </body></html>`,
+      }],
+    });
+
+    const exported = await service.exportProject(project.id, { format: 'png' });
+    assert.equal(exported.blockedExternalResources?.length, 20, 'only the sample cap is returned');
+    assert.equal(exported.blockedExternalResourceCount, 25, 'the reported count reflects every unique blocked URL');
+    assert.equal(exported.blockedExternalCountIsLowerBound, undefined);
+    const warning = exported.warnings?.[0] ?? '';
+    assert.ok(warning.startsWith('Isolated export blocked 25 external resource(s): '), warning);
+    assert.ok(warning.includes(' (+22 more)'), warning);
+    assert.doesNotMatch(warning, /\+\d+\+/);
+
+    // The HTTP endpoint exposes the same accurate total.
+    const res = await fetch(`http://127.0.0.1:${apiPort}/api/design/projects/${project.id}/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'png' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-openmotion-blocked-external-resources'), '25');
+    assert.match(res.headers.get('x-openmotion-export-warning') ?? '', /blocked 25 external resource\(s\)/);
+    await res.arrayBuffer();
+  } finally {
+    await new Promise<void>(resolve => apiServer.close(() => resolve()));
+    await new Promise<void>(resolve => probe.close(() => resolve()));
+    await cleanup();
+  }
+});
+
+test('poster and document scenarios scaffold, normalize aliases, filter lists, and round-trip via Open Design ZIP (OPEND-6587)', async () => {
+  const { dir, service, cleanup } = await tempService();
+  try {
+    const poster = await service.create({ requestId: 'poster-create-1', scenario: 'poster', title: 'Summer Launch' });
+    assert.equal(poster.scenario, 'poster');
+    assert.equal(poster.entry, 'index.html');
+    const posterHtml = (await service.readFile(poster.id, 'index.html')).content;
+    assert.match(posterHtml, /data-scenario="poster"/);
+    assert.match(posterHtml, /Summer Launch/);
+
+    const doc = await service.create({ requestId: 'doc-create-1', scenario: 'document', title: 'Q3 Strategy' });
+    assert.equal(doc.scenario, 'document');
+    assert.equal(doc.entry, 'index.html');
+    const docHtml = (await service.readFile(doc.id, 'index.html')).content;
+    assert.match(docHtml, /<article>/);
+    assert.match(docHtml, /@media print/);
+
+    const fromSlides = await service.create({ requestId: 'slides-alias-1', scenario: 'slides', title: 'Weekly Sync' });
+    assert.equal(fromSlides.scenario, 'deck');
+    const fromPpt = await service.create({ requestId: 'ppt-alias-1', scenario: 'ppt', title: 'Investor Pitch' });
+    assert.equal(fromPpt.scenario, 'deck');
+    const fromDocAlias = await service.create({ requestId: 'doc-alias-1', scenario: 'doc', title: 'Spec Draft' });
+    assert.equal(fromDocAlias.scenario, 'document');
+
+    assert.equal((await service.list({ scenario: 'poster' })).length, 1);
+    assert.equal((await service.list({ scenario: 'document' })).length, 2);
+    assert.equal((await service.list({ scenario: 'slides' })).length, 2);
+
+    const exportedPoster = await service.exportProject(poster.id, { format: 'open-design' });
+    const posterZip = path.join(dir, 'poster-roundtrip.zip');
+    await writeFile(posterZip, exportedPoster.data);
+    const importedPoster = await service.importPath(posterZip);
+    assert.equal(importedPoster.length, 1);
+    assert.equal(importedPoster[0].scenario, 'poster');
+
+    const exportedDoc = await service.exportProject(doc.id, { format: 'open-design' });
+    const docZip = path.join(dir, 'doc-roundtrip.zip');
+    await writeFile(docZip, exportedDoc.data);
+    const importedDoc = await service.importPath(docZip);
+    assert.equal(importedDoc.length, 1);
+    assert.equal(importedDoc[0].scenario, 'document');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('create rejects unknown design scenarios across service and HTTP API (OPEND-6587)', async () => {
+  const { dir, service, cleanup } = await tempService();
+  const apiServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const readBody = async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    };
+    const handled = await designHttp(req, res, url, dir, 'http://127.0.0.1', readBody);
+    if (!handled) { res.writeHead(404); res.end(); }
+  });
+  await new Promise<void>(resolve => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = apiServer.address() as { port: number };
+  try {
+    await assert.rejects(
+      () => service.create({ requestId: 'invalid-scenario-1', scenario: 'spaceship' }),
+      (err: unknown) => err instanceof DesignError && err.code === 'INVALID_ARGUMENT' && err.status === 400,
+    );
+    await assert.rejects(
+      () => service.create({ requestId: 'invalid-scenario-blank', scenario: '   ' }),
+      (err: unknown) => err instanceof DesignError && err.code === 'INVALID_ARGUMENT' && err.status === 400,
+    );
+
+    const res = await fetch(`http://127.0.0.1:${port}/api/design/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenario: 'spaceship', title: 'Bad Scenario' }),
+    });
+    assert.equal(res.status, 400);
+    const payload = await res.json() as { error?: { code?: string; message?: string } };
+    assert.equal(payload.error?.code, 'INVALID_ARGUMENT');
+    assert.match(payload.error?.message ?? '', /spaceship/);
+    assert.equal((await service.list()).length, 0);
+  } finally {
+    await new Promise<void>(resolve => apiServer.close(() => resolve()));
+    await cleanup();
+  }
+});
+
+test('applyDesignSystem writes DESIGN.md + tokens.css + link onto existing projects, preserves HTML, and keeps catalog HTTP routes intact', async () => {
+  const { dir, service, cleanup } = await tempService();
+  const apiServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await designHttp(req, res, url, dir, 'http://127.0.0.1', async () => ({}));
+    if (!handled) { res.writeHead(404); res.end(); }
+  });
+  await new Promise<void>(resolve => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = apiServer.address() as { port: number };
+  try {
+    // 1. Create a blank project without a design system and author custom HTML content.
+    const created = await service.create({ requestId: 'apply-ds-create', scenario: 'prototype', title: 'Custom App' });
+    assert.equal(created.designSystemId, null);
+    const customHtml = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Custom App</title><style>body { color: var(--fg); background: var(--bg); }</style></head><body><main id="app"><h1>Hand-crafted UI</h1></main><script>window.__custom = 42;</script></body></html>';
+    const authored = await service.write(created.id, {
+      requestId: 'apply-ds-write',
+      expectedRevision: created.revision,
+      files: [{ path: 'index.html', content: customHtml }],
+      summary: 'Author custom prototype',
+    });
+
+    // 2. Apply 'stripe' design system to the existing project.
+    const applied = await service.applyDesignSystem(created.id, 'stripe', {
+      requestId: 'apply-ds-stripe',
+      expectedRevision: authored.project.revision,
+    });
+    assert.equal(applied.designSystemId, 'stripe');
+    assert.equal(applied.project.designSystemId, 'stripe');
+    assert.equal(applied.version.label, 'v3');
+    assert.equal(applied.linkedEntry, 'index.html');
+    assert.deepEqual(applied.files.sort(), ['DESIGN.md', 'index.html', 'tokens.css']);
+
+    const htmlAfter = (await service.readFile(created.id, 'index.html')).content;
+    assert.ok(htmlAfter.includes('<link rel="stylesheet" href="./tokens.css" />'));
+    assert.ok(htmlAfter.includes('Hand-crafted UI'));
+    assert.ok(htmlAfter.includes('window.__custom = 42;'));
+    const tokensAfter = (await service.readFile(created.id, 'tokens.css')).content;
+    assert.ok(tokensAfter.includes('--bg'));
+    const mdAfter = (await service.readFile(created.id, 'DESIGN.md')).content;
+    assert.ok(mdAfter.length > 50);
+
+    // Deterministic Design System audit passes immediately after server-side apply.
+    const checkResult = await service.check(created.id);
+    assert.equal(checkResult.ok, true, JSON.stringify(checkResult.issues));
+    assert.equal(checkResult.designSystemAudit?.ok, true);
+    assert.equal(checkResult.designSystemAudit?.designSystemId, 'stripe');
+
+    // Replaying with the same requestId is idempotent.
+    const replayed = await service.applyDesignSystem(created.id, 'stripe', {
+      requestId: 'apply-ds-stripe',
+      expectedRevision: authored.project.revision,
+    });
+    assert.equal(replayed.revision, applied.revision);
+    assert.equal(replayed.version.id, applied.version.id);
+
+    // Stale expectedRevision fails with 409 VERSION_CONFLICT.
+    await assert.rejects(
+      () => service.applyDesignSystem(created.id, 'apple', {
+        requestId: 'apply-ds-stale',
+        expectedRevision: authored.project.revision,
+      }),
+      (err: unknown) => err instanceof DesignError && err.code === 'VERSION_CONFLICT',
+    );
+
+    // 3. Switch to 'apple' — updates DESIGN.md + tokens.css without duplicating <link>.
+    const switched = await service.applyDesignSystem(created.id, 'apple', {
+      requestId: 'apply-ds-apple',
+    });
+    assert.equal(switched.designSystemId, 'apple');
+    assert.equal(switched.project.designSystemId, 'apple');
+    assert.deepEqual(switched.files.sort(), ['DESIGN.md', 'tokens.css']);
+    const htmlSwitched = (await service.readFile(created.id, 'index.html')).content;
+    assert.equal((htmlSwitched.match(/tokens\.css/g) ?? []).length, 1);
+    assert.ok(htmlSwitched.includes('Hand-crafted UI'));
+
+    // 4. Legacy MCP catalog tool omits entryContent and tokensCss by default, uses phase1 hints, and serves explicit referencePath.
+    const tplSlim = await dispatchDesignTool('motion_design_catalog', { action: 'get_template', id: 'dashboard' }, dir, '') as Record<string, any>;
+    assert.equal('entryContent' in tplSlim, false);
+    assert.equal('dir' in tplSlim.template, false);
+    assert.ok(Array.isArray(tplSlim.files) && tplSlim.files.length > 0);
+    assert.match(tplSlim.hint, /openmotion_design_project/);
+    assert.doesNotMatch(tplSlim.hint, /opendesign_/);
+    const tplRef = await dispatchDesignTool('motion_design_catalog', { action: 'get_template', id: 'dashboard', referencePath: tplSlim.entry }, dir, '') as Record<string, any>;
+    assert.equal('entryContent' in tplRef, false);
+    assert.ok(typeof tplRef.referenceContent === 'string' && tplRef.referenceContent.length > 20);
+
+    const sysSlim = await dispatchDesignTool('motion_design_catalog', { action: 'get_design_system', id: 'stripe' }, dir, '') as Record<string, any>;
+    assert.equal('tokensCss' in sysSlim.system, false);
+    assert.equal('designMd' in sysSlim.system, false);
+    assert.deepEqual(sysSlim.system.files, ['DESIGN.md', 'tokens.css']);
+    assert.match(sysSlim.system.installHint, /openmotion_design_project\(action="apply_design_system"/);
+    assert.doesNotMatch(sysSlim.system.installHint, /opendesign_/);
+    const sysRef = await dispatchDesignTool('motion_design_catalog', { action: 'get_design_system', id: 'stripe', referencePath: 'tokens.css' }, dir, '') as Record<string, any>;
+    assert.equal(sysRef.referencePath, 'tokens.css');
+    assert.equal(sysRef.content, tokensAfter);
+
+    // Phase1 MCP project tool action=apply_design_system writes files server-side without echoing raw CSS/markdown.
+    const phase1Applied = await dispatchDesignTool('motion_design_project', {
+      action: 'apply_design_system',
+      projectId: created.id,
+      designSystemId: 'stripe',
+      expectedRevision: switched.revision,
+      requestId: 'phase1-apply-ds-1',
+    }, dir, '') as Record<string, any>;
+    assert.equal(phase1Applied.projectId, created.id);
+    assert.equal(phase1Applied.designSystemId, 'stripe');
+    assert.deepEqual((phase1Applied.files as string[]).sort(), ['DESIGN.md', 'tokens.css']);
+    assert.equal('tokensCss' in phase1Applied, false);
+    assert.equal('designMd' in phase1Applied, false);
+    assert.ok(JSON.stringify(phase1Applied).length < 1_000);
+
+    // 5. Studio HTTP catalog routes continue serving full system detail and template preview files directly.
+    const httpSys = await fetch(`http://127.0.0.1:${port}/api/design/catalog/systems/stripe`);
+    assert.equal(httpSys.status, 200);
+    const httpSysJson = await httpSys.json() as { system: { id: string; designMd: string; tokensCss: string } };
+    assert.equal(httpSysJson.system.id, 'stripe');
+    assert.ok(httpSysJson.system.designMd.length > 50);
+    assert.ok(httpSysJson.system.tokensCss.includes('--bg'));
+
+    const httpTpl = await fetch(`http://127.0.0.1:${port}/api/design/catalog/templates/dashboard`);
+    assert.equal(httpTpl.status, 200);
+    const httpTplJson = await httpTpl.json() as { template: { id: string; entry: string; files: string[] } };
+    assert.equal(httpTplJson.template.id, 'dashboard');
+    const httpPreview = await fetch(`http://127.0.0.1:${port}/api/design/catalog/templates/dashboard/preview/${httpTplJson.template.entry}`);
+    assert.equal(httpPreview.status, 200);
+    assert.ok((await httpPreview.text()).length > 20);
+  } finally {
+    await new Promise<void>(resolve => apiServer.close(() => resolve()));
     await cleanup();
   }
 });
