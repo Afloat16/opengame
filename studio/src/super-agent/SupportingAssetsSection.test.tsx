@@ -81,7 +81,7 @@ describe('SupportingAssetsSection component', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders horizontal visual rail with unified modality badges, live 3D snapshot, sub-second SFX reset, and centered Lightboxes', async () => {
+  it('renders the visual rail and inline audio, and opens visual assets in the Viewer', async () => {
     mockUseModelThumbnail.mockReturnValue({
       thumbnailUrl: 'data:image/png;base64,fake3drender',
       loading: false,
@@ -232,44 +232,17 @@ describe('SupportingAssetsSection component', () => {
     expect(audioRows[0].querySelectorAll('.om-sa-audio-bar-played')).toHaveLength(0);
     expect(audioRows[0].querySelector('.om-sa-audio-time')?.textContent).toBe('0.5s');
 
-    // Clicking 3D card opens centered 3D Lightbox with ModelAssetPreview (zero right-pane switch!)
     await act(async () => {
       (card3d.querySelector('.om-sa-visual-card-trigger') as HTMLButtonElement).click();
     });
-    await flush();
-    const modelPreview = document.querySelector('[data-testid="mock-model-preview"]');
-    expect(modelPreview).toBeTruthy();
-    expect(modelPreview?.getAttribute('data-model-src')).toBe('/motion-api/assets/glb-duck/versions/v1/file');
-    expect(document.querySelector('.om-sa-lightbox-sub')?.textContent).toContain('1.4 MB');
-    expect(document.querySelector('.om-sa-lightbox-sub')?.textContent).toContain('18.4k 面');
-    expect(document.querySelector('.om-sa-lightbox-sub')?.textContent).not.toContain('script:');
-    expect(onOpenArtifactId).not.toHaveBeenCalled();
-
-    // Explicit "Open in Viewer" inside 3D Lightbox calls onOpenArtifactId and closes lightbox
-    const openViewerBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.om-sa-lightbox-actions button')).find(
-      btn => btn.textContent?.includes('在右侧预览打开') || btn.textContent?.includes('Open in Viewer'),
-    )!;
-    await act(async () => openViewerBtn.click());
-    await flush();
-    expect(onOpenArtifactId).toHaveBeenCalledWith('asset:glb-duck:v1');
+    const imageButtons = visualRail.querySelectorAll<HTMLButtonElement>('.om-sa-visual-card[data-kind="asset-image"] .om-sa-visual-card-trigger');
+    for (const button of imageButtons) {
+      await act(async () => button.click());
+    }
+    expect(onOpenArtifactId.mock.calls).toEqual([
+      ['asset:glb-duck:v1'], ['asset:img-cover:v1'], ['asset:img-duck:v1'],
+    ]);
     expect(document.querySelector('.om-sa-lightbox-popup')).toBeNull();
-
-    // Clicking first image opens navigable Image Lightbox (1 / 2 -> ArrowRight -> 2 / 2)
-    onOpenArtifactId.mockClear();
-    const imgCard = container.querySelector('.om-sa-visual-card[data-kind="asset-image"] .om-sa-visual-card-trigger') as HTMLButtonElement;
-    await act(async () => imgCard.click());
-    await flush();
-    expect(document.querySelector('.om-sa-lightbox-counter')?.textContent?.trim()).toBe('1 / 2');
-    expect(document.querySelector('.om-sa-lightbox-sub')?.textContent).toContain('1024 × 1536');
-    expect(document.querySelector('.om-sa-lightbox-sub')?.textContent).toContain('GPT Image 2');
-
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
-    });
-    await flush();
-    expect(document.querySelector('.om-sa-lightbox-counter')?.textContent?.trim()).toBe('2 / 2');
-    expect(document.querySelector('.om-sa-lightbox-heading')?.textContent).toBe('Duck Concept');
-    expect(onOpenArtifactId).not.toHaveBeenCalled();
 
     act(() => root!.unmount());
     root = null;
@@ -375,7 +348,7 @@ describe('SupportingAssetsSection component', () => {
     expect(container.querySelectorAll('.om-sa-audio-row')).toHaveLength(0);
   });
 
-  it('opens supporting video assets in the centered lightbox without switching the Viewer', async () => {
+  it('opens a supporting video directly in the Viewer', async () => {
     const onOpenArtifactId = vi.fn();
     const videoArtifact: SuperAgentArtifact = {
       id: 'asset:vid-sup-1',
@@ -409,10 +382,8 @@ describe('SupportingAssetsSection component', () => {
     await act(async () => trigger.click());
     await flush();
 
-    expect(onOpenArtifactId).not.toHaveBeenCalled();
-    expect(document.querySelector<HTMLVideoElement>('.om-sa-lightbox-video')?.getAttribute('src')).toContain(
-      '/motion-api/assets/vid-sup-1/versions/v-1/media',
-    );
+    expect(onOpenArtifactId).toHaveBeenCalledExactlyOnceWith(videoArtifact.id);
+    expect(document.querySelector('.om-sa-lightbox-popup')).toBeNull();
   });
 
   it('renders synchronized dot-matrix particle canvases on active live visual and audio generation cards without altering failed cards', async () => {
@@ -482,5 +453,80 @@ describe('SupportingAssetsSection component', () => {
     expect(failedVisual?.getAttribute('data-loading-scheme')).toBeNull();
     expect(failedVisual?.querySelector('canvas.om-sa-particles-canvas')).toBeNull();
     expect(failedVisual?.querySelector('.om-sa-live-visual-stage')).toBeTruthy();
+  });
+
+  it('recovers a failed visual thumbnail when the artifact URL updates to a post-commit version (OPEND-6755)', async () => {
+    const baseArtifact: SuperAgentArtifact = {
+      id: 'pilot-asset:chat-1:assets/star.png',
+      kind: 'asset-image',
+      title: 'Red Star',
+      url: '/cloud-api/super-agent/file-content?chatId=chat-1&rootKey=workspace%3Achat-1&path=assets%2Fstar.png&raw=1&v=req-mid-turn',
+      previewUrl: '/cloud-api/super-agent/file-content?chatId=chat-1&rootKey=workspace%3Achat-1&path=assets%2Fstar.png&raw=1&v=req-mid-turn',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider initialLocale="en">
+          <SupportingAssetsSection
+            assets={[baseArtifact]}
+            onOpenArtifactId={vi.fn()}
+            onOpenInAssets={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const firstImg = container.querySelector<HTMLImageElement>('.om-sa-visual-card-img');
+    expect(firstImg?.getAttribute('src')).toBe(baseArtifact.url);
+
+    // Simulate a mid-turn 404 before Shelf commit.
+    await act(async () => {
+      firstImg!.dispatchEvent(new Event('error'));
+    });
+    await flush();
+    expect(container.querySelector('.om-sa-visual-card-img')).toBeNull();
+
+    // Once Pilot commits the turn to Shelf, the artifact URL advances to the committed version.
+    // Simulate a synchronously-complete image on remount to verify the layout effect clears the skeleton immediately.
+    const completeDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'complete');
+    const widthDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'naturalWidth');
+    const heightDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'naturalHeight');
+    Object.defineProperty(HTMLImageElement.prototype, 'complete', { configurable: true, get: () => true });
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', { configurable: true, get: () => 512 });
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalHeight', { configurable: true, get: () => 512 });
+    try {
+      const committedUrl = '/cloud-api/super-agent/file-content?chatId=chat-1&rootKey=workspace%3Achat-1&path=assets%2Fstar.png&raw=1&v=rev-2';
+      await act(async () => {
+        root!.render(
+          <I18nProvider initialLocale="en">
+            <SupportingAssetsSection
+              assets={[{ ...baseArtifact, url: committedUrl, previewUrl: committedUrl, updatedAt: 2000 }]}
+              onOpenArtifactId={vi.fn()}
+              onOpenInAssets={vi.fn()}
+            />
+          </I18nProvider>,
+        );
+      });
+      await flush();
+
+      const refreshedImg = container.querySelector<HTMLImageElement>('.om-sa-visual-card-img');
+      expect(refreshedImg?.getAttribute('src')).toBe(committedUrl);
+      expect(refreshedImg?.getAttribute('data-loaded')).toBe('true');
+      expect(container.querySelector('.om-sa-visual-skeleton')).toBeNull();
+    } finally {
+      if (completeDesc) Object.defineProperty(HTMLImageElement.prototype, 'complete', completeDesc);
+      else delete (HTMLImageElement.prototype as Partial<HTMLImageElement>).complete;
+      if (widthDesc) Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', widthDesc);
+      else delete (HTMLImageElement.prototype as Partial<HTMLImageElement>).naturalWidth;
+      if (heightDesc) Object.defineProperty(HTMLImageElement.prototype, 'naturalHeight', heightDesc);
+      else delete (HTMLImageElement.prototype as Partial<HTMLImageElement>).naturalHeight;
+    }
   });
 });
