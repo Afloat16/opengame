@@ -1478,5 +1478,10 @@
   "Share what worked well or what went wrong in this session…": "Cuéntanos qué funcionó bien o qué problemas hubo en esta sesión…",
   "Include current session log for debugging": "Adjuntar el registro de la sesión actual para diagnosticar problemas",
   "Download log ZIP": "Descargar registro en ZIP",
-  "Submit feedback": "Enviar comentarios"
+  "Submit feedback": "Enviar comentarios",
+  "Click again to start now": "Haz clic de nuevo para empezar ahora",
+  "Run": "Iniciar",
+  "Request temporarily limited": "Solicitud temporalmente limitada",
+  "This can happen when model traffic is high or your current plan quota is reached. Retry now, or check your plan and credits.": "Esto puede ocurrir cuando hay mucho tráfico en el modelo o se alcanzó la cuota de tu plan actual. Reintenta ahora o revisa tu plan y créditos.",
+  "Check plan & credits": "Revisar plan y créditos"
 }

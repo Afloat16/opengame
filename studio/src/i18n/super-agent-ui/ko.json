@@ -1472,5 +1472,10 @@
   "Share what worked well or what went wrong in this session…": "이번 세션에서 좋았던 점이나 문제가 있었던 점을 알려주세요…",
   "Include current session log for debugging": "문제 해결을 위해 현재 세션 로그 첨부",
   "Download log ZIP": "로그 ZIP 다운로드",
-  "Submit feedback": "피드백 제출"
+  "Submit feedback": "피드백 제출",
+  "Click again to start now": "다시 클릭하여 바로 시작",
+  "Run": "시작",
+  "Request temporarily limited": "요청이 일시적으로 제한되었습니다",
+  "This can happen when model traffic is high or your current plan quota is reached. Retry now, or check your plan and credits.": "모델 트래픽이 많거나 현재 플랜 한도에 도달했을 때 발생할 수 있습니다. 다시 시도하거나 플랜 및 크레딧을 확인하세요.",
+  "Check plan & credits": "플랜 및 크레딧 확인"
 }

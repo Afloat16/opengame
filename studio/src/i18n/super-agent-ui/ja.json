@@ -1472,5 +1472,10 @@
   "Share what worked well or what went wrong in this session…": "このセッションでよかった点や問題点を教えてください…",
   "Include current session log for debugging": "問題の調査用に現在のセッションログを添付する",
   "Download log ZIP": "ログの ZIP をダウンロード",
-  "Submit feedback": "フィードバックを送信"
+  "Submit feedback": "フィードバックを送信",
+  "Click again to start now": "もう一度クリックして今すぐ開始",
+  "Run": "開始",
+  "Request temporarily limited": "リクエストが一時的に制限されています",
+  "This can happen when model traffic is high or your current plan quota is reached. Retry now, or check your plan and credits.": "モデルのアクセス集中や現在のプランの上限到達により発生する場合があります。再試行するか、プランとクレジットをご確認ください。",
+  "Check plan & credits": "プランとクレジットを確認"
 }

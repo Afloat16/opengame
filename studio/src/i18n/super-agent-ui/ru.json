@@ -1477,5 +1477,10 @@
   "Share what worked well or what went wrong in this session…": "Расскажите, что получилось хорошо и какие проблемы возникли во время сеанса…",
   "Include current session log for debugging": "Приложить журнал текущего сеанса для диагностики",
   "Download log ZIP": "Скачать журнал в формате ZIP",
-  "Submit feedback": "Отправить отзыв"
+  "Submit feedback": "Отправить отзыв",
+  "Click again to start now": "Нажмите ещё раз, чтобы запустить сейчас",
+  "Run": "Запуск",
+  "Request temporarily limited": "Запрос временно ограничен",
+  "This can happen when model traffic is high or your current plan quota is reached. Retry now, or check your plan and credits.": "Это может происходить при высокой нагрузке на модель или исчерпании лимита текущего тарифа. Повторите попытку или проверьте тариф и кредиты.",
+  "Check plan & credits": "Проверить тариф и кредиты"
 }

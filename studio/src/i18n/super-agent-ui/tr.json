@@ -1472,5 +1472,10 @@
   "Share what worked well or what went wrong in this session…": "Bu oturumda nelerin iyi gittiğini veya hangi sorunlarla karşılaştığınızı paylaşın…",
   "Include current session log for debugging": "Sorunları incelemek için geçerli oturumun günlüğünü ekle",
   "Download log ZIP": "Günlüğü ZIP olarak indir",
-  "Submit feedback": "Geri bildirim gönder"
+  "Submit feedback": "Geri bildirim gönder",
+  "Click again to start now": "Hemen başlatmak için tekrar tıklayın",
+  "Run": "Başlat",
+  "Request temporarily limited": "İstek geçici olarak sınırlandı",
+  "This can happen when model traffic is high or your current plan quota is reached. Retry now, or check your plan and credits.": "Bu durum model trafiği yüksek olduğunda veya mevcut plan kotanıza ulaşıldığında oluşabilir. Şimdi tekrar deneyin veya plan ve kredilerinizi kontrol edin.",
+  "Check plan & credits": "Plan ve kredileri kontrol et"
 }
