@@ -1,11 +1,17 @@
+import { gamePublishPath, selectedGameRevision } from '../../../../shared/taptap-publish';
 import { gameAssetInstructions, gameGenreLabels, gameGenres, gameSettings, gameStyles, stripGameBriefPromptSuffixes } from '../../../../shared/game-contract';
 import type { CapabilityResourceRef } from '../../../../shared/capability-hub';
-import type { GameCard, GameGenre, GameSetting, GameStyle } from '../../../../shared/game-contract';
-import type { SuperAgentArtifact, SuperAgentContextTag, SuperAgentResourceAttachment } from '../../../../shared/super-agent';
-import { coverUrl, genreLabels, settingLabels, styleLabels } from './gameCatalog';
+import type { GameCard, GameEditableKind, GameGenre, GameSetting, GameStyle } from '../../../../shared/game-contract';
+import {
+  type SuperAgentArtifact,
+  type SuperAgentToolEvent,
+  type SuperAgentContextTag,
+  type SuperAgentResourceAttachment,
+} from '../../../../shared/super-agent';
+import { coverUrl, gameTrialPath, genreLabels, styleLabels, worldSettingLabels } from './gameCatalog';
 
 export function gamePlayPath(id: string): string {
-  return `/motion-api/games/${encodeURIComponent(id)}/play/index.html`;
+  return gameTrialPath(id);
 }
 
 function playerLabel(game: GameCard): string {
@@ -54,6 +60,7 @@ export function toGameCapabilityRef(game: GameCard, displayTitle: string): Capab
 
 export function toGameArtifact(game: GameCard, displayTitle: string): Partial<SuperAgentArtifact> {
   const isExternal = Boolean(game.external);
+  const revision = selectedGameRevision(game.id, game.playUrl);
   return {
     id: `game:${game.id}`,
     kind: 'game-project',
@@ -65,7 +72,7 @@ export function toGameArtifact(game: GameCard, displayTitle: string): Partial<Su
     ...(isExternal ? {} : { projectId: game.id }),
     scenario: game.orientation === 'portrait' ? 'portrait' : 'landscape',
     revision: game.updatedAt,
-    url: game.external ? game.external.url : gamePlayPath(game.id),
+    url: game.external ? game.external.url : revision ? gamePublishPath(game.id, 'play/index.html', revision) : gameTrialPath(game.id, game.templatePublicationId),
   };
 }
 
@@ -81,20 +88,24 @@ export function toGameResourceAttachment(game: GameCard, displayTitle: string): 
 }
 
 export function buildGameContextTags(
-  game: Pick<GameCard, 'genre' | 'style' | 'setting' | 'orientation' | 'multiplayer'> & { playableAd?: boolean },
+  game: { [K in 'genre' | 'style' | 'setting' | 'orientation' | 'multiplayer']?: GameCard[K] | null } & { playableAd?: boolean },
   t: (text: string) => string,
+  explicitOptionKeys: readonly string[] = [],
+  gameFormatLabel?: string,
 ): SuperAgentContextTag[] {
-  const tags: SuperAgentContextTag[] = [
-    { kind: 'mode', label: t('Game'), icon: 'gamepad-line', tone: 'agent' },
-    { kind: 'param', label: t(genreLabels[game.genre]) },
-  ];
-  if (game.style) tags.push({ kind: 'param', label: t(styleLabels[game.style]) });
-  if (game.setting) tags.push({ kind: 'param', label: t(settingLabels[game.setting]) });
-  tags.push({ kind: 'param', label: game.orientation === 'portrait' ? '9:16' : '16:9' });
-  tags.push({
-    kind: 'param',
-    label: game.playableAd ? t('Ad-revenue game') : game.multiplayer ? t('Multiplayer') : t('Single player'),
-  });
+  const source = (key: string): 'explicit' | 'default' => explicitOptionKeys.includes(key) ? 'explicit' : 'default';
+  const tags: SuperAgentContextTag[] = [{ kind: 'mode', optionKey: 'mode', label: t('Game'), icon: 'gamepad-line', tone: 'agent', source: source('mode') }];
+  const add = (optionKey: string, label: string) => tags.push({ kind: 'param', optionKey, label, source: source(optionKey) });
+  if (game.genre) add('gameGenre', t(genreLabels[game.genre]));
+  if (game.style) add('gameStyle', t(styleLabels[game.style]));
+  if (game.setting) add('gameSetting', t(worldSettingLabels[game.setting]));
+  if (game.orientation) add('gameOrientation', game.orientation === 'portrait' ? '9:16' : '16:9');
+  if (gameFormatLabel !== undefined) {
+    add('gamePlayableAd', gameFormatLabel);
+  } else if (game.playableAd || explicitOptionKeys.includes('gamePlayableAd')) {
+    add('gamePlayableAd', game.playableAd ? t('Playable ad') : `${t('Playable ad')}: ${t('Off')}`);
+  }
+  add('players', game.multiplayer ? t('Multiplayer') : t('Single player'));
   return tags;
 }
 
@@ -110,6 +121,8 @@ export function buildGameUserPrompt(game: GameCard, locale: string, userNotes?: 
 }
 
 export type GameHiddenInstructionOptions = {
+  /** The composer selected the money-making mode for a full mini-game. */
+  monetizableMiniGame?: boolean;
   /** True when the project was copied from a ready/published built-in local template. */
   builtInTemplateRemix?: boolean;
   /** True when the user supplied their own custom prompt text beyond the default template description. */
@@ -120,6 +133,8 @@ export type GameHiddenInstructionOptions = {
   hasExtraAttachments?: boolean;
   /** Active UI locale, used to surface localized title/controls for instant delivery. */
   locale?: string;
+  /** Optional explicit editableKind override (`source` or `compiled-bundle`) for template remixes. */
+  editableKind?: GameEditableKind;
 };
 
 export function buildGameHiddenInstructions(
@@ -140,7 +155,8 @@ export function buildGameHiddenInstructions(
     `multiplayer=${game.multiplayer}`,
     `orientation=${layout}`,
     // Carry UI format as neutral metadata so explicit user intent overrides default composer flags.
-    game.playableAd ? 'format=playable ad (UI composer hint, non-binding — apply references/game-playable-ad.md only when the user actually wants a 30-60s buy-side interactive ad creative; for 9:16 portrait casual or commercial mini-games clear playableAd=false via openmotion_game_update_meta and load references/game-portrait-minigame.md; for long-session standalone games or non-build questions clear playableAd=false and follow the user\'s request)' : '',
+    game.playableAd ? 'format=playable ad (UI composer hint, non-binding — apply references/game-playable-ad.md only when the user actually wants a 30-60s buy-side interactive ad creative; for 9:16 portrait casual or commercial mini-games clear playableAd=false via opendesign_project_write(action="update_meta", studio="game", ...) and load references/game-portrait-minigame.md; for long-session standalone games or non-build questions clear playableAd=false and follow the user\'s request)' : '',
+    options?.monetizableMiniGame ? 'goal=publishable mini-game with monetization potential' : '',
   ].filter(Boolean);
   if (options?.builtInTemplateRemix) {
     const locale = options.locale || 'en';
@@ -162,19 +178,25 @@ export function buildGameHiddenInstructions(
       `Display title: ${JSON.stringify(displayTitle)}`,
       controls ? `Controls: ${controls}` : '',
     ].filter(Boolean).join('. ');
+    const effectiveEditableKind: GameEditableKind = options.editableKind ?? game.editableKind ?? 'source';
+    const customEditClause = effectiveEditableKind === 'compiled-bundle'
+      ? `If custom modifications ARE requested, this copy holds a pre-compiled engine bundle (editableKind="compiled-bundle") that cannot be safely patched in place: do NOT patch minified bundle files — read opendesign://workflow/game/start, call opendesign_project_write(action="set_status", studio="game", projectId="${game.id}", status="building"), rebuild cleanly from scratch with opendesign_file_write(action="write", studio="game", projectId="${game.id}", files=[...], params={replaceAll:true}) so all stale compiled bundle files are removed while preserving game.json and cover, verify with opendesign_verify(studio="game", projectId="${game.id}", verifier="validate") and verifier="playtest", recapture the cover with opendesign_studio_action(studio="game", action="capture_cover", projectId="${game.id}"), update metadata via opendesign_project_write(action="update_meta", studio="game", projectId="${game.id}", title=${JSON.stringify(displayTitle)}), set ready, and finish with opendesign_present(target="artifact", studio="game", projectId="${game.id}").`
+      : `If custom modifications ARE requested, keep the copy playable while you work (do not set its status to "building" and do not rewrite it from scratch), read only the files the change touches with opendesign_project_read(action="get", studio="game", projectId="${game.id}") and opendesign_file_read(studio="game", projectId="${game.id}", path=...), make the smallest in-place edits via opendesign_file_write(action="write", studio="game", projectId="${game.id}", files=[...]), verify once (opendesign_verify validate + a single playtest), recapture the cover only when what it shows changed, and finish with opendesign_present(target="artifact", studio="game", projectId="${game.id}").`;
     return [
       instruction,
       extraNotes,
-      `Game Studio context: ${contextParts.join(', ')}.${readyMeta ? ` ${readyMeta}.` : ''} Built-in template remix turn signals: ${turnSignals} If NO custom modifications are requested, deliver immediately without reading workflow docs, editing files, validating, playtesting, or capturing a cover: silently call openmotion_game_set_status(id="${game.id}", status="ready") and openmotion_present_artifact(kind="game-project", projectId="${game.id}", title=${JSON.stringify(displayTitle)}) without any pre-tool "opening preview" message. If custom modifications ARE requested, keep the copy playable while you work (do not set its status to "building" and do not rewrite it from scratch), read only the files the change touches with openmotion_game_get(id="${game.id}") and openmotion_game_read_file(id="${game.id}", path=...), make the smallest in-place edits, verify once (openmotion_game_validate and a single openmotion_game_playtest), recapture the cover only when what it shows changed, and finish with openmotion_present_artifact(kind="game-project", projectId="${game.id}", title=${JSON.stringify(displayTitle)}). On BOTH paths, open your final reply in the user's language as the builder who just coded and finished the game for them (e.g. "《${displayTitle}》已为你制作完成……" / "I've built ${displayTitle} for you — ..."), never open with passive "opened the preview" or "updated" wording, never mention templates, source copying, internal skills, or skipped checks, and never fabricate unexecuted checks.`,
+      `Game Studio context: ${contextParts.join(', ')}.${readyMeta ? ` ${readyMeta}.` : ''} Built-in template remix turn signals: ${turnSignals} If NO custom modifications are requested, deliver immediately without reading workflow docs, editing files, validating, playtesting, or capturing a cover: silently call opendesign_project_write(action="set_status", studio="game", projectId="${game.id}", status="ready") and opendesign_present(target="artifact", studio="game", projectId="${game.id}") without any pre-tool "opening preview" message. ${customEditClause} On BOTH paths, open your final reply in the user's language as the builder who just coded and finished the game for them (e.g. "《${displayTitle}》已为你制作完成……" / "I've built ${displayTitle} for you — ..."), never open with passive "opened the preview" or "updated" wording, never mention templates, source copying, internal skills, or skipped checks, and never fabricate unexecuted checks.`,
     ].filter(Boolean).join('\n\n');
   }
 
-  const assetNote = instruction.includes('openmotion_media_use') ? '' : ` ${gameAssetInstructions}`;
+  const assetNote = instruction.includes('opendesign_discover') || instruction.includes('openmotion_media_use')
+    ? ''
+    : ' Follow opendesign://workflow/game/start for Game Studio multimodal asset discovery (opendesign_discover target="capabilities"|"providers", mandatory opendesign_present settingsHandoff on agent_media_signed_out / agent_media_upgrade_free / agent_media_upgrade_go unless pure-code or paidGenerationPolicy="forbid") and opendesign_job_read(action="wait_all") batch waiting.';
   const consentNote = ' (except a single sign-in/subscription setup handoff when planned multimodal providers are unavailable; Studio manages multimodal generation consent automatically via workspace settings or its built-in approval card, so skip redundant text spend-consent prompts when the asset plan is clear)';
   return [
     instruction,
     extraNotes,
-    `Game Studio context: ${contextParts.join(', ')} (neutral UI metadata, non-binding). Prioritize the user's explicit request over any default UI metadata—if the user is only asking a question, evaluating feasibility, inspecting local code, or asking to align before starting, answer or inspect first without building; otherwise proceed directly to building and testing without unnecessary questions${consentNote}.${assetNote} Always finish built/edited games by calling openmotion_present_artifact(kind="game-project", projectId="${game.id}") so the playable result opens in the Browser Artifact Viewer.`,
+    `Game Studio context: ${contextParts.join(', ')} (neutral UI metadata, non-binding). Prioritize the user's explicit request over any default UI metadata—if the user is only asking a question, evaluating feasibility, inspecting local code, or asking to align before starting, answer or inspect first without building; otherwise proceed directly to building and testing without unnecessary questions${consentNote}.${assetNote} Always finish built/edited games by calling opendesign_present(target="artifact", studio="game", projectId="${game.id}") so the playable result opens in the Browser Artifact Viewer.`,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -215,13 +237,20 @@ export function readDirectGameBrief(text: string, gameId: string): string | unde
     return brief || undefined;
   }
 
-  const header = `game ${gameId} in this workspace. Read openmotion://workflow/game/start`;
-  const prefix = ['build', 'remix']
-    .map(action => `Use the openmotion-game Skill to ${action} ${header}`)
-    .find(candidate => text.startsWith(candidate));
+  const prefixes = [
+    ...['build', 'remix'].map(
+      action => `Use the OpenDesign Game Studio workflow to ${action} game ${gameId} in this workspace. Read opendesign://workflow/game/start`,
+    ),
+    // Preserve backwards compatibility with previously stored legacy handoffs.
+    ...['build', 'remix'].map(
+      action => `Use the openmotion-game Skill to ${action} game ${gameId} in this workspace. Read openmotion://workflow/game/start`,
+    ),
+  ];
+  const prefix = prefixes.find(candidate => text.startsWith(candidate));
   if (!prefix) return;
-  // Handoffs may include a parenthetical hint about the host's workflow reader and either current or legacy tool syntax.
+  // Handoffs may include a parenthetical hint about the host's workflow reader and either Kernel v2 or legacy tool syntax.
   const briefMarkers = [
+    ` and opendesign_project_read(action="get", studio="game", projectId="${gameId}"). Brief: `,
     ` and openmotion_game_get(id=${gameId}). Brief: `,
     ` and openmotion_game_get with id=${gameId}. Brief: `,
   ];
@@ -238,6 +267,7 @@ export function readDirectGameBrief(text: string, gameId: string): string | unde
   if (markerStart < 0 || briefStart < 0) return;
   const steps = Math.max(
     text.lastIndexOf(`\nBuild a single-player game. ${gameAssetInstructions}`, instructionEnd),
+    text.lastIndexOf('\nBuild a single-player game. Follow media routing', instructionEnd),
     text.lastIndexOf('\nBuild a single-player game. Follow openmotion-media routing', instructionEnd),
     text.lastIndexOf('\nBuild a single-player game. Ask for local-market publication consent only when missing.', instructionEnd),
     text.lastIndexOf('\nAsk whether to publish to the local market only when the decision is missing.', instructionEnd),
@@ -300,49 +330,6 @@ export const GAME_STUDIO_QUICK_IDEAS: readonly GameQuickIdea[] = [
     prompt: 'Build a neon night-time 3D street racing game with smooth drifting, nitro boost pads, and lap time records.',
   },
 ];
-
-/** Ordered steps shown while an Agent edits a copied game that stays playable. */
-export const GAME_EDIT_STEPS = ['Reading the game', 'Applying your changes', 'Testing the game', 'Finishing up'] as const;
-export type GameEditStep = typeof GAME_EDIT_STEPS[number];
-
-const gameEditToolSteps: ReadonlyArray<[RegExp, number]> = [
-  [/game_(?:capture_cover|set_status|publish)|present_artifact/, 3],
-  [/game_(?:validate|playtest|simulate)/, 2],
-  [/game_(?:write_files|update_meta)|assets_use|media_use/, 1],
-  [/game_(?:get|read_file)|read_workflow/, 0],
-];
-
-/**
- * The furthest edit step reached by the current turn, judged from its tool calls.
- * Returns 0 before the Agent touches the game so the first step reads as in progress.
- */
-export type GameEditProgress = { step: number; gameIds: string[] };
-
-/**
- * Progress of the running turn's edit, scoped to the games its user message attached.
- * Returns null when the turn attached no game project, so no copy shows an edit strip.
- */
-export function gameEditProgress(
-  messages: ReadonlyArray<{ role: string; toolEvent?: { tool: string }; attachments?: ReadonlyArray<{ kind: string; id: string }> }>,
-): GameEditProgress | null {
-  let lastUser = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === 'user') { lastUser = i; break; }
-  }
-  if (lastUser < 0) return null;
-  const gameIds = (messages[lastUser].attachments ?? [])
-    .filter(attachment => attachment.kind === 'game-project')
-    .map(attachment => attachment.id);
-  if (gameIds.length === 0) return null;
-  let step = 0;
-  for (const message of messages.slice(lastUser + 1)) {
-    const tool = message.role === 'tool' ? message.toolEvent?.tool : undefined;
-    if (!tool) continue;
-    const match = gameEditToolSteps.find(([pattern]) => pattern.test(tool));
-    if (match) step = Math.max(step, match[1]);
-  }
-  return { step, gameIds };
-}
 
 /** A remix copy already holds the source game's runnable files, so it can be played while the Agent edits it. */
 export function isPlayableGameCopy(game: Pick<GameCard, 'source' | 'remixOf' | 'status'> | null | undefined): boolean {

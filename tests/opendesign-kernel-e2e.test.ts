@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WorkspaceStore } from '../workspace.ts';
+import { phase1Tools } from '../shared/phase1-tools.ts';
 import { Phase1Service } from '../phase1.ts';
 import { mcpHttpFor } from '../gateway/mcp-http.ts';
 import { MCP_HTTP_PATH } from '../shared/mcp-http.ts';
@@ -24,8 +25,8 @@ async function spawnStdioMcp(dataDir: string, envExtra: Record<string, string>) 
     cwd: repoRoot,
     env: {
       ...process.env,
-      MOTION_DATA_DIR: dataDir,
-      OPENMOTION_TELEMETRY: '0',
+      APP_DATA_DIR: dataDir,
+      APP_TELEMETRY: '0',
       ...envExtra,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -136,13 +137,22 @@ test('E2E stdio MCP: Kernel v2 handshake, 15-tool budget, 3-scheme resources/rea
   const videoTool = uiList.result.tools.find((tool: any) => tool.name === opendesignShowVideoTool.name);
   assert.ok(videoTool._meta?.ui?.resourceUri, 'MCP App must carry static _meta.ui.resourceUri');
 
-  // 3. Default mode (unset OPENDESIGN_MCP_KERNEL) -> 100% backward compatible (openmotion, 40 tools)
-  const legacy = await spawnStdioMcp(dir, { OPENDESIGN_MCP_KERNEL: '' });
+  // 3. Default mode (unset OPENDESIGN_MCP_KERNEL) -> Kernel v2 (opendesign, 15 base tools)
+  const defaultV2 = await spawnStdioMcp(dir, { OPENDESIGN_MCP_KERNEL: '' });
+  t.after(() => defaultV2.close());
+  const defaultInit = await defaultV2.request('initialize', { protocolVersion: '2025-11-25', capabilities: {} });
+  assert.equal(defaultInit.result.serverInfo.name, 'opendesign');
+  const defaultList = await defaultV2.request('tools/list');
+  assert.equal(defaultList.result.tools.length, 15);
+
+  // 4. Explicit legacy mode exposes the full phase-1 tool set.
+  const legacy = await spawnStdioMcp(dir, { OPENDESIGN_MCP_KERNEL: 'legacy' });
   t.after(() => legacy.close());
   const legacyInit = await legacy.request('initialize', { protocolVersion: '2025-11-25', capabilities: {} });
   assert.equal(legacyInit.result.serverInfo.name, 'openmotion');
   const legacyList = await legacy.request('tools/list');
-  assert.equal(legacyList.result.tools.length, 40);
+  assert.deepEqual(legacyList.result.tools.map((tool: { name: string }) => tool.name).sort(),
+    phase1Tools.map(tool => tool.name).sort());
 });
 
 test('E2E Streamable HTTP MCP: Full Game + Design + Motion lifecycles, workflow catalog fallback, and parallel Legacy coexistence', async t => {
@@ -185,7 +195,7 @@ test('E2E Streamable HTTP MCP: Full Game + Design + Motion lifecycles, workflow 
     await rm(dir, { recursive: true, force: true });
   });
 
-  const writeToken = await gateway.tokenStore.create('E2E Write Token', 'write', `${origin}${MCP_HTTP_PATH}`);
+  const adminToken = await gateway.tokenStore.create('E2E Admin Token', 'admin', `${origin}${MCP_HTTP_PATH}`);
   let sessionId: string | undefined;
   let seq = 1;
 
@@ -194,7 +204,7 @@ test('E2E Streamable HTTP MCP: Full Game + Design + Motion lifecycles, workflow 
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${writeToken.token}`,
+        Authorization: `Bearer ${adminToken.token}`,
         ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: seq++, method, params }),
@@ -311,7 +321,9 @@ test('E2E Streamable HTTP MCP: Full Game + Design + Motion lifecycles, workflow 
   assert.equal(wechatAccountConfirmed.steps.find((s: any) => s.key === 'account')?.status, 'done');
 
   const gamePresent = await callTool('opendesign_present', { target: 'artifact', studio: 'game', projectId: gameId });
-  assert.match(gamePresent.previewUrl, /\/game\?id=/);
+  const gamePreviewUrl = new URL(gamePresent.previewUrl);
+  assert.equal(gamePreviewUrl.pathname, '/studios/game');
+  assert.equal(gamePreviewUrl.searchParams.get('game'), gameId);
 
   // 2. Design Studio Full Lifecycle (Flat Create -> Revision-Locked Write -> Comments -> Versions -> Restore -> Verify -> Present)
   const designCreated = await callTool('opendesign_project_write', {

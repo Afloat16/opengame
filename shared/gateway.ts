@@ -1,4 +1,5 @@
-import type { LibraryGeneration } from './asset-library.ts';
+import { NB3_FLAGSHIP_MODEL, NB3_LITE_MODEL, type SignupGrantState } from './signup-grant.ts';
+import type { AssetReferenceRole, LibraryGeneration } from './asset-library.ts';
 import type { ModelAudioKind } from './audio-kind.ts';
 import type { GenerationOptions } from './generation-options.ts';
 import { openDesignImageReferenceCap } from './opendesign-models.ts';
@@ -14,6 +15,17 @@ export type Modality = typeof modalities[number];
 export { mediaProviders } from './provider-registry.ts';
 /** Built-in media IDs and service-registered compatible connections share one route identity. */
 export type ProviderId = string;
+export type MediaModalityLimit = {
+  max_file_bytes?: number;
+  allowed_mime_types?: string[];
+};
+export type MediaModelLimits = {
+  max_file_bytes?: number;
+  allowed_mime_types?: string[];
+  max_prompt_length?: number;
+  motion_max_prompt_length?: number;
+  by_modality?: Partial<Record<'image' | 'video' | 'audio', MediaModalityLimit>>;
+};
 export type Model = {
   id: string; provider: ProviderId; modelId: string; label: string; modality: Modality;
   source: 'builtin' | 'live' | 'custom'; mode: string;
@@ -28,6 +40,8 @@ export type Model = {
   maxInputImages?: number;
   /** Provider-published native options (durations, resolutions, ratios, quality, sizes) shown during discovery. */
   nativeOptions?: Record<string, unknown>;
+  /** Optional model input limits (prompt length, upload byte cap, allowed MIME types). */
+  limits?: MediaModelLimits;
   /** Maintained, provider-native controls, shared by Studio and MCP discovery. */
   generationOptions?: GenerationOptions;
 };
@@ -42,13 +56,18 @@ export type AccountMediaEntitlement = {
   hasBalance?: boolean;
   /** Live account model IDs explicitly returned by the server's per-user catalog on a `not-included` plan (e.g. Go-entitled MAGI-2). */
   entitledModelIds?: string[];
+  /** Advisory status of the current workspace's AMR signup gift (no balance amounts). */
+  signupGrantState?: SignupGrantState;
+  signupGrantExpiresAt?: string;
+  signupGrantCoversLite?: boolean;
 };
 export type ProviderState = { id: ProviderId; label: string; enabled: boolean; configured: boolean;
   available: boolean; credentialSource: 'stored' | 'environment' | 'local-agent' | 'account' | 'none';
   verification: 'unverified' | 'verified' | 'rejected'; reason: string; checkedAt?: number; baseUrl?: string } & Partial<AccountMediaEntitlement>;
 export type GatewayStatus = { providers: ProviderState[]; agents: Agent[];
   routes: Partial<Record<Modality, string>>;
-  capabilities: { modality: Modality; available: boolean; modelIds: string[]; selectedModelId?: string }[] };
+  capabilities: { modality: Modality; available: boolean; modelIds: string[]; selectedModelId?: string }[];
+  consoleUrl?: string };
 export type GenerateInput = { modality: Modality; prompt: string; model?: string;
   mode?: string;
   projectId?: string; parameters?: Record<string, unknown>; idempotencyKey?: string;
@@ -63,16 +82,16 @@ export type GeneratedAsset = { path: string; mimeType: string; bytes: number; av
 export type GenerationJob = { id: string; projectId?: string; library?: LibraryGeneration & { assetId: string; createNew?: boolean }; libraryAssets?: { assetId: string; versionId: string }[]; state: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   /** New generation results also belong to the local workspace library. */
   saveToLibrary?: boolean;
-  /** Durable local outputs remain; retry_save never invokes a model. */
+  /** Existing outputs are eligible for retry_save without another generation. */
   savePending?: boolean;
   providerOrigin?: string;
   providerRevision?: string;
   modality: Modality; prompt: string; model: Model; parameters: Record<string, unknown>;
   capabilityId?: string; capabilityOptions?: Record<string, unknown>;
   usage?: GenerateInput['usage']; idempotencyKey?: string; requestHash: string;
-  reference?: { path: string; sha256: string; mimeType: string; bytes: number };
+  reference?: { path: string; sha256: string; mimeType: string; bytes: number; role?: AssetReferenceRole };
   /** Every snapshotted input image in submission order; `reference` remains the first one for older readers. */
-  references?: { path: string; sha256: string; mimeType: string; bytes: number }[];
+  references?: { path: string; sha256: string; mimeType: string; bytes: number; role?: AssetReferenceRole }[];
   /** Provider result metadata kept with the job, such as speech timestamps. */
   result?: Record<string, unknown>;
   /** Cloud confirmed failure/cancellation; polling cannot recover this task. */
@@ -94,7 +113,7 @@ export type GenerationJob = { id: string; projectId?: string; library?: LibraryG
   /** Original account image transfer; signed URLs and credentials are never persisted. */
   download?: { assetId: string; receivedBytes: number; totalBytes: number };
   createdAt: number; updatedAt: number; startedAt?: number; workerPid?: number;
-  phase: string; error?: string; errorCode?: string; remoteId?: string; assets: GeneratedAsset[];
+  phase: string; error?: string; errorCode?: string; retryable?: boolean; remoteId?: string; assets: GeneratedAsset[];
   /** Internal telemetry metadata; never contains credentials, prompts or user content. */
   attemptKind?: 'initial' | 'resume' | 'retry_save';
   telemetryRequestId?: string;
@@ -114,27 +133,60 @@ export type GenerationJob = { id: string; projectId?: string; library?: LibraryG
  * (e.g. Go-entitled MAGI-2), while keeping all other account models and placeholders locked.
  */
 export function isModelRunnableOnProvider(
-  model: Pick<Model, 'id' | 'provider'>,
-  providers: readonly Pick<ProviderState, 'id' | 'available' | 'mediaEntitlement' | 'entitledModelIds'>[],
+  model: Pick<Model, 'id' | 'provider'> & Partial<Pick<Model, 'source'>>,
+  providers: readonly (Pick<ProviderState, 'id' | 'available' | 'mediaEntitlement' | 'entitledModelIds'> & Partial<Pick<ProviderState, 'plan' | 'credentialSource' | 'signupGrantState' | 'signupGrantExpiresAt'>>)[],
 ): boolean {
   const provider = providers.find(item => item.id === model.provider);
   if (!provider?.available) return false;
-  if (model.provider !== 'account' || provider.mediaEntitlement !== 'not-included') return true;
+  if (model.provider === 'opendesign' && provider.credentialSource === 'environment'
+      && (model.id === `opendesign:${NB3_LITE_MODEL}` || model.id === `opendesign:${NB3_FLAGSHIP_MODEL}`)) {
+    // Preview descriptions are never evidence of scoped authorization.
+    if (model.source && model.source !== 'live') return false;
+    // An authenticated live Lite catalog entry can be submitted when AMR cannot
+    // report the gift. This is availability, not a grant entitlement: AMR still
+    // decides admission and funding. Public status has no signupGrantState.
+    if (model.id === `opendesign:${NB3_LITE_MODEL}` && provider.signupGrantState === 'unknown') {
+      return model.source === 'live';
+    }
+    if (provider.mediaEntitlement === 'not-included' || provider.plan === 'free' || provider.plan === 'go') {
+      if (model.id !== `opendesign:${NB3_LITE_MODEL}` || !provider.entitledModelIds?.includes(model.id)) return false;
+      return provider.plan === 'go' || (provider.plan === 'free'
+        && provider.signupGrantState === 'active'
+        && Date.parse(provider.signupGrantExpiresAt ?? '') > Date.now());
+    }
+    if (provider.mediaEntitlement === 'unknown' || provider.signupGrantState === 'unknown') {
+      return model.id === `opendesign:${NB3_FLAGSHIP_MODEL}` && Boolean(provider.entitledModelIds?.includes(model.id));
+    }
+  }
+  const accountBilled = model.provider === 'account'
+    || (model.provider === 'opendesign' && provider.credentialSource === 'environment');
+  if (!accountBilled || provider.mediaEntitlement !== 'not-included') return true;
   return Boolean(provider.entitledModelIds?.includes(model.id));
 }
 /** Effective adapter input contract, shared by service validation and existing Studio controls. */
 export function modelReferenceLimit(model: Model): number {
   if (model.modality === 'image' && model.supportsImageReference) {
+    if (model.maxInputImages === 0 || model.nativeOptions?.max_input_images === 0) return 0;
     if (model.provider === 'codex') return 1;
     const cap = ['opendesign', 'account'].includes(model.provider) ? openDesignImageReferenceCap(model.modelId) : undefined;
     // Earlier Cloud syncs persisted a synthetic maxInputImages: 1 when nativeOptions omitted max_input_images.
     const syntheticCloudFallback = model.provider === 'opendesign' && model.maxInputImages === 1
       && Boolean(model.nativeOptions) && !(Number.isInteger(model.nativeOptions?.max_input_images) && (model.nativeOptions!.max_input_images as number) > 0);
     const declared = syntheticCloudFallback ? undefined : model.maxInputImages;
-    // OpenDesign catalogues without an explicit max_input_images fall back to the measured limit (unknown models stay at 1).
-    return Math.min(declared ?? cap ?? 1, cap ?? Infinity);
+    // OpenDesign catalogues without an explicit max_input_images fall back to the registry default (unknown models stay at 1).
+    // Explicit server-published limits always win so backend upgrades take effect without a client release.
+    return declared ?? cap ?? 1;
   }
-  return model.modality === 'video' ? Math.min(model.maxInputImages ?? 0, 1) : 0;
+  if (model.modality === 'video') {
+    if (['opendesign', 'account'].includes(model.provider)) {
+      const nativeMax = Number.isInteger(model.nativeOptions?.max_input_images) && (model.nativeOptions!.max_input_images as number) > 0
+        ? model.nativeOptions!.max_input_images as number
+        : undefined;
+      return Math.max(model.maxInputImages ?? 0, nativeMax ?? 0);
+    }
+    return Math.min(model.maxInputImages ?? 0, 1);
+  }
+  return 0;
 }
 /** True when an account media job supports resuming an existing remote task. */
 export function accountResumableMedia(job: GenerationJob): boolean {
@@ -145,7 +197,15 @@ export function resumableJob(job: GenerationJob): boolean {
   return (job.model.provider === 'opendesign' || accountResumableMedia(job))
     && typeof job.remoteId === 'string' && /^[a-zA-Z0-9_-]{1,180}$/.test(job.remoteId)
     && job.state === 'failed' && !job.savePending && !job.remoteTerminal
+    && !confirmedRemoteTerminal(job)
+    && job.retryable !== false
     && !legacyRemoteTerminal(job);
+}
+function confirmedRemoteTerminal(job: GenerationJob): boolean {
+  const err = job.result && typeof job.result === 'object' && !Array.isArray(job.result)
+    ? (job.result as { error?: unknown }).error
+    : undefined;
+  return Boolean(err && typeof err === 'object' && !Array.isArray(err) && (err as { outcomeUnknown?: unknown }).outcomeUnknown === false);
 }
 /** Earlier adapters recorded a Cloud-confirmed failure/cancellation only in the error message. */
 export function legacyRemoteTerminal(job: GenerationJob): boolean {

@@ -4,8 +4,16 @@
  */
 import { designExportFormats, designScenarios } from '../design-project.ts';
 import { gameGenres, gameSettings, gameStyles } from '../game-contract.ts';
+import { GAME_RUNTIME_KIT_IDS } from '../game-runtime-kit.ts';
+import { gameCustomizeFields } from '../game-tools.ts';
 import { canvasPresets } from '../composition-canvas.ts';
-import type { StudioOperationSpec, StudioSpec } from './types.ts';
+import type { StudioApprovalPolicy, StudioOperationSpec, StudioSpec } from './types.ts';
+import { webPublishReadOnlySubActions } from '../web-publish.ts';
+
+export const cloudWebPublishPolicy = {
+  approvalPolicy: 'external_action' satisfies StudioApprovalPolicy,
+  readOnlySubActions: webPublishReadOnlySubActions,
+} as const;
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({
   type: 'object',
@@ -26,13 +34,14 @@ const compactGameAction = {
     key: { type: 'string', maxLength: 32 },
     event: { enum: ['down', 'up', 'press', 'move', 'click'] },
     x: { type: 'number', minimum: 0, maximum: 1280 },
-    y: { type: 'number', minimum: 0, maximum: 720 },
+    y: { type: 'number', minimum: 0, maximum: 1280 },
     selector: { type: 'string', maxLength: 80 },
     button: { enum: ['left', 'middle', 'right'] },
     ms: { type: 'integer', minimum: 0, maximum: 10000 },
     label: { type: 'string', maxLength: 40 },
     count: { type: 'integer', minimum: 2, maximum: 6 },
     intervalMs: { type: 'integer', minimum: 50, maximum: 500 },
+    repeat: { type: 'integer', minimum: 1, maximum: 20 },
     action: { type: 'object', additionalProperties: true },
   },
   required: ['type'],
@@ -61,12 +70,14 @@ const gameStudioSpec: StudioSpec = {
   createConfigSchema: obj(
     {
       prompt: { type: 'string', minLength: 1, maxLength: 20000 },
+      title: { type: 'string', minLength: 1, maxLength: 200 },
       genre: { enum: [...gameGenres] },
       style: { enum: [...gameStyles] },
       setting: { enum: [...gameSettings] },
       orientation: { enum: ['landscape', 'portrait'] },
       playableAd: { type: 'boolean' },
       multiplayer: { type: 'boolean' },
+      runtimeKits: { type: 'array', maxItems: 10, items: { enum: [...GAME_RUNTIME_KIT_IDS] } },
     },
     ['prompt'],
   ),
@@ -100,6 +111,7 @@ const gameStudioSpec: StudioSpec = {
         room: { type: 'string', maxLength: 100 },
         movementThreshold: { type: 'number', minimum: 0, maximum: 100 },
         expectedPhase: { type: 'string', maxLength: 64 },
+        requireSelfTests: { type: 'boolean', description: 'Fail playtest when runSelfTests() is missing, invalid or failing. Studio-authored source also requires a passing result before ready.' },
         waitForReadyMs: { type: 'integer', minimum: 0, maximum: 30000 },
         query: { anyOf: [{ type: 'string', maxLength: 500 }, { type: 'object', additionalProperties: true }] },
         containerAudit: { type: 'boolean' },
@@ -125,8 +137,28 @@ const gameStudioSpec: StudioSpec = {
       }),
       responseEnvelope: 'json',
     },
+    compliance: {
+      id: 'compliance',
+      summary: 'Run read-only Clean-Room Original Remake & store compliance audit, returning findings, fileDigests, and COMMERCIAL_AUDIT.md text.',
+      readOnly: true,
+      schemaMode: 'inline',
+      inputSchema: obj({
+        chinaStore: { type: 'boolean' },
+        triage: { type: 'boolean' },
+        includeTemplates: { type: 'boolean' },
+        sourceGameId: { type: 'string', maxLength: 101 },
+        includeMarkdown: { type: 'boolean' },
+      }),
+      responseEnvelope: 'json',
+    },
   },
   actions: {
+    customize: {
+      id: 'customize',
+      summary: 'Read or save an owned game copy’s remix settings. For save, supply the full customization and the shelfRevision returned by get for hosted games.',
+      readOnly: false, readOnlySubActions: ['get'], schemaMode: 'on_demand',
+      inputSchema: obj(gameCustomizeFields, ['subAction']), responseEnvelope: 'json',
+    },
     capture_cover: {
       id: 'capture_cover',
       summary: 'Capture 1280x720 cover image to assets/cover.png via server-owned headless Chrome.',
@@ -156,7 +188,7 @@ const gameStudioSpec: StudioSpec = {
       readOnly: false,
       schemaMode: 'on_demand',
       inputSchema: obj({
-        format: { enum: ['playable', 'douyin_minigame', 'taptap', 'zip'] },
+        format: { enum: ['playable', 'douyin_minigame', 'taptap', 'playgama', 'openpaas', 'zip'] },
         network: { enum: ['douyin_playable', 'tencent_playable', 'mraid', 'applovin', 'google', 'unity', 'meta', 'tiktok', 'mintegral', 'moloco', 'liftoff'] },
         ios: { type: 'string', maxLength: 500 },
         android: { type: 'string', maxLength: 500 },
@@ -165,18 +197,23 @@ const gameStudioSpec: StudioSpec = {
         ctaText: { type: 'string', maxLength: 80 },
         startLevel: { type: 'integer', minimum: 1, maximum: 50 },
         mode: { type: 'string', maxLength: 40 },
+        rewardedUnitId: { type: 'string', maxLength: 200 },
+        interstitialUnitId: { type: 'string', maxLength: 200 },
+        bannerUnitId: { type: 'string', maxLength: 200 },
         outputPath: { type: 'string', maxLength: 400 },
       }, ['format']),
       responseEnvelope: 'json',
     },
     tune: {
       id: 'tune',
-      summary: 'Inspect or live-tune tuning.json feel parameters without reloading preview (get, apply_draft, propose_presets, commit, reset).',
+      summary: 'Live-tune tuning.json or check Remix presets and replay guard results (mechanic, mechanic_verify).',
       readOnly: false,
       schemaMode: 'on_demand',
-      readOnlySubActions: ['get'],
+      readOnlySubActions: ['get', 'mechanic', 'mechanic_verify'],
       inputSchema: obj({
-        subAction: { enum: ['get', 'apply_draft', 'propose_presets', 'commit', 'reset'] },
+        subAction: { enum: ['get', 'apply_draft', 'propose_presets', 'commit', 'reset', 'mechanic', 'mechanic_verify'] },
+        params: { type: 'object', additionalProperties: { type: 'number' } },
+        simulateBroken: { type: 'boolean' },
         patch: { type: 'object', additionalProperties: true },
         focusIds: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 64 } },
         presets: { type: 'object', additionalProperties: true },
@@ -223,10 +260,76 @@ const designStudioSpec: StudioSpec = {
   verifiers: {
     check: {
       id: 'check',
-      summary: 'Inspect design project entry file, revision integrity, and file inventory.',
+      summary: 'Inspect design project entry file, revision integrity, and file inventory (or run headless layout/PPTX verification when viewports/steps/checkExportedPptx are supplied).',
       readOnly: true,
       schemaMode: 'on_demand',
-      inputSchema: obj({}),
+      inputSchema: obj({
+        entry: relPath,
+        viewports: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: obj({
+            width: { type: 'integer', minimum: 240, maximum: 3840 },
+            height: { type: 'integer', minimum: 240, maximum: 3840 },
+            label: { type: 'string', minLength: 1, maxLength: 40 },
+          }, ['width', 'height']),
+        },
+        steps: {
+          type: 'array',
+          maxItems: 40,
+          items: obj({
+            type: { enum: ['click', 'fill', 'select', 'wait', 'assertSelector', 'assertNoOverflow'] },
+            selector: { type: 'string', minLength: 1, maxLength: 300 },
+            value: { type: 'string', maxLength: 2000 },
+            ms: { type: 'integer', minimum: 0, maximum: 10000 },
+            textContains: { type: 'string', maxLength: 500 },
+            visible: { type: 'boolean' },
+            minCount: { type: 'integer', minimum: 0, maximum: 1000 },
+            viewport: { type: 'string', minLength: 1, maxLength: 40 },
+            label: { type: 'string', minLength: 1, maxLength: 60 },
+          }, ['type']),
+        },
+        checkExportedPptx: { type: 'boolean' },
+        exportId: uuid,
+      }),
+      responseEnvelope: 'json',
+    },
+    verify: {
+      id: 'verify',
+      summary: 'Run isolated headless Chromium layout, overflow, console, broken-image, interaction-step, contact-sheet, and exported .pptx verification on a design project.',
+      readOnly: true,
+      schemaMode: 'inline',
+      inputSchema: obj({
+        entry: relPath,
+        viewports: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: obj({
+            width: { type: 'integer', minimum: 240, maximum: 3840 },
+            height: { type: 'integer', minimum: 240, maximum: 3840 },
+            label: { type: 'string', minLength: 1, maxLength: 40 },
+          }, ['width', 'height']),
+        },
+        steps: {
+          type: 'array',
+          maxItems: 40,
+          items: obj({
+            type: { enum: ['click', 'fill', 'select', 'wait', 'assertSelector', 'assertNoOverflow'] },
+            selector: { type: 'string', minLength: 1, maxLength: 300 },
+            value: { type: 'string', maxLength: 2000 },
+            ms: { type: 'integer', minimum: 0, maximum: 10000 },
+            textContains: { type: 'string', maxLength: 500 },
+            visible: { type: 'boolean' },
+            minCount: { type: 'integer', minimum: 0, maximum: 1000 },
+            viewport: { type: 'string', minLength: 1, maxLength: 40 },
+            label: { type: 'string', minLength: 1, maxLength: 60 },
+          }, ['type']),
+        },
+        checkExportedPptx: { type: 'boolean' },
+        exportId: uuid,
+      }),
       responseEnvelope: 'json',
     },
   },

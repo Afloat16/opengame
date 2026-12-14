@@ -66,6 +66,8 @@ describe('createAppRouter semantic route handles', () => {
     ['/game', 'game', false, true],
     ['/skills', 'skills', false, true],
     ['/skills/editorial-poster', 'skills', false, true],
+    ['/plugins', 'plugins', false, true],
+    ['/plugins/motionmaxxing', 'plugins', false, true],
     ['/models/veo-3', 'model-overview', false, true],
     ['/models/fal:fal-ai/suno/v4', 'model-overview', false, true],
     ['/model-hub/gemini-4', 'model-hub', false, true],
@@ -81,6 +83,9 @@ describe('createAppRouter semantic route handles', () => {
     ['/templates', 'templates', false, true],
     ['/editor', 'editor', true, false],
     ['/editor/proj-123', 'editor', true, false],
+    ['/404', 'not-found', false, true],
+    ['/brand-kits', 'not-found', false, true],
+    ['/does-not-exist', 'not-found', false, true],
   ];
 
   it.each(cases)(
@@ -581,8 +586,8 @@ describe('LegacyQueryRedirect', () => {
     expect(resolveLegacyQueryRedirect('/', '?page=shorts')).toBe('/studios/shorts');
 
     // Phase 4c — core surfaces and legacy root/editor entrypoints
-    expect(resolveLegacyQueryRedirect('/', '')).toBe('/agent?mode=game');
-    expect(resolveLegacyQueryRedirect('/', '?embed=1')).toBe('/agent?embed=1&mode=game');
+    expect(resolveLegacyQueryRedirect('/', '')).toBe('/explore');
+    expect(resolveLegacyQueryRedirect('/', '?embed=1')).toBe('/explore?embed=1');
     expect(resolveLegacyQueryRedirect('/', '?page=explore&community=product-films&medium=image')).toBe(
       '/explore?community=product-films&medium=image',
     );
@@ -635,6 +640,32 @@ describe('LegacyQueryRedirect', () => {
     );
 
     expect(observed).toBe('/brand-kit/mine?embed=1&templates=1#project/p1');
+    expect(workspaceHistoryIndex()).toBe(0);
+  });
+
+  it.each([
+    ['/game?id=game-123', '/studios/game?game=game-123'],
+    ['/studios/game?id=game-123', '/studios/game?game=game-123'],
+    ['/?page=game&id=game-123', '/studios/game?game=game-123'],
+    ['/studios/game/?id=game-123', '/studios/game?game=game-123'],
+    ['/game?id=legacy&game=explicit&embed=1#preview', '/studios/game?embed=1&game=explicit#preview'],
+  ])('redirects legacy game link %s in place', async (initialHref, expectedHref) => {
+    let observed = '';
+    function Probe() {
+      const loc = useLocation();
+      observed = `${loc.pathname}${loc.search}${loc.hash}`;
+      return null;
+    }
+
+    await act(async () =>
+      root.render(
+        <StudioRouterProvider memory initialEntries={[initialHref]}>
+          <Probe />
+        </StudioRouterProvider>,
+      ),
+    );
+
+    expect(observed).toBe(expectedHref);
     expect(workspaceHistoryIndex()).toBe(0);
   });
 

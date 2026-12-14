@@ -58,7 +58,7 @@ export function TemplatePoster({ template, eager = false, coverUrl, brandedFallb
   const posterReady = usingCover ? coverLoaded : loaded;
   return <div className="om-gallery-poster" data-loaded={posterReady}>
     {brandedFallback && !posterReady && <CoverPlaceholder fill />}
-    {!brandedFallback && (usingCover ? (!coverLoaded && <Skeleton className="om-gallery-poster-skeleton" />) : (!loaded && !failed && template.posterUrl && <Skeleton className="om-gallery-poster-skeleton" animated={false} />))}
+    {!brandedFallback && (usingCover ? (!coverLoaded && <Skeleton className="om-gallery-poster-skeleton" />) : (!loaded && !failed && template.posterUrl && <Skeleton className="om-gallery-poster-skeleton" />))}
     {!brandedFallback && !usingCover && (!template.posterUrl || failed) && <div className="om-gallery-poster-fallback"><MotionIcon name="film" size={26} /><span>{template.title}</span></div>}
     {!usingCover && template.posterUrl && !failed && <img src={template.posterUrl} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" onLoad={() => setLoaded(true)} onError={() => setFailed(true)} style={{ opacity: loaded ? 1 : 0 }} />}
     {usingCover && coverUrl && <BrandArtworkImage className="om-gallery-poster-cover" channel="cover" src={coverUrl} alt="" onLoad={() => setLoadedCover(coverUrl)} onError={() => setFailedCover(coverUrl)} style={{ opacity: coverLoaded ? 1 : 0 }} />}
@@ -70,7 +70,7 @@ export function TemplateCoverArrow() {
 }
 
 export const TemplateGalleryCard = memo(function TemplateGalleryCard({
-  template, onSelect, active, onPriority, playbackId, footer, brandCredit = false, resourceKind = 'template', animatedPreview, coverUrl, showAvatar = true, showCoverDuration = true, brandedFallback = false,
+  template, onSelect, active, onPriority, playbackId, footer, brandCredit = false, creditAboveTitle = false, resourceKind = 'template', animatedPreview, coverUrl, showAvatar = true, showCoverDuration = true, brandedFallback = false,
 }: {
   template: GalleryTemplate;
   onSelect: (template: GalleryTemplate, trigger: HTMLButtonElement) => void;
@@ -79,6 +79,7 @@ export const TemplateGalleryCard = memo(function TemplateGalleryCard({
   playbackId?: string;
   footer?: ReactNode;
   brandCredit?: boolean;
+  creditAboveTitle?: boolean;
   resourceKind?: 'template' | 'brand-kit';
   animatedPreview?: string;
   coverUrl?: string;
@@ -123,7 +124,11 @@ export const TemplateGalleryCard = memo(function TemplateGalleryCard({
       <span className="om-gallery-card-top">{resourceKind === 'brand-kit' && <span>{t('Brand Kit')}</span>}{resourceKind === 'template' && <span>{t(isEditableTemplate(template) ? 'Ready to edit' : template.styles?.[0] || 'Motion design')}</span>}{showCoverDuration && template.duration != null && <span>{t('{value}s', { value: Number(template.duration.toFixed(1)) })}</span>}</span>
       {!linkedSource && <span className="om-gallery-card-bottom">
         {showAvatar && <TemplateIdentity template={template} brand={Boolean(brandName)} />}
-        <span className="om-gallery-card-caption" data-brand-credit={brandName ? true : undefined}><strong>{brandName || template.title}</strong><small>{brandName ? template.title : credit}</small></span>
+        <span className="om-gallery-card-caption" data-brand-credit={brandName ? true : undefined}>
+          {creditAboveTitle && !brandName && credit && <small className="om-explore-credit">{credit}</small>}
+          <strong>{brandName || template.title}</strong>
+          {(brandName || !creditAboveTitle) && <small>{brandName ? template.title : credit}</small>}
+        </span>
         <TemplateCoverArrow />
       </span>}
     </Button>

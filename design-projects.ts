@@ -15,26 +15,67 @@ import { promisify } from 'node:util';
 import type { Browser, Page } from 'puppeteer-core';
 import { atomicJson, jsonFile } from './phase1-versions.ts';
 import { withProcessLock } from './shared/process-lock.ts';
+import type { DesignExportRecord, DesignExportStore, DesignFileStore, DesignReceipt, DesignRecordStore, DesignSnapshot, StoredDesignProject } from './src/contracts/design-store.ts';
 import { readProjectZip } from './shared/project-zip.ts';
 import { attachmentDisposition } from './shared/http-header.ts';
 import { zip } from './scripts/zip.mjs';
-import { browserExecutable } from './browser.ts';
+import { browserExecutable, requireLinuxChromiumSandbox } from './browser.ts';
+import { runtimeEnv } from './shared/runtime-env.ts';
 import { validateReviewAnnotation } from './shared/review-comments.ts';
 import { injectPreviewBridgeHtml, isValidPreviewBridgeToken } from './shared/preview-bridge.ts';
 import { DESIGN_DECK_INACTIVE_ATTRIBUTE, DESIGN_DECK_ISOLATION_CSS, DESIGN_DECK_SLIDE_SELECTOR } from './shared/design-deck-bridge.ts';
-import { designCatalog } from './shared/design-catalog.ts';
-import { DesignDeployService, designDeployFor } from './gateway/design-deploy.ts';
-import { buildMediaSettingsHandoff } from './gateway/media-use.ts';
 import {
-  designEditorHref, designExportFormats, designRoutes, designScenarios, findDesignScenario, isDesignScenario,
+  buildDesignSystemMcpDetail,
+  buildDesignTemplateMcpDetail,
+  designCatalog,
+} from './shared/design-catalog.ts';
+import { designMimeFor, designPreviewHeaders, injectThumbPerfGuard, serveDesignCatalog, thumbScrollY } from './shared/design-catalog-http.ts';
+import {
+  analyzeChangePreservation,
+  PRESERVATION_SOURCE_FILE_RE,
+  type PreservationFileSnapshot,
+  type PreservationWarning,
+} from './shared/change-preservation.ts';
+import {
+  auditDesignSystem,
+  extractCssCustomProperties,
+  injectTokensStylesheetLink,
+  tokensCssHrefForEntry,
+  type DesignSystemAuditInput,
+  type DesignSystemAuditResult,
+  type DesignSystemHardDiagnostic,
+  type DesignSystemHardDiagnosticCode,
+  type DesignSystemSoftWarning,
+  type DesignSystemSoftWarningItem,
+} from './shared/design-system-audit.ts';
+import { DesignDeployService, designDeployFor } from './gateway/design-deploy.ts';
+import { getCloudTrackingBridge } from './gateway/cloud-tracking-context.ts';
+import { designScenarioToV2WorkType } from './shared/cloud-tracking-bridge.ts';
+export { designScenarioToV2WorkType };
+import { requireLocalPublishApproval, requireLocalPublishIdentity } from './gateway/publish-approval.ts';
+import { buildMediaSettingsHandoff } from './gateway/media-use.ts';
+import { uuidForRequest } from './gateway/request-uuid.ts';
+import {
+  designEditorHref, designExportFormats, designRoutes, designScenarios, findDesignScenario, isDesignScenario, normalizeDesignScenario,
   type DesignComment, type DesignCommentAnchor, type DesignDeployMode, type DesignEditorApp, type DesignExportFormat,
   type DesignFile, type DesignProject, type DesignProjectDetail, type DesignScenarioId, type DesignVersion,
 } from './shared/design-project.ts';
+import {
+  buildDegradedVisualReview,
+  DEGRADED_VISUAL_VERIFICATION_INSTRUCTION,
+  isChromiumDegradedError,
+  renderContactSheetWithBrowser,
+  VISUAL_CONTACT_SHEET_MAX_BYTES,
+  VISUAL_CONTACT_SHEET_MAX_WIDTH,
+  type VisualReviewGuidance,
+} from './shared/visual-verification.ts';
 
 const execFileAsync = promisify(execFile);
 const UUID_RE = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_FILES = 5000;
 const MAX_WRITE_FILES = 100;
+/** Files read at once when a whole project or version is read. */
+const READ_CONCURRENCY = 8;
 const MAX_WRITE_BYTES = 8 * 1024 * 1024;
 const MAX_IMPORT_BYTES = 100 * 1024 * 1024;
 const MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024;
@@ -64,6 +105,48 @@ const TEXT_EXTS = new Set(['html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx'
 const BINARY_IMPORT_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'ico', 'bmp', 'svg', 'woff', 'woff2', 'ttf', 'otf', 'mp3', 'wav', 'ogg', 'mp4', 'webm']);
 const IMPORT_EXTS = new Set([...TEXT_EXTS, 'png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'ico', 'bmp', 'woff', 'woff2', 'ttf', 'otf', 'pdf', 'mp3', 'wav', 'ogg', 'mp4', 'webm', 'wasm', 'map', 'webmanifest']);
 
+/**
+ * Checks Gate 1 for Design Studio `work_usable_reached`: the project must have a non-empty entry file
+ * actually persisted in its current file snapshot (not just chat text or an empty stub).
+ */
+export function hasPersistedDesignEntry(project: {
+  readonly entry?: string | null;
+  readonly files?: ReadonlyArray<{ readonly path: string; readonly size?: number }>;
+}): boolean {
+  const entry = typeof project.entry === 'string' ? project.entry.trim() : '';
+  if (!entry || !Array.isArray(project.files) || project.files.length === 0) return false;
+  const matched = project.files.find(file => file.path === entry);
+  if (!matched) return false;
+  return typeof matched.size === 'number' ? matched.size > 0 : true;
+}
+
+/**
+ * Shared Gate 1 authored-content check for Design Studio `work_usable_reached`:
+ * rejects untouched `source === 'blank'` starter stubs (still on initial `v1` with unchanged files)
+ * across both `DesignProjects.verify()` and Pilot delivery.
+ */
+export function isAuthoredDesignProject(input: {
+  readonly source?: string | null;
+  readonly versionCount?: number;
+  readonly versionLabel?: string | null;
+  readonly hasNewVersion?: boolean;
+  readonly currentRevision?: string | null;
+  readonly initialVersionRevision?: string | null;
+}): boolean {
+  if (input.hasNewVersion) return true;
+  if (input.source && input.source !== 'blank') return true;
+  if (typeof input.versionCount === 'number' && input.versionCount > 1) return true;
+  if (input.versionLabel && input.versionLabel !== 'v1') return true;
+  if (
+    input.currentRevision &&
+    input.initialVersionRevision &&
+    input.currentRevision !== input.initialVersionRevision
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export type DesignAssetResolver = (ref: { assetId: string; versionId: string }) => Promise<{
   asset: { id: string; name: string; modality: string };
   version: { id: string; filename: string; name?: string; mimeType: string; bytes: number; sha256: string };
@@ -80,15 +163,498 @@ function slugifyAssetName(raw: string): string {
   return slug || 'asset';
 }
 
-const MIME_BY_EXT: Record<string, string> = {
-  html: 'text/html; charset=utf-8', htm: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8',
-  js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', cjs: 'text/javascript; charset=utf-8',
-  json: 'application/json; charset=utf-8', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
-  webp: 'image/webp', gif: 'image/gif', avif: 'image/avif', ico: 'image/x-icon', bmp: 'image/bmp',
-  md: 'text/markdown; charset=utf-8', txt: 'text/plain; charset=utf-8', xml: 'application/xml; charset=utf-8',
-  csv: 'text/csv; charset=utf-8', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf',
-  wasm: 'application/wasm', pdf: 'application/pdf', mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', webm: 'video/webm',
+const WINDOWS_RESERVED_EXPORT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const MAX_DIAGNOSTIC_RUNS_PER_PROJECT = 5;
+const MAX_VERIFY_VIEWPORTS = 6;
+const MAX_VERIFY_STEPS = 40;
+const MAX_VERIFY_CONTACT_TILES = 9;
+const MAX_VERIFY_DECK_SLIDE_SHOTS = 6;
+
+/**
+ * Preserve valid Unicode characters (including CJK scripts) for export filenames while stripping
+ * control characters, path separators, shell/filesystem unsafe symbols, leading/trailing dots,
+ * and Windows reserved device names.
+ */
+export function safeDesignExportBasename(rawTitle: string, fallback = 'design-project'): string {
+  const normalized = String(rawTitle ?? '')
+    .normalize('NFC')
+    .replace(/[\x00-\x1f\x7f/\\:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  const trimmed = Array.from(normalized).slice(0, 80).join('').replace(/^[.-]+|[.-]+$/g, '');
+  if (!trimmed || WINDOWS_RESERVED_EXPORT_RE.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+export type { DesignExportRecord } from './src/contracts/design-store.ts';
+/** A desktop export's record, which names the file its bytes are kept in. */
+type DiskExportRecord = DesignExportRecord & { blobFile: string };
+
+export type DesignVerifyViewport = {
+  width: number;
+  height: number;
+  label?: string;
 };
+
+export type DesignVerifyStep = {
+  type: 'click' | 'fill' | 'select' | 'wait' | 'assertSelector' | 'assertNoOverflow';
+  selector?: string;
+  value?: string;
+  ms?: number;
+  textContains?: string;
+  visible?: boolean;
+  minCount?: number;
+  viewport?: string;
+  label?: string;
+};
+
+export type DesignVerifyStepResult = {
+  index: number;
+  type: DesignVerifyStep['type'];
+  viewport: string;
+  label?: string;
+  selector?: string;
+  passed: boolean;
+  detail?: string;
+  overflowX?: boolean;
+  overflowDeltaPx?: number;
+};
+
+export type DesignVerifyViewportReport = {
+  label: string;
+  width: number;
+  height: number;
+  clientWidth: number;
+  scrollWidth: number;
+  clientHeight: number;
+  scrollHeight: number;
+  overflowX: boolean;
+  overflowDeltaPx: number;
+  overflowingSelectors: string[];
+  consoleErrors: string[];
+  pageErrors: string[];
+  failedLocalRequests: Array<{ url: string; status?: number; reason?: string }>;
+  brokenImages: Array<{ src: string; alt: string; selector: string }>;
+  screenshotPath: string;
+  afterStepsScreenshotPath?: string;
+};
+
+export type DesignPptxSlideAudit = {
+  slideNumber: number;
+  hasContent: boolean;
+  hasNotes: boolean;
+  notesLength: number;
+};
+
+export type DesignPptxAudit = {
+  ok: boolean;
+  found: boolean;
+  exportId?: string;
+  filename?: string;
+  projectRevision?: string | null;
+  matchesCurrentRevision?: boolean;
+  staleExport?: boolean;
+  validZip: boolean;
+  slideCount: number;
+  dimensions: {
+    widthEmu: number;
+    heightEmu: number;
+    widthInches: number;
+    heightInches: number;
+    aspectRatio: number;
+    is16x9: boolean;
+  } | null;
+  notesSlideFileCount: number;
+  notesSlideCount: number;
+  notesCoverage: number;
+  missingNotesSlides: number[];
+  emptySlides: number[];
+  slides: DesignPptxSlideAudit[];
+  issues: string[];
+};
+
+export type DesignDeckHtmlAudit = {
+  slideCount: number;
+  notesCount: number;
+  missingNotesSlides: number[];
+  emptySlides: number[];
+  slideOverflows: Array<{ slideNumber: number; overflowX: boolean; overflowDeltaPx: number }>;
+};
+
+export type DesignVisualVerificationRecord = {
+  revision: string;
+  verifiedAt: number;
+  status: 'verified' | 'degraded';
+  ok: boolean;
+  contactSheetPath?: string;
+  reason?: string;
+};
+
+export type DesignVisualVerificationHint = {
+  status: 'verified' | 'failed' | 'unverified' | 'degraded';
+  ok?: boolean;
+  verifiedForCurrentRevision: boolean;
+  currentRevision: string;
+  lastVerifiedRevision?: string;
+  verifiedAt?: number;
+  contactSheetPath?: string;
+  reason?: string;
+  hint?: string;
+};
+
+export type DesignCheckResult = {
+  projectId: string;
+  ok: boolean;
+  passed: boolean;
+  entry: string;
+  fileCount: number;
+  revision: string;
+  designSystemAudit?: DesignSystemAuditResult;
+  warnings?: string[];
+  errors?: string[];
+  issues?: string[];
+};
+
+export type DesignVerifyResult = {
+  ok: boolean;
+  passed: boolean;
+  visualVerification: 'verified' | 'degraded';
+  projectId: string;
+  scenario: DesignScenarioId;
+  entry: string;
+  revision: string;
+  viewports: DesignVerifyViewportReport[];
+  steps: DesignVerifyStepResult[];
+  consoleErrors: string[];
+  pageErrors: string[];
+  brokenImages: Array<{ viewport: string; src: string; alt: string; selector: string }>;
+  overflowX: boolean;
+  maxOverflowDeltaPx: number;
+  screenshots: Array<{ label: string; path: string }>;
+  contactSheetPath: string;
+  contactSheetPreviewPath?: string;
+  contactSheetLegend: string;
+  deckHtmlAudit?: DesignDeckHtmlAudit;
+  pptxAudit?: DesignPptxAudit;
+  designSystemAudit?: DesignSystemAuditResult;
+  staleExport?: boolean;
+  blockedExternalResources?: string[];
+  blockedExternalResourceCount?: number;
+  blockedExternalCountIsLowerBound?: boolean;
+  warnings?: string[];
+  issues: string[];
+};
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function parseXmlAttrs(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  for (const match of tag.matchAll(/([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    attrs[match[1]] = match[2] ?? match[3] ?? '';
+  }
+  return attrs;
+}
+
+function parseOoxmlRelationships(xml: string | undefined, baseDir: string): Array<{ id: string; type: string; target: string }> {
+  if (!xml) return [];
+  const rels: Array<{ id: string; type: string; target: string }> = [];
+  for (const match of xml.matchAll(/<Relationship\b[^>]*\/?>/gi)) {
+    const attrs = parseXmlAttrs(match[0]);
+    if (!attrs.Id || !attrs.Target) continue;
+    const rawTarget = attrs.Target.trim();
+    const resolved = rawTarget.startsWith('/')
+      ? path.posix.normalize(rawTarget.slice(1))
+      : path.posix.normalize(path.posix.join(baseDir, rawTarget));
+    rels.push({ id: attrs.Id, type: attrs.Type ?? '', target: resolved });
+  }
+  return rels;
+}
+
+function stripXmlComments(xml: string): string {
+  return xml.replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function extractNotesTextFromXml(xml: string): string {
+  let cleaned = stripXmlComments(xml);
+  // Exclude non-body placeholder shapes (slide image, slide number, header, footer, date).
+  cleaned = cleaned.replace(/<p:sp\b[\s\S]*?<\/p:sp>/gi, block => {
+    const phMatch = /<p:ph\b[^>]*>/i.exec(block);
+    if (phMatch) {
+      const phType = (parseXmlAttrs(phMatch[0]).type ?? '').toLowerCase();
+      if (phType && phType !== 'body') return '';
+    }
+    return block;
+  });
+  cleaned = cleaned.replace(/<a:fld\b[^>]*type=["']slidenum["'][^>]*>[\s\S]*?<\/a:fld>/gi, '');
+  const parts: string[] = [];
+  for (const match of cleaned.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/gi)) {
+    const text = decodeXmlEntities(match[1]).trim();
+    if (text) parts.push(text);
+  }
+  return parts.join(' ').trim();
+}
+
+function slideHasVisualOrTextContent(
+  slideXml: string,
+  slideRels: Array<{ id: string; type: string; target: string }>,
+  entries: Map<string, Buffer>,
+): boolean {
+  const cleaned = stripXmlComments(slideXml);
+  const withoutSlideNum = cleaned
+    .replace(/<p:sp\b[\s\S]*?<\/p:sp>/gi, block => {
+      const phMatch = /<p:ph\b[^>]*>/i.exec(block);
+      if (phMatch && (parseXmlAttrs(phMatch[0]).type ?? '').toLowerCase() === 'sldnum') return '';
+      return block;
+    })
+    .replace(/<a:fld\b[^>]*type=["']slidenum["'][^>]*>[\s\S]*?<\/a:fld>/gi, '');
+  for (const match of withoutSlideNum.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/gi)) {
+    if (decodeXmlEntities(match[1]).trim().length > 0) return true;
+  }
+  const relById = new Map(slideRels.map(rel => [rel.id, rel]));
+  let sawBlip = false;
+  for (const match of cleaned.matchAll(/<a:blip\b[^>]*>/gi)) {
+    sawBlip = true;
+    const attrs = parseXmlAttrs(match[0]);
+    const embedId = attrs['r:embed'] || attrs['r:link'];
+    if (embedId) {
+      const rel = relById.get(embedId);
+      const mediaBytes = rel ? entries.get(rel.target) : undefined;
+      if (mediaBytes && mediaBytes.length > 0) return true;
+    }
+  }
+  if (!sawBlip && /<(?:a:tbl|p:graphicFrame|p:cxnSp|p:oleObj)\b/i.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministically inspect a `.pptx` OpenXML ZIP archive in pure Node using `readProjectZip`.
+ * Reports slide count, slide dimensions / 16:9 check, actual speaker-notes coverage per slide
+ * (ignoring empty placeholder notesSlides emitted by pptxgenjs), and empty slides.
+ */
+export function inspectPptxBuffer(
+  data: Buffer,
+  meta: {
+    exportId?: string;
+    filename?: string;
+    projectRevision?: string | null;
+    matchesCurrentRevision?: boolean;
+    staleExport?: boolean;
+  } = {},
+): DesignPptxAudit {
+  const revisionMeta = {
+    ...(meta.projectRevision !== undefined ? { projectRevision: meta.projectRevision } : {}),
+    ...(meta.matchesCurrentRevision !== undefined ? { matchesCurrentRevision: meta.matchesCurrentRevision } : {}),
+    ...(meta.staleExport !== undefined ? { staleExport: meta.staleExport } : {}),
+  };
+  let entries: Map<string, Buffer>;
+  try {
+    entries = readProjectZip(data);
+  } catch (error) {
+    return {
+      ok: false,
+      found: true,
+      ...(meta.exportId ? { exportId: meta.exportId } : {}),
+      ...(meta.filename ? { filename: meta.filename } : {}),
+      ...revisionMeta,
+      validZip: false,
+      slideCount: 0,
+      dimensions: null,
+      notesSlideFileCount: 0,
+      notesSlideCount: 0,
+      notesCoverage: 0,
+      missingNotesSlides: [],
+      emptySlides: [],
+      slides: [],
+      issues: [`Invalid PPTX ZIP archive: ${error instanceof Error ? error.message : String(error)}`],
+    };
+  }
+
+  const presentationXml = entries.get('ppt/presentation.xml')?.toString('utf8');
+  const presentationRels = parseOoxmlRelationships(
+    entries.get('ppt/_rels/presentation.xml.rels')?.toString('utf8'),
+    'ppt',
+  );
+  const presRelById = new Map(presentationRels.map(rel => [rel.id, rel]));
+
+  let dimensions: DesignPptxAudit['dimensions'] = null;
+  if (presentationXml) {
+    const sldSzMatch = /<p:sldSz\b[^>]*\/?>/i.exec(presentationXml);
+    if (sldSzMatch) {
+      const attrs = parseXmlAttrs(sldSzMatch[0]);
+      const cx = Number(attrs.cx);
+      const cy = Number(attrs.cy);
+      if (Number.isFinite(cx) && Number.isFinite(cy) && cx > 0 && cy > 0) {
+        const widthInches = Number((cx / 914400).toFixed(3));
+        const heightInches = Number((cy / 914400).toFixed(3));
+        const aspectRatio = Number((cx / cy).toFixed(4));
+        const is16x9 = Math.abs(cx / cy - 16 / 9) <= 0.03;
+        dimensions = { widthEmu: cx, heightEmu: cy, widthInches, heightInches, aspectRatio, is16x9 };
+      }
+    }
+  }
+
+  // Discover slides in presentation order first, falling back to ppt/slides/slideN.xml natural order.
+  const orderedSlidePaths: string[] = [];
+  if (presentationXml) {
+    const sldIdLst = /<p:sldIdLst\b[^>]*>([\s\S]*?)<\/p:sldIdLst>/i.exec(presentationXml)?.[1] ?? '';
+    for (const match of sldIdLst.matchAll(/<p:sldId\b[^>]*\/?>/gi)) {
+      const attrs = parseXmlAttrs(match[0]);
+      const relId = attrs['r:id'] ?? attrs.id;
+      const target = relId ? presRelById.get(relId)?.target : undefined;
+      if (target && entries.has(target) && !orderedSlidePaths.includes(target)) {
+        orderedSlidePaths.push(target);
+      }
+    }
+  }
+  if (!orderedSlidePaths.length) {
+    const fallbackSlides = [...entries.keys()]
+      .filter(k => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => {
+        const na = Number(/(\d+)\.xml$/i.exec(a)?.[1] ?? 0);
+        const nb = Number(/(\d+)\.xml$/i.exec(b)?.[1] ?? 0);
+        return na - nb;
+      });
+    orderedSlidePaths.push(...fallbackSlides);
+  }
+
+  const notesSlideFileCount = [...entries.keys()].filter(k => /^ppt\/notesSlides\/notesSlide\d+\.xml$/i.test(k)).length;
+  const slides: DesignPptxSlideAudit[] = [];
+
+  for (let idx = 0; idx < orderedSlidePaths.length; idx++) {
+    const slideNumber = idx + 1;
+    const slidePath = orderedSlidePaths[idx];
+    const slideBase = path.posix.basename(slidePath);
+    const slideDir = path.posix.dirname(slidePath);
+    const slideXml = entries.get(slidePath)?.toString('utf8') ?? '';
+    const relsPath = path.posix.join(slideDir, '_rels', `${slideBase}.rels`);
+    const slideRels = parseOoxmlRelationships(entries.get(relsPath)?.toString('utf8'), slideDir);
+    const hasContent = slideHasVisualOrTextContent(slideXml, slideRels, entries);
+
+    const notesRel = slideRels.find(rel => /\/notesSlide$/i.test(rel.type));
+    const fallbackNotesPath = `ppt/notesSlides/notesSlide${slideNumber}.xml`;
+    const notesPath = notesRel && entries.has(notesRel.target)
+      ? notesRel.target
+      : entries.has(fallbackNotesPath)
+        ? fallbackNotesPath
+        : null;
+    const notesText = notesPath ? extractNotesTextFromXml(entries.get(notesPath)!.toString('utf8')) : '';
+    slides.push({
+      slideNumber,
+      hasContent,
+      hasNotes: notesText.length > 0,
+      notesLength: notesText.length,
+    });
+  }
+
+  const slideCount = slides.length;
+  const notesSlideCount = slides.filter(s => s.hasNotes).length;
+  const notesCoverage = slideCount > 0 ? Number((notesSlideCount / slideCount).toFixed(3)) : 0;
+  const missingNotesSlides = slides.filter(s => !s.hasNotes).map(s => s.slideNumber);
+  const emptySlides = slides.filter(s => !s.hasContent).map(s => s.slideNumber);
+
+  const issues: string[] = [];
+  if (slideCount === 0) issues.push('PPTX contains no slides');
+  if (!dimensions) {
+    issues.push('PPTX is missing slide size metadata (p:sldSz)');
+  } else if (!dimensions.is16x9) {
+    issues.push(`PPTX slide aspect ratio is ${dimensions.aspectRatio.toFixed(2)}:1 (${dimensions.widthInches}in x ${dimensions.heightInches}in), expected 16:9`);
+  }
+  if (emptySlides.length > 0) {
+    issues.push(`PPTX has empty slide(s): ${emptySlides.join(', ')}`);
+  }
+  if (missingNotesSlides.length > 0) {
+    issues.push(`PPTX is missing speaker notes on slide(s): ${missingNotesSlides.join(', ')}`);
+  }
+
+  return {
+    ok: issues.length === 0,
+    found: true,
+    ...(meta.exportId ? { exportId: meta.exportId } : {}),
+    ...(meta.filename ? { filename: meta.filename } : {}),
+    ...revisionMeta,
+    validZip: true,
+    slideCount,
+    dimensions,
+    notesSlideFileCount,
+    notesSlideCount,
+    notesCoverage,
+    missingNotesSlides,
+    emptySlides,
+    slides,
+    issues,
+  };
+}
+
+function escapeHtmlText(raw: string): string {
+  return raw.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
+}
+
+function buildContactSheetHtml(
+  tiles: Array<{ label: string; dataUri: string; badge: string; failed: boolean }>,
+  cols: number,
+  tileWidth: number,
+  tileHeight: number,
+): { html: string; width: number; height: number } {
+  const rows = Math.max(1, Math.ceil(tiles.length / cols));
+  const pad = 16;
+  const gap = 16;
+  const headerHeight = 32;
+  const cardHeight = headerHeight + tileHeight;
+  const width = pad * 2 + cols * tileWidth + (cols - 1) * gap;
+  const height = pad * 2 + rows * cardHeight + (rows - 1) * gap;
+  const cards = tiles.map((tile, idx) => `
+    <figure class="tile${tile.failed ? ' tile-fail' : ''}">
+      <figcaption>
+        <span class="label">[${idx + 1}] ${escapeHtmlText(tile.label)}</span>
+        <span class="badge ${tile.failed ? 'bad' : 'ok'}">${escapeHtmlText(tile.badge)}</span>
+      </figcaption>
+      <div class="frame"><img src="${tile.dataUri}" alt="" /></div>
+    </figure>`).join('\n');
+  const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: #111318; color: #f3f4f6; font-family: system-ui, -apple-system, sans-serif; }
+    .grid { display: grid; grid-template-columns: repeat(${cols}, ${tileWidth}px); gap: ${gap}px; padding: ${pad}px; }
+    .tile { width: ${tileWidth}px; height: ${cardHeight}px; background: #181b24; border: 1px solid #2b3142; border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+    .tile.tile-fail { border-color: #ef4444; }
+    figcaption { height: ${headerHeight}px; padding: 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; background: #1f2430; border-bottom: 1px solid #2b3142; }
+    .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #e5e7eb; }
+    .badge { flex-shrink: 0; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .badge.ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+    .badge.bad { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .frame { width: ${tileWidth}px; height: ${tileHeight}px; display: grid; place-items: center; background: #0d1016; overflow: hidden; }
+    .frame img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+  </style>
+</head>
+<body>
+  <main class="grid">${cards}</main>
+</body>
+</html>`;
+  return { html, width, height };
+}
+
+export { designPreviewHeaders } from './shared/design-catalog-http.ts';
 
 export type DesignErrorCode =
   | 'INVALID_ARGUMENT'
@@ -103,6 +669,9 @@ export type DesignErrorCode =
 export class DesignError extends Error {
   readonly code: DesignErrorCode;
   readonly status: number;
+  visualVerification?: 'degraded';
+  visualVerificationReason?: string;
+  visualReview?: VisualReviewGuidance;
   constructor(code: DesignErrorCode, message: string, status?: number) {
     super(`${code}: ${message}`);
     this.code = code;
@@ -118,10 +687,14 @@ export class DesignError extends Error {
 }
 
 function mapDeployError(error: unknown): never {
+  if ((error as { code?: string } | null)?.code === 'PUBLISH_ACCOUNT_CHANGED') throw error;
   if (error instanceof DesignError) throw error;
   const raw = error instanceof Error ? error.message : String(error);
   if (raw.startsWith('OPENDESIGN_SIGN_IN_REQUIRED')) {
     throw new DesignError('AUTH_REQUIRED', raw.replace(/^OPENDESIGN_SIGN_IN_REQUIRED:\s*/, ''));
+  }
+  if (raw.startsWith('DEPLOY_CONFLICT:')) {
+    throw new DesignError('DEPLOY_CONFLICT', raw.replace(/^DEPLOY_CONFLICT:\s*/, ''));
   }
   if (raw.startsWith('SHARE_STOPPED_RESUME_REQUIRED')) {
     throw new DesignError('DEPLOY_CONFLICT', raw.replace(/^SHARE_STOPPED_RESUME_REQUIRED:\s*/, ''));
@@ -138,7 +711,6 @@ function mapDeployError(error: unknown): never {
   throw new DesignError('DEPLOY_FAILED', raw || 'Web deployment failed');
 }
 
-type StoredProject = Omit<DesignProject, 'revision' | 'versionId' | 'versionLabel'>;
 type ProjectCatalogFile = { schemaVersion: 1; projects: StoredProject[] };
 type VersionFile = { schemaVersion: 1; currentVersionId: string | null; versions: DesignVersion[] };
 type CommentFile = { schemaVersion: 1; comments: DesignComment[] };
@@ -148,7 +720,7 @@ type RequestReceipt = { inputHash: string; result: unknown };
 const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
 function mimeFor(filePath: string) {
-  return MIME_BY_EXT[path.extname(filePath).slice(1).toLowerCase()] ?? 'application/octet-stream';
+  return designMimeFor(filePath);
 }
 
 function fileKind(filePath: string): DesignFile['kind'] {
@@ -204,7 +776,21 @@ export function allowDesignExportNoSandbox(
   env: Record<string, string | undefined> = process.env,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  return platform === 'linux' && env.OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT === '1';
+  const mode = runtimeEnv.with(env).get('deploymentMode')?.toLowerCase() || 'local';
+  return platform === 'linux'
+    && env.OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT === '1'
+    && mode === 'local';
+}
+
+export function designExportSandboxWarning(
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (env.OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT !== '1') return;
+  if (!allowDesignExportNoSandbox(env, platform)) {
+    return 'WARNING: Ignoring OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT=1. Only local Linux design exports can opt out of the Chromium sandbox.';
+  }
+  return 'WARNING: Chromium sandbox disabled for local Design Studio visual exports. Export only trusted projects. Chromium runs alongside the server with access to its container resources.';
 }
 
 export type LaunchDesignHeadlessOptions =
@@ -250,12 +836,16 @@ export async function launchDesignHeadlessBrowser(
     args,
   };
   try {
-    return await puppeteer.launch(launchOpts);
+    const browser = await puppeteer.launch(launchOpts);
+    if (platform === 'linux' && !noSandboxAllowed) {
+      await requireLinuxChromiumSandbox(browser);
+    }
+    return browser;
   } catch (error) {
     if (options.mode === 'comment-preview') throw error;
     const message = error instanceof Error ? error.message : String(error);
     const hint = platform === 'linux' && !noSandboxAllowed
-      ? ' If running inside an isolated Linux container without Chromium sandbox support, set OPENDESIGN_ALLOW_UNSANDBOXED_EXPORT=1 explicitly.'
+      ? ' Verify that the Linux host and container runtime allow Chromium to use unprivileged user namespaces. For Docker Compose, check that deploy/chromium-seccomp.json is applied.'
       : '';
     throw new DesignError('UNSUPPORTED', `Headless browser failed to launch for visual export: ${message}${hint}`, 503);
   }
@@ -340,6 +930,11 @@ export function buildBlockedResourceWarning(blocked: string[], total = blocked.l
 function computeRevision(files: { path: string; size: number; sha256: string }[]) {
   const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path)).map(f => ({ path: f.path, size: f.size, sha256: f.sha256 }));
   return sha256(JSON.stringify(sorted));
+}
+
+/** The revision a version's files had: recorded by revision-based storage, computed from the file list otherwise. */
+function versionRevision(version: DesignVersion) {
+  return version.revision ?? computeRevision(version.files);
 }
 
 function commentPreviewViewport(anchor: DesignCommentAnchor) {
@@ -535,6 +1130,93 @@ function starterFiles(scenario: DesignScenarioId, title: string, hasTokensCss: b
 </html>`,
     };
   }
+  if (scenario === 'poster') {
+    return {
+      'index.html': `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>${tokensLink}
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 32px 20px;
+      background: #101319;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .poster-canvas {
+      width: min(720px, 100%);
+      aspect-ratio: 3 / 4;
+      padding: clamp(28px, 6vw, 56px);
+      border-radius: 20px;
+      background:
+        radial-gradient(circle at 82% 20%, rgba(124, 156, 255, 0.36), transparent 46%),
+        radial-gradient(circle at 18% 82%, rgba(244, 114, 182, 0.24), transparent 48%),
+        linear-gradient(160deg, #171c28 0%, #0d1017 100%);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 24px;
+    }
+    .poster-eyebrow {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: #93b4ff;
+    }
+    .poster-hero { display: grid; gap: 18px; }
+    h1 {
+      font-size: clamp(38px, 6.2vw, 74px);
+      line-height: 1.02;
+      letter-spacing: -0.03em;
+      max-width: 12ch;
+    }
+    .poster-lead {
+      font-size: clamp(16px, 2vw, 22px);
+      line-height: 1.45;
+      color: #cbd5e1;
+      max-width: 34ch;
+    }
+    .poster-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding-top: 20px;
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 13px;
+      color: #94a3b8;
+    }
+    @media print {
+      @page { size: 1080px 1440px; margin: 0; }
+      body { background: #0d1017; padding: 0; min-height: 0; display: block; }
+      .poster-canvas { width: 1080px; height: 1440px; border-radius: 0; border: 0; }
+    }
+  </style>
+</head>
+<body>
+  <main class="poster-canvas" data-scenario="poster">
+    <div class="poster-eyebrow">Campaign Poster</div>
+    <section class="poster-hero">
+      <h1>${safeTitle}</h1>
+      <p class="poster-lead">Editable HTML poster layout ready for visual polish and crisp PNG or PDF export from Design Studio.</p>
+    </section>
+    <footer class="poster-footer">
+      <span>${safeTitle}</span>
+      <span>3:4 Print &amp; Social Ready</span>
+    </footer>
+  </main>
+</body>
+</html>`,
+    };
+  }
   if (scenario === 'live-artifact') {
     const sample = {
       title,
@@ -696,11 +1378,13 @@ function starterFiles(scenario: DesignScenarioId, title: string, hasTokensCss: b
 }
 
 function inferScenarioFromFiles(files: Map<string, Buffer>, entry: string, hint?: string): DesignScenarioId {
-  if (hint && isDesignScenario(hint)) return hint;
+  const hinted = normalizeDesignScenario(hint);
+  if (hinted) return hinted;
   const html = files.get(entry)?.toString('utf8') ?? '';
   if (/od:slide|class=["'][^"']*\b(slide|deck-slide|ppt-slide|slide-frame)\b|data-screen-label/.test(html)) return 'deck';
   if (/getContext\(\s*['"]webgl2?['"]\s*\)/.test(html)) return 'webgl';
   if (files.has('data.json') && (files.has('template.html') || /data\.json/.test(html))) return 'live-artifact';
+  if (/data-scenario=["']poster["']|class=["'][^"']*\bposter-canvas\b/.test(html)) return 'poster';
   if (/@media\s+print/.test(html) && /<article\b/i.test(html)) return 'document';
   return 'prototype';
 }
@@ -779,15 +1463,236 @@ const EDITOR_SPECS: EditorSpec[] = [
   { id: 'warp', label: 'Warp', icon: 'terminal-box-line', macApp: '/Applications/Warp.app', kind: 'terminal' },
 ];
 
+type StoredProject = StoredDesignProject;
+
+/** Whether a project-relative path is part of a design project: hidden and dependency folders are not. */
+export function isDesignProjectPath(filePath: string): boolean {
+  return !filePath.split('/').some(part => !part || part.startsWith('.') || IGNORED_DIRS.has(part));
+}
+
+export function designFile(filePath: string, size: number, sha: string): DesignFile {
+  return { path: filePath, size, sha256: sha, kind: fileKind(filePath) };
+}
+
+/** The desktop's design records: `projects.json`, a version file per project and a receipt file per request. */
+export function diskDesignRecords(root: string): DesignRecordStore {
+  const catalogPath = path.join(root, 'projects.json');
+  const versionPath = (id: string) => path.join(root, 'versions', `${validateId(id)}.json`);
+  const receiptPath = (key: string) => path.join(root, 'requests', `${key}.json`);
+  const commentPath = (id: string) => path.join(root, 'comments', `${validateId(id)}.json`);
+  const readCatalog = () => jsonFile<ProjectCatalogFile>(catalogPath, { schemaVersion: 1, projects: [] });
+  const versions = (id: string) => jsonFile<VersionFile>(versionPath(id), { schemaVersion: 1, currentVersionId: null, versions: [] });
+  return {
+    list: async () => (await readCatalog()).projects,
+    read: async id => (await readCatalog()).projects.find(p => p.id === id) ?? null,
+    async save(project) {
+      const catalog = await readCatalog();
+      const index = catalog.projects.findIndex(p => p.id === project.id);
+      if (index === -1) catalog.projects.push(project);
+      else catalog.projects[index] = project;
+      await atomicJson(catalogPath, catalog);
+    },
+    async remove(id) {
+      const catalog = await readCatalog();
+      catalog.projects = catalog.projects.filter(p => p.id !== id);
+      await atomicJson(catalogPath, catalog);
+      await Promise.all([rm(versionPath(id), { force: true }), rm(commentPath(id), { force: true })]);
+    },
+    async versions(id) {
+      const { currentVersionId, versions: list } = await versions(id);
+      return { currentVersionId, versions: list };
+    },
+    async addVersion(id, version) {
+      const file = await versions(id);
+      file.versions.push(version);
+      file.currentVersionId = version.id;
+      await atomicJson(versionPath(id), file);
+    },
+    async setCurrentVersion(id, versionId) {
+      const file = await versions(id);
+      file.currentVersionId = versionId;
+      await atomicJson(versionPath(id), file);
+    },
+    comments: async id => (await jsonFile<CommentFile>(commentPath(id), { schemaVersion: 1, comments: [] })).comments,
+    setComments: (id, comments) => atomicJson(commentPath(id), { schemaVersion: 1, comments } satisfies CommentFile),
+    readReceipt: key => jsonFile<DesignReceipt | null>(receiptPath(key), null),
+    writeReceipt: (key, receipt) => atomicJson(receiptPath(key), receipt),
+    async withLock(work) {
+      await Promise.all(['projects', 'versions', 'blobs', 'requests', 'comments'].map(dir => mkdir(path.join(root, dir), { recursive: true })));
+      return withProcessLock(path.join(root, 'design.lock'), work);
+    },
+  };
+}
+
+/** The desktop's design files: a folder per project, and every version's files kept by hash in `blobs/`. */
+function diskDesignFiles(root: string): DesignFileStore {
+  const folder = (project: StoredDesignProject) => path.join(root, 'projects', validateId(project.id));
+  const blob = (sha: string) => path.join(root, 'blobs', sha);
+  const scan = async (dir: string): Promise<DesignFile[]> => {
+    const out: DesignFile[] = [];
+    const walk = async (rel: string) => {
+      let entries;
+      try { entries = await readdir(path.join(dir, rel), { withFileTypes: true }); } catch { return; }
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
+        const child = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) { await walk(child); continue; }
+        if (!entry.isFile()) continue;
+        if (out.length >= MAX_FILES) throw new DesignError('INVALID_ARGUMENT', 'Project exceeds file count limit');
+        const bytes = await readFile(path.join(dir, child));
+        out.push(designFile(child, bytes.length, sha256(bytes)));
+      }
+    };
+    await walk('');
+    return out;
+  };
+  const snapshot = async (project: StoredDesignProject): Promise<DesignSnapshot> => {
+    const files = await scan(folder(project));
+    return { revision: computeRevision(files), files };
+  };
+  const writeAtomic = async (full: string, bytes: Buffer) => {
+    await mkdir(path.dirname(full), { recursive: true });
+    const tmp = `${full}.${randomUUID()}.tmp`;
+    await writeFile(tmp, bytes);
+    await rename(tmp, full);
+  };
+  return {
+    snapshot,
+    revision: async project => (await snapshot(project)).revision,
+    async read(project, filePath, version) {
+      if (version) {
+        const entry = version.files.find(f => f.path === filePath);
+        if (!entry || !existsSync(blob(entry.sha256))) return null;
+        return readFile(blob(entry.sha256));
+      }
+      const dir = folder(project);
+      const target = path.resolve(dir, filePath);
+      if (!target.startsWith(dir + path.sep) || !existsSync(target)) return null;
+      return readFile(target);
+    },
+    async create(project, files) {
+      const dir = folder(project);
+      await mkdir(dir, { recursive: true });
+      for (const [rel, bytes] of files) {
+        const out = path.join(dir, rel);
+        await mkdir(path.dirname(out), { recursive: true });
+        await writeFile(out, bytes);
+      }
+      return {};
+    },
+    async commit(project, change) {
+      const dir = folder(project);
+      for (const [rel, bytes] of change.puts) await writeAtomic(path.join(dir, rel), bytes);
+      for (const rel of change.deletes) await rm(path.join(dir, rel), { force: true });
+      return snapshot(project);
+    },
+    async retain(project, { files }) {
+      for (const file of files) {
+        const target = blob(file.sha256);
+        if (!existsSync(target)) await writeAtomic(target, await readFile(path.join(folder(project), file.path)));
+      }
+      return {};
+    },
+    remove: project => rm(folder(project), { recursive: true, force: true }),
+    directory: folder,
+  };
+}
+
+/** The desktop's saved exports: a record and a file of bytes per export in `exports/`. */
+function diskDesignExports(root: string): DesignExportStore {
+  const dir = path.join(root, 'exports');
+  const metaPath = (exportId: string) => {
+    if (typeof exportId !== 'string' || !UUID_RE.test(exportId)) throw new DesignError('INVALID_ARGUMENT', 'Invalid design export id');
+    return path.join(dir, `${exportId}.json`);
+  };
+  const blobPath = (blobFile: string) => {
+    if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\.bin$/.test(blobFile)) {
+      throw new DesignError('INVALID_ARGUMENT', 'Invalid design export blob name');
+    }
+    const resolved = path.resolve(dir, blobFile);
+    if (!resolved.startsWith(path.resolve(dir) + path.sep)) throw new DesignError('INVALID_ARGUMENT', 'Unsafe design export path');
+    return resolved;
+  };
+  const records = async () => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const found: DiskExportRecord[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json') || !UUID_RE.test(entry.name.slice(0, -'.json'.length))) continue;
+      const record = await jsonFile<DiskExportRecord | null>(path.join(dir, entry.name), null);
+      if (record) found.push(record);
+    }
+    return found;
+  };
+  const read = async (exportId: string) => {
+    const record = await jsonFile<DiskExportRecord | null>(metaPath(exportId), null);
+    if (!record || record.exportId !== exportId) return null;
+    const file = blobPath(record.blobFile);
+    if (!existsSync(file)) return null;
+    const { blobFile: _blobFile, ...rest } = record;
+    return { record: rest, data: await readFile(file) };
+  };
+  return {
+    async save(_project, record, data) {
+      await mkdir(dir, { recursive: true });
+      const blobFile = `${record.exportId}.bin`;
+      const target = blobPath(blobFile);
+      const tmp = `${target}.${randomUUID()}.tmp`;
+      await writeFile(tmp, data);
+      await rename(tmp, target);
+      await atomicJson(metaPath(record.exportId), { ...record, blobFile } satisfies DiskExportRecord);
+      return {};
+    },
+    read,
+    async latest(projectId, format) {
+      const newest = (await records())
+        .filter(record => record.projectId === projectId && record.format === format)
+        .reduce<DiskExportRecord | null>((best, record) => (!best || record.createdAt > best.createdAt ? record : best), null);
+      return newest ? read(newest.exportId).catch(() => null) : null;
+    },
+    async removeProject(project) {
+      for (const record of await records()) {
+        if (record.projectId !== project.id) continue;
+        await rm(metaPath(record.exportId), { force: true }).catch(() => {});
+        if (/^[a-f0-9-]+\.bin$/.test(record.blobFile)) await rm(path.join(dir, record.blobFile), { force: true }).catch(() => {});
+      }
+    },
+  };
+}
+
+/**
+ * A version of a workspace asset to place in a design project: its file's name and size, and its bytes, read only
+ * once the import has checked the size and type; null when the version does not exist.
+ */
+export type DesignAssetReader = (ref: { assetId: string; versionId: string }) => Promise<{
+  name: string;
+  versionId: string;
+  filename: string;
+  sizeBytes: number;
+  read(): Promise<Buffer>;
+} | null>;
+
 export class DesignProjects {
   readonly root: string;
   private readonly projectsDir: string;
-  private readonly versionsDir: string;
-  private readonly blobsDir: string;
-  private readonly commentsDir: string;
-  private readonly requestsDir: string;
-  private readonly catalogPath: string;
-  private readonly lockPath: string;
+  private readonly diagnosticsDir: string;
+  private records: DesignRecordStore;
+  private files: DesignFileStore;
+  private exports: DesignExportStore;
+  /** Where the cloud previews a project's files; unset on the desktop, which uses `designRoutes.raw`. */
+  private previewBase?: (projectId: string) => string;
+  /** Reads workspace assets to place in projects, in the cloud; the desktop resolves them to local files instead. */
+  private readAsset?: DesignAssetReader;
+  /**
+   * Whether this runs on the person's own computer, with a headless browser for visual exports and comment previews
+   * and their file system for export output paths. The cloud API has neither (OPEND-6489).
+   */
+  private local = true;
   private readonly commentPreviews = new Map<string, CommentPreview>();
   private readonly pendingCommentPreviews = new Map<string, Promise<CommentPreview>>();
   private commentPreviewQueue = Promise.resolve();
@@ -797,87 +1702,108 @@ export class DesignProjects {
   constructor(dataDirectory: string) {
     this.root = path.join(path.resolve(dataDirectory), 'design');
     this.projectsDir = path.join(this.root, 'projects');
-    this.versionsDir = path.join(this.root, 'versions');
-    this.blobsDir = path.join(this.root, 'blobs');
-    this.commentsDir = path.join(this.root, 'comments');
-    this.requestsDir = path.join(this.root, 'requests');
-    this.catalogPath = path.join(this.root, 'projects.json');
-    this.lockPath = path.join(this.root, 'design.lock');
+    this.diagnosticsDir = path.join(this.root, 'diagnostics');
+    this.records = diskDesignRecords(this.root);
+    this.files = diskDesignFiles(this.root);
+    this.exports = diskDesignExports(this.root);
+  }
+
+  /**
+   * Keeps records in `records`, files in `files` and exports in `exports` instead of the design folder: the cloud
+   * passes PostgreSQL and Shelf, a preview base on the isolated preview origin and its asset reader, and is not
+   * `local` (OPEND-6489).
+   */
+  setStores(stores: {
+    records: DesignRecordStore;
+    files: DesignFileStore;
+    exports: DesignExportStore;
+    previewBase?: (projectId: string) => string;
+    readAsset?: DesignAssetReader;
+    local: boolean;
+  }) {
+    this.records = stores.records;
+    this.files = stores.files;
+    this.exports = stores.exports;
+    this.previewBase = stores.previewBase;
+    this.readAsset = stores.readAsset;
+    this.local = stores.local;
+  }
+
+  /** Reads a workspace asset with its bytes, where the cloud provides a reader; undefined on the desktop. */
+  get assetReader(): DesignAssetReader | undefined {
+    return this.readAsset;
+  }
+
+  /**
+   * Whether exports made in the editor are kept as well as downloaded. The cloud keeps them in the project's exports,
+   * where the Agent reaches them (OPEND-6489); the desktop's download is already a file on the person's computer.
+   */
+  get keepsEditorExports(): boolean {
+    return !this.local;
+  }
+
+  /** Whether project records live on local disk rather than remote PG+Shelf cloud stores. */
+  get isLocal(): boolean {
+    return this.local;
+  }
+
+  /** Refuses work that needs the person's own computer, which the cloud API cannot do. */
+  private requireLocal(what: string): void {
+    if (!this.local) throw new DesignError('UNSUPPORTED', `${what} is not available in the cloud yet`, 501);
   }
 
   private async ensureDirs() {
-    await Promise.all([this.projectsDir, this.versionsDir, this.blobsDir, this.commentsDir, this.requestsDir].map(dir => mkdir(dir, { recursive: true })));
+    if (this.local) await mkdir(this.diagnosticsDir, { recursive: true });
   }
 
   private async lock<T>(fn: () => Promise<T>): Promise<T> {
     await this.ensureDirs();
-    return withProcessLock(this.lockPath, fn);
+    return this.records.withLock(fn);
   }
 
   projectDir(id: string) { return path.join(this.projectsDir, validateId(id)); }
-  private versionPath(id: string) { return path.join(this.versionsDir, `${validateId(id)}.json`); }
-  private commentPath(id: string) { return path.join(this.commentsDir, `${validateId(id)}.json`); }
-  private receiptPath(scope: string, requestId: string) { return path.join(this.requestsDir, `${sha256(`${scope}:${requestId}`)}.json`); }
 
-  private async readCatalog(): Promise<ProjectCatalogFile> {
-    return jsonFile<ProjectCatalogFile>(this.catalogPath, { schemaVersion: 1, projects: [] });
-  }
-
-  private async saveCatalog(catalog: ProjectCatalogFile) {
-    await atomicJson(this.catalogPath, catalog);
-  }
-
-  private async readVersionFile(id: string): Promise<VersionFile> {
-    return jsonFile<VersionFile>(this.versionPath(id), { schemaVersion: 1, currentVersionId: null, versions: [] });
-  }
-
-  private async readCommentFile(id: string): Promise<CommentFile> {
-    return jsonFile<CommentFile>(this.commentPath(id), { schemaVersion: 1, comments: [] });
+  /** The project's record, or NOT_FOUND; trashed projects only when `trashed` allows them. */
+  private async stored(id: string, opts: { trashed?: boolean } = { trashed: true }): Promise<StoredProject> {
+    const pid = validateId(id);
+    const found = await this.records.read(pid);
+    if (!found || (!opts.trashed && found.trashedAt)) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
+    return found;
   }
 
   private async idempotent<T>(scope: string, requestId: string, input: unknown, work: () => Promise<T>): Promise<T> {
-    const file = this.receiptPath(scope, validateRequestId(requestId));
+    const key = sha256(`${scope}:${validateRequestId(requestId)}`);
     const inputHash = sha256(JSON.stringify(input ?? null));
-    const existing = await jsonFile<RequestReceipt | null>(file, null);
+    const existing = await this.records.readReceipt(key);
     if (existing) {
       if (existing.inputHash !== inputHash) throw new DesignError('INVALID_ARGUMENT', 'requestId already used with different arguments');
       return existing.result as T;
     }
     const result = await work();
-    await atomicJson(file, { inputHash, result });
+    await this.records.writeReceipt(key, { inputHash, result });
     return result;
   }
 
-  private async scanFiles(dir: string): Promise<DesignFile[]> {
-    const out: DesignFile[] = [];
-    const walk = async (rel: string) => {
-      let entries;
-      try { entries = await readdir(path.join(dir, rel), { withFileTypes: true }); } catch { return; }
-      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-        if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
-        const child = rel ? `${rel}/${entry.name}` : entry.name;
-        const full = path.join(dir, child);
-        if (entry.isSymbolicLink()) continue;
-        if (entry.isDirectory()) { await walk(child); continue; }
-        if (!entry.isFile()) continue;
-        if (out.length >= MAX_FILES) throw new DesignError('INVALID_ARGUMENT', 'Project exceeds file count limit');
-        const bytes = await readFile(full);
-        out.push({ path: child, size: bytes.length, sha256: sha256(bytes), kind: fileKind(child) });
+  /** Every file of a project's current files, read in full. */
+  private async readAll(stored: StoredProject, files: DesignFile[], version?: DesignVersion): Promise<Map<string, Buffer>> {
+    const read = new Array<Buffer>(files.length);
+    let next = 0;
+    let failed = false;
+    // A few reads at a time: cloud files are separate Shelf reads. After a failure the others stop.
+    await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, files.length) }, async () => {
+      while (!failed && next < files.length) {
+        const index = next++;
+        try {
+          const bytes = await this.files.read(stored, files[index].path, version);
+          if (!bytes) throw new DesignError(version ? 'UNSUPPORTED' : 'NOT_FOUND', `File ${files[index].path} is missing${version ? ` in ${version.label}` : ''}`);
+          read[index] = bytes;
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
       }
-    };
-    await walk('');
-    return out;
-  }
-
-  private async retainBlobs(dir: string, files: DesignFile[]) {
-    for (const file of files) {
-      const target = path.join(this.blobsDir, file.sha256);
-      if (existsSync(target)) continue;
-      const bytes = await readFile(path.join(dir, file.path));
-      const tmp = `${target}.${randomUUID()}.tmp`;
-      await writeFile(tmp, bytes);
-      await rename(tmp, target);
-    }
+    }));
+    return new Map(files.map((file, index) => [file.path, read[index]]));
   }
 
   private resolveEntryPath(preferred: string | undefined | null, paths: Iterable<string>): string | null {
@@ -888,11 +1814,10 @@ export class DesignProjects {
     return html ?? null;
   }
 
-  private async appendVersion(id: string, files: DesignFile[], opts: { source: DesignVersion['source']; summary?: string | null; prompt?: string | null; entry?: string }): Promise<DesignVersion> {
-    const dir = this.projectDir(id);
-    await this.retainBlobs(dir, files);
-    const vf = await this.readVersionFile(id);
-    const number = (vf.versions.at(-1)?.number ?? 0) + 1;
+  private async appendVersion(stored: StoredProject, snapshot: DesignSnapshot, opts: { source: DesignVersion['source']; summary?: string | null; prompt?: string | null; entry?: string }): Promise<DesignVersion> {
+    const retained = await this.files.retain(stored, snapshot);
+    const log = await this.records.versions(stored.id);
+    const number = (log.versions.at(-1)?.number ?? 0) + 1;
     const version: DesignVersion = {
       id: randomUUID(),
       label: `v${number}`,
@@ -903,114 +1828,199 @@ export class DesignProjects {
       prompt: opts.prompt?.trim() || null,
       restoredFrom: null,
       ...(opts.entry ? { entry: opts.entry } : {}),
-      files: files.map(f => ({ path: f.path, sha256: f.sha256, size: f.size })),
+      files: snapshot.files.map(f => ({ path: f.path, sha256: f.sha256, size: f.size })),
+      ...retained,
     };
-    vf.versions.push(version);
-    vf.currentVersionId = version.id;
-    await atomicJson(this.versionPath(id), vf);
+    await this.records.addVersion(stored.id, version);
     return version;
   }
 
-  private async hydrate(stored: StoredProject, origin = ''): Promise<DesignProjectDetail> {
-    const dir = this.projectDir(stored.id);
-    const files = await this.scanFiles(dir);
-    const revision = computeRevision(files);
-    const vf = await this.readVersionFile(stored.id);
-    const current = vf.versions.find(v => v.id === vf.currentVersionId) ?? vf.versions.at(-1) ?? null;
-    const cf = await this.readCommentFile(stored.id);
-    const openComments = cf.comments.filter(c => c.status === 'open').length;
-    const previewPath = designRoutes.raw(stored.id, stored.entry);
+  /** Records a new project with its first files and first version. */
+  /**
+   * Adds a project whose ID derives from its request, so a retry after a failure part-way resumes it: the files are
+   * stored once (Shelf creates one project per request ID) and the record and first version are written once.
+   */
+  private async addProject(stored: StoredProject, files: ReadonlyMap<string, Buffer>, version: { source: DesignVersion['source']; summary: string }): Promise<StoredProject> {
+    const existing = await this.records.read(stored.id);
+    const located: StoredProject = existing ?? { ...stored, ...(await this.files.create(stored, files)) };
+    if (!existing) await this.records.save(located);
+    if (!(await this.records.versions(located.id)).versions.length) {
+      await this.appendVersion(located, await this.files.snapshot(located), { ...version, entry: located.entry });
+    }
+    return located;
+  }
+
+  private async hydrate(stored: StoredProject, origin = '', snapshot?: DesignSnapshot): Promise<DesignProjectDetail> {
+    const { revision, files } = snapshot ?? await this.files.snapshot(stored);
+    const log = await this.records.versions(stored.id);
+    const current = log.versions.find(v => v.id === log.currentVersionId) ?? log.versions.at(-1) ?? null;
+    const openComments = (await this.records.comments(stored.id)).filter(c => c.status === 'open').length;
+    const previewBase = this.previewBase?.(stored.id);
+    const previewPath = previewBase ? `${previewBase}${stored.entry}` : designRoutes.raw(stored.id, stored.entry);
     const editorPath = designEditorHref(stored.id);
+    const { shelfProjectId: _shelfProjectId, exportsShelfProjectId: _exportsShelfProjectId, ...record } = stored;
     return {
-      ...stored,
+      ...record,
       revision,
       versionId: current?.id ?? null,
       versionLabel: current?.label ?? null,
+      ...(previewBase ? { previewBase } : {}),
       files,
-      path: dir,
-      previewUrl: origin ? new URL(previewPath, origin).href : previewPath,
+      path: this.files.directory(stored) ?? '',
+      previewUrl: origin && !previewBase ? new URL(previewPath, origin).href : previewPath,
       editorUrl: origin ? new URL(editorPath, origin).href : editorPath,
       openComments,
     };
   }
 
   private async toSummary(stored: StoredProject): Promise<DesignProject> {
-    const detail = await this.hydrate(stored);
+    // A summary needs the files' revision only. A project whose files cannot be reached right now still lists, with
+    // the revision of its current version, so one unavailable project does not hide the others.
+    const revision = await this.files.revision(stored).catch(async () => {
+      const log = await this.records.versions(stored.id);
+      const current = log.versions.find(v => v.id === log.currentVersionId) ?? log.versions.at(-1);
+      return current ? versionRevision(current) : '';
+    });
+    const detail = await this.hydrate(stored, '', { revision, files: [] });
     const { files: _f, path: _p, previewUrl: _pu, editorUrl: _eu, openComments: _oc, ...summary } = detail;
     return summary;
   }
 
   async list(opts: { scenario?: string; trashed?: boolean } = {}): Promise<DesignProject[]> {
-    const catalog = await this.readCatalog();
-    const filtered = catalog.projects
+    const scenarioFilter = opts.scenario ? (normalizeDesignScenario(opts.scenario) ?? opts.scenario) : undefined;
+    const filtered = (await this.records.list())
       .filter(p => Boolean(p.trashedAt) === Boolean(opts.trashed))
-      .filter(p => !opts.scenario || p.scenario === opts.scenario)
+      .filter(p => !scenarioFilter || p.scenario === scenarioFilter)
       .sort((a, b) => b.updatedAt - a.updatedAt);
     return Promise.all(filtered.map(p => this.toSummary(p)));
   }
 
   async get(id: string, origin = ''): Promise<DesignProjectDetail> {
-    const catalog = await this.readCatalog();
-    const found = catalog.projects.find(p => p.id === validateId(id));
-    if (!found) throw new DesignError('NOT_FOUND', `Design project ${id} not found`);
-    return this.hydrate(found, origin);
+    return this.hydrate(await this.stored(id), origin);
+  }
+
+  /** The Shelf project that keeps a design project's files, which a cloud Agent session mounts (OPEND-6489). */
+  async shelfProject(id: string): Promise<string | undefined> {
+    return (await this.stored(id, { trashed: false })).shelfProjectId;
+  }
+
+  /**
+   * Records the files an Agent committed to the project's files directly, from a mounted cloud session (OPEND-6489),
+   * as an Agent version; `version` is null when the latest version already has these files.
+   */
+  async recordAgentChange(
+    id: string,
+    origin = '',
+    tracking?: { chatId?: string; turnId?: string },
+  ): Promise<{ project: DesignProjectDetail; version: DesignVersion | null; contentChanged: boolean }> {
+    return this.lock(async () => {
+      const stored = await this.stored(id, { trashed: false });
+      const snapshot = await this.files.snapshot(stored);
+      const { versions } = await this.records.versions(stored.id);
+      const latest = versions.at(-1);
+      if (latest && versionRevision(latest) === snapshot.revision) {
+        return { project: await this.hydrate(stored, origin, snapshot), version: null, contentChanged: false };
+      }
+      stored.entry = this.resolveEntryPath(stored.entry, snapshot.files.map(f => f.path)) ?? stored.entry;
+      stored.updatedAt = Date.now();
+      await this.records.save(stored);
+      const version = await this.appendVersion(stored, snapshot, { source: 'agent', summary: 'Agent edit', entry: stored.entry });
+      const project = await this.hydrate(stored, origin, snapshot);
+      // Recording an Agent version for a README, screenshot or new scratch file does not change the design.
+      // On blank projects even an edited stylesheet is insufficient while the starter entry is still intact.
+      const entry = version.files.find(file => file.path === stored.entry);
+      const initial = versions[0]?.files.find(file => file.path === stored.entry);
+      const previous = new Map(latest?.files.map(file => [file.path, file.sha256]));
+      const contentChanged = Boolean(entry?.size && latest
+        && (stored.source !== 'blank' || entry.sha256 !== initial?.sha256)
+        && version.files.some(file => file.size && (file.path === stored.entry
+          || (previous.has(file.path) && PRESERVATION_SOURCE_FILE_RE.test(file.path)))
+          && previous.get(file.path) !== file.sha256));
+      return { project, version, contentChanged };
+    });
   }
 
   async state(id: string): Promise<{ revision: string; versionId: string | null; openComments: number; updatedAt: number }> {
-    const detail = await this.get(id);
-    return { revision: detail.revision, versionId: detail.versionId, openComments: detail.openComments, updatedAt: detail.updatedAt };
+    const stored = await this.stored(id);
+    const [revision, log, comments] = await Promise.all([this.files.revision(stored), this.records.versions(stored.id), this.records.comments(stored.id)]);
+    const current = log.versions.find(v => v.id === log.currentVersionId) ?? log.versions.at(-1) ?? null;
+    return { revision, versionId: current?.id ?? null, openComments: comments.filter(c => c.status === 'open').length, updatedAt: stored.updatedAt };
   }
 
   async create(input: { requestId: string; scenario?: string; title?: string; templateId?: string | null; designSystemId?: string | null }, origin = ''): Promise<DesignProjectDetail> {
-    return this.lock(() => this.idempotent('create', input.requestId, { scenario: input.scenario, title: input.title, templateId: input.templateId, designSystemId: input.designSystemId }, async () => {
+    const normalizedInputScenario = normalizeDesignScenario(input.scenario);
+    if (input.scenario !== undefined && input.scenario !== null && !normalizedInputScenario) {
+      throw new DesignError(
+        'INVALID_ARGUMENT',
+        `Unknown design scenario "${String(input.scenario)}". Expected one of: ${designScenarios.map(s => s.id).join(', ')}`,
+      );
+    }
+    const receiptScenario = normalizedInputScenario;
+    return this.lock(() => this.idempotent('create', input.requestId, { scenario: receiptScenario, title: input.title, templateId: input.templateId, designSystemId: input.designSystemId }, async () => {
       const cat = designCatalog();
       const template = input.templateId ? cat.template(input.templateId) : null;
       if (input.templateId && !template) throw new DesignError('NOT_FOUND', `Design template ${input.templateId} not found`);
       const system = input.designSystemId ? cat.system(input.designSystemId) : null;
       if (input.designSystemId && !system) throw new DesignError('NOT_FOUND', `Design system ${input.designSystemId} not found`);
 
-      const scenario: DesignScenarioId = template ? template.scenario : isDesignScenario(input.scenario) ? input.scenario : 'prototype';
+      const scenario: DesignScenarioId = template ? template.scenario : normalizedInputScenario ?? 'prototype';
       const defaultTitle = template ? template.title : `Untitled ${findDesignScenario(scenario)!.label}`;
       const title = input.title !== undefined ? validateTitle(input.title) : defaultTitle;
-      const id = randomUUID();
-      const dir = this.projectDir(id);
-      await mkdir(dir, { recursive: true });
-
-      let entry = template ? template.entry : findDesignScenario(scenario)!.entry;
+      const files = new Map<string, Buffer>();
       if (template) {
-        for (const rel of template.files) {
-          const safe = cleanDesignPath(rel);
-          const out = path.join(dir, safe);
-          await mkdir(path.dirname(out), { recursive: true });
-          await copyFile(path.join(template.dir, rel), out);
-        }
+        for (const rel of template.files) files.set(cleanDesignPath(rel), await readFile(path.join(template.dir, rel)));
       } else {
-        const files = starterFiles(scenario, title, Boolean(system?.tokensCss));
-        for (const [rel, content] of Object.entries(files)) {
-          const out = path.join(dir, cleanDesignPath(rel));
-          await mkdir(path.dirname(out), { recursive: true });
-          await writeFile(out, content, 'utf8');
+        for (const [rel, content] of Object.entries(starterFiles(scenario, title, Boolean(system?.tokensCss)))) {
+          files.set(cleanDesignPath(rel), Buffer.from(content, 'utf8'));
         }
       }
-
       if (system) {
-        await writeFile(path.join(dir, 'DESIGN.md'), system.designMd, 'utf8');
-        if (system.tokensCss) await writeFile(path.join(dir, 'tokens.css'), system.tokensCss, 'utf8');
+        files.set('DESIGN.md', Buffer.from(system.designMd, 'utf8'));
+        if (system.tokensCss) {
+          files.set('tokens.css', Buffer.from(system.tokensCss, 'utf8'));
+          const entry = template ? template.entry : findDesignScenario(scenario)!.entry;
+          const entryFile = cleanDesignPath(entry);
+          const rawHtml = fileKind(entry) === 'html' ? files.get(entryFile)?.toString('utf8') : undefined;
+          if (rawHtml !== undefined) {
+            const cssFiles = new Map<string, string>();
+            if (template) {
+              for (const rel of template.files) {
+                const safe = cleanDesignPath(rel);
+                if (fileKind(safe) !== 'css') continue;
+                const cssBytes = files.get(safe);
+                if (cssBytes) cssFiles.set(safe, cssBytes.toString('utf8'));
+              }
+            }
+            const tokensHref = tokensCssHrefForEntry(entry, 'tokens.css');
+            const linkedHtml = injectTokensStylesheetLink(rawHtml, tokensHref, entry, 'tokens.css', cssFiles);
+            if (linkedHtml !== rawHtml) files.set(entryFile, Buffer.from(linkedHtml, 'utf8'));
+          }
+        }
       }
 
       const now = Date.now();
-      const stored: StoredProject = {
-        id, title, scenario, entry,
+      const entry = template ? template.entry : findDesignScenario(scenario)!.entry;
+      const stored = await this.addProject({
+        id: uuidForRequest('og-design:create', input.requestId), title, scenario, entry,
         designSystemId: system?.id ?? null,
         templateId: template?.id ?? null,
         source: template ? 'template' : 'blank',
         createdAt: now, updatedAt: now, trashedAt: null,
-      };
-      const catalog = await this.readCatalog();
-      catalog.projects.push(stored);
-      await this.saveCatalog(catalog);
-      const files = await this.scanFiles(dir);
-      await this.appendVersion(id, files, { source: 'create', summary: template ? `Created from template ${template.id}` : `Created blank ${scenario}`, entry });
+      }, files, { source: 'create', summary: template ? `Created from template ${template.id}` : `Created blank ${scenario}` });
+      const bridge = getCloudTrackingBridge(this.root);
+      if (bridge) {
+        void Promise.resolve(bridge.hooks.onWorkCreated(bridge.actor, {
+          workId: stored.id,
+          workType: designScenarioToV2WorkType(stored.scenario),
+          studio: 'design',
+          createMode: template ? 'template' : bridge.actor.caller === 'own_agent' ? 'brief' : 'blank',
+          ...(template ? { templateId: template.id } : {}),
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          caller: bridge.actor.caller ?? 'user',
+          ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
+          createdAt: new Date(stored.createdAt),
+        })).catch(() => {});
+      }
       return this.hydrate(stored, origin);
     }));
   }
@@ -1019,15 +2029,13 @@ export class DesignProjects {
     const pid = validateId(id);
     const title = validateTitle(input.title);
     return this.lock(() => this.idempotent(`rename:${pid}`, input.requestId, { title, expectedTitle: input.expectedTitle }, async () => {
-      const catalog = await this.readCatalog();
-      const stored = catalog.projects.find(p => p.id === pid);
-      if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
+      const stored = await this.stored(pid);
       if (input.expectedTitle !== undefined && stored.title !== input.expectedTitle) {
         throw new DesignError('VERSION_CONFLICT', `Expected title "${input.expectedTitle}", current title is "${stored.title}"`);
       }
       stored.title = title;
       stored.updatedAt = Date.now();
-      await this.saveCatalog(catalog);
+      await this.records.save(stored);
       return this.hydrate(stored, origin);
     }));
   }
@@ -1035,30 +2043,32 @@ export class DesignProjects {
   async duplicate(id: string, input: { title?: string; requestId: string }, origin = ''): Promise<DesignProjectDetail> {
     const pid = validateId(id);
     return this.lock(() => this.idempotent(`duplicate:${pid}`, input.requestId, { title: input.title }, async () => {
-      const catalog = await this.readCatalog();
-      const source = catalog.projects.find(p => p.id === pid && !p.trashedAt);
-      if (!source) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-      const newId = randomUUID();
-      const srcDir = this.projectDir(pid);
-      const dstDir = this.projectDir(newId);
-      await mkdir(dstDir, { recursive: true });
-      const files = await this.scanFiles(srcDir);
-      for (const file of files) {
-        const dst = path.join(dstDir, file.path);
-        await mkdir(path.dirname(dst), { recursive: true });
-        await copyFile(path.join(srcDir, file.path), dst);
-      }
+      const source = await this.stored(pid, { trashed: false });
+      const files = await this.readAll(source, (await this.files.snapshot(source)).files);
       const now = Date.now();
-      const stored: StoredProject = {
-        ...source,
-        id: newId,
+      // The copy gets Shelf projects of its own: its files now, its exports with its first export.
+      const { shelfProjectId: _shelfProjectId, exportsShelfProjectId: _exportsShelfProjectId, ...record } = source;
+      const stored = await this.addProject({
+        ...record,
+        id: uuidForRequest(`og-design:duplicate:${pid}`, input.requestId),
         title: input.title ? validateTitle(input.title) : `${source.title} (Copy)`.slice(0, 120),
         source: 'duplicate',
         createdAt: now, updatedAt: now, trashedAt: null,
-      };
-      catalog.projects.push(stored);
-      await this.saveCatalog(catalog);
-      await this.appendVersion(newId, files, { source: 'create', summary: `Duplicated from ${source.title}`, entry: stored.entry });
+      }, files, { source: 'create', summary: `Duplicated from ${source.title}` });
+      const bridge = getCloudTrackingBridge(this.root);
+      if (bridge) {
+        void Promise.resolve(bridge.hooks.onWorkCreated(bridge.actor, {
+          workId: stored.id,
+          workType: designScenarioToV2WorkType(stored.scenario),
+          studio: 'design',
+          createMode: 'remix',
+          sourceWorkId: source.id,
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          caller: bridge.actor.caller ?? 'user',
+          ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
+          createdAt: new Date(stored.createdAt),
+        })).catch(() => {});
+      }
       return this.hydrate(stored, origin);
     }));
   }
@@ -1066,12 +2076,10 @@ export class DesignProjects {
   async trash(id: string, requestId: string, origin = ''): Promise<DesignProjectDetail> {
     const pid = validateId(id);
     return this.lock(() => this.idempotent(`trash:${pid}`, requestId, { pid }, async () => {
-      const catalog = await this.readCatalog();
-      const stored = catalog.projects.find(p => p.id === pid);
-      if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
+      const stored = await this.stored(pid);
       stored.trashedAt = Date.now();
       stored.updatedAt = stored.trashedAt;
-      await this.saveCatalog(catalog);
+      await this.records.save(stored);
       return this.hydrate(stored, origin);
     }));
   }
@@ -1079,12 +2087,10 @@ export class DesignProjects {
   async restore(id: string, requestId: string, origin = ''): Promise<DesignProjectDetail> {
     const pid = validateId(id);
     return this.lock(() => this.idempotent(`restore:${pid}`, requestId, { pid }, async () => {
-      const catalog = await this.readCatalog();
-      const stored = catalog.projects.find(p => p.id === pid);
-      if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
+      const stored = await this.stored(pid);
       stored.trashedAt = null;
       stored.updatedAt = Date.now();
-      await this.saveCatalog(catalog);
+      await this.records.save(stored);
       return this.hydrate(stored, origin);
     }));
   }
@@ -1092,79 +2098,74 @@ export class DesignProjects {
   async remove(id: string, requestId: string): Promise<{ deletedId: string }> {
     const pid = validateId(id);
     return this.lock(() => this.idempotent(`delete:${pid}`, requestId, { pid }, async () => {
-      const catalog = await this.readCatalog();
-      const idx = catalog.projects.findIndex(p => p.id === pid);
-      if (idx === -1) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-      if (!catalog.projects[idx].trashedAt) throw new DesignError('INVALID_ARGUMENT', 'Move the project to Trash before permanent deletion');
-      catalog.projects.splice(idx, 1);
-      await this.saveCatalog(catalog);
+      const stored = await this.stored(pid);
+      if (!stored.trashedAt) throw new DesignError('INVALID_ARGUMENT', 'Move the project to Trash before permanent deletion');
+      await this.records.remove(pid);
       await Promise.all([
-        rm(this.projectDir(pid), { recursive: true, force: true }),
-        rm(this.versionPath(pid), { force: true }),
-        rm(this.commentPath(pid), { force: true }),
+        this.files.remove(stored),
+        rm(path.join(this.diagnosticsDir, pid), { recursive: true, force: true }),
       ]);
+      // Best-effort cleanup of managed export artifacts belonging to this deleted project.
+      await this.exports.removeProject(stored).catch(() => {});
       return { deletedId: pid };
     }));
   }
 
   async readFile(id: string, relPath: string, opts: { offset?: number; limit?: number } = {}): Promise<{ path: string; content: string; revision: string; size: number; nextOffset: number | null }> {
-    const detail = await this.get(id);
+    const stored = await this.stored(id);
     const safe = cleanDesignPath(relPath);
     if (!isTextFile(safe)) throw new DesignError('INVALID_ARGUMENT', `File ${safe} is binary and cannot be read as text`);
-    const entry = detail.files.find(f => f.path === safe);
-    if (!entry) throw new DesignError('NOT_FOUND', `File ${safe} not found`);
-    const full = await readFile(path.join(this.projectDir(id), safe), 'utf8');
+    const { revision, files } = await this.files.snapshot(stored);
+    const bytes = files.some(f => f.path === safe) ? await this.files.read(stored, safe) : null;
+    if (!bytes) throw new DesignError('NOT_FOUND', `File ${safe} not found`);
+    const full = bytes.toString('utf8');
     const offset = Math.max(0, Math.floor(Number(opts.offset) || 0));
     const limit = Math.max(1, Math.min(500_000, Math.floor(Number(opts.limit) || READ_LIMIT_DEFAULT)));
     const slice = full.slice(offset, offset + limit);
     const nextOffset = offset + slice.length < full.length ? offset + slice.length : null;
-    return { path: safe, content: slice, revision: detail.revision, size: full.length, nextOffset };
+    return { path: safe, content: slice, revision, size: full.length, nextOffset };
   }
 
   async readRawFile(id: string, relPath: string, versionId?: string | null): Promise<{ body: Buffer; mime: string }> {
-    const pid = validateId(id);
-    const catalog = await this.readCatalog();
-    const stored = catalog.projects.find(p => p.id === pid);
-    if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
+    const stored = await this.stored(id);
     const safe = cleanDesignPath(relPath || stored.entry);
     if (versionId) {
-      const vf = await this.readVersionFile(pid);
-      const version = vf.versions.find(v => v.id === versionId);
+      const version = (await this.records.versions(stored.id)).versions.find(v => v.id === versionId);
       if (!version) throw new DesignError('NOT_FOUND', `Version ${versionId} not found`);
-      const entry = version.files.find(f => f.path === safe);
-      if (!entry) throw new DesignError('NOT_FOUND', `File ${safe} not found in ${version.label}`);
-      const blob = path.join(this.blobsDir, entry.sha256);
-      if (!existsSync(blob)) throw new DesignError('NOT_FOUND', `Retained blob missing for ${safe}`);
-      return { body: await readFile(blob), mime: mimeFor(safe) };
+      if (!version.files.some(f => f.path === safe)) throw new DesignError('NOT_FOUND', `File ${safe} not found in ${version.label}`);
+      const body = await this.files.read(stored, safe, version);
+      if (!body) throw new DesignError('NOT_FOUND', `Retained blob missing for ${safe}`);
+      return { body, mime: mimeFor(safe) };
     }
-    const dir = this.projectDir(pid);
-    const target = path.resolve(dir, safe);
-    if (!target.startsWith(dir + path.sep) || !existsSync(target)) throw new DesignError('NOT_FOUND', `File ${safe} not found`);
-    return { body: await readFile(target), mime: mimeFor(safe) };
+    const body = await this.files.read(stored, safe);
+    if (!body) throw new DesignError('NOT_FOUND', `File ${safe} not found`);
+    return { body, mime: mimeFor(safe) };
+  }
+
+  /** The current files, checked against the revision the caller based a change on. */
+  private async expectRevision(stored: StoredProject, expectedRevision: string): Promise<DesignSnapshot> {
+    const current = await this.files.snapshot(stored);
+    if (expectedRevision !== current.revision) {
+      throw new DesignError('VERSION_CONFLICT', `Expected revision ${expectedRevision}, current revision is ${current.revision}`);
+    }
+    return current;
   }
 
   async write(id: string, input: {
     requestId: string; expectedRevision: string; files?: { path: string; content: string }[]; deletes?: string[];
     summary?: string; prompt?: string; source?: 'agent' | 'manual'; entry?: string;
-  }, origin = ''): Promise<{ project: DesignProjectDetail; version: DesignVersion }> {
+  }, origin = ''): Promise<{ project: DesignProjectDetail; version: DesignVersion; preservationWarnings?: PreservationWarning[] }> {
     const pid = validateId(id);
     return this.lock(() => this.idempotent(`write:${pid}`, input.requestId, { expectedRevision: input.expectedRevision, files: input.files, deletes: input.deletes, summary: input.summary, entry: input.entry }, async () => {
-      const catalog = await this.readCatalog();
-      const stored = catalog.projects.find(p => p.id === pid && !p.trashedAt);
-      if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-      const dir = this.projectDir(pid);
-      const currentFiles = await this.scanFiles(dir);
-      const currentRevision = computeRevision(currentFiles);
-      if (input.expectedRevision !== currentRevision) {
-        throw new DesignError('VERSION_CONFLICT', `Expected revision ${input.expectedRevision}, current revision is ${currentRevision}`);
-      }
+      const stored = await this.stored(pid, { trashed: false });
+      const current = await this.expectRevision(stored, input.expectedRevision);
       const writes = input.files ?? [];
       const deletes = input.deletes ?? [];
       if (!writes.length && !deletes.length) throw new DesignError('INVALID_ARGUMENT', 'Provide at least one file write or delete');
       if (writes.length + deletes.length > MAX_WRITE_FILES) throw new DesignError('INVALID_ARGUMENT', `At most ${MAX_WRITE_FILES} file changes per write`);
 
       let totalBytes = 0;
-      const prepared: { path: string; bytes: Buffer }[] = [];
+      const puts = new Map<string, Buffer>();
       for (const item of writes) {
         const safe = cleanDesignPath(item.path);
         if (!isTextFile(safe)) throw new DesignError('INVALID_ARGUMENT', `Only text files can be written via edit: ${safe}`);
@@ -1172,18 +2173,17 @@ export class DesignProjects {
         const bytes = Buffer.from(item.content, 'utf8');
         totalBytes += bytes.length;
         if (totalBytes > MAX_WRITE_BYTES) throw new DesignError('INVALID_ARGUMENT', 'Write batch exceeds 8 MB limit');
-        prepared.push({ path: safe, bytes });
+        puts.set(safe, bytes);
       }
       const cleanDeletes = deletes.map(cleanDesignPath);
-      const writtenSet = new Set(prepared.map(item => item.path));
-      const overlap = cleanDeletes.find(rel => writtenSet.has(rel));
+      const overlap = cleanDeletes.find(rel => puts.has(rel));
       if (overlap) {
         throw new DesignError('INVALID_ARGUMENT', `Cannot write and delete the same path in one request: ${overlap}`);
       }
       const requestedEntry = input.entry ? cleanDesignPath(input.entry) : null;
-      const projectedPaths = new Set(currentFiles.map(f => f.path));
+      const projectedPaths = new Set(current.files.map(f => f.path));
       for (const rel of cleanDeletes) projectedPaths.delete(rel);
-      for (const item of prepared) projectedPaths.add(item.path);
+      for (const rel of puts.keys()) projectedPaths.add(rel);
       if (requestedEntry && !projectedPaths.has(requestedEntry)) {
         throw new DesignError('INVALID_ARGUMENT', `Entry file ${requestedEntry} does not exist in project after write`);
       }
@@ -1192,38 +2192,178 @@ export class DesignProjects {
         throw new DesignError('INVALID_ARGUMENT', 'Write would remove project entry without leaving a valid HTML entry file');
       }
 
-      for (const item of prepared) {
-        const full = path.join(dir, item.path);
-        await mkdir(path.dirname(full), { recursive: true });
-        const tmp = `${full}.${randomUUID()}.tmp`;
-        await writeFile(tmp, item.bytes);
-        await rename(tmp, full);
+      // Non-blocking write-time semantic preservation check on follow-up edits BEFORE writing.
+      let preservationWarnings: PreservationWarning[] = [];
+      if (current.files.length > 0) {
+        const log = await this.records.versions(stored.id);
+        const isInitialBlankStarter =
+          stored.source === 'blank'
+          && log.versions.length <= 1
+          && log.versions.every(v => v.source === 'create');
+        if (!isInitialBlankStarter) {
+          const isPreservationCandidate = (relPath: string): boolean => {
+            const lower = relPath.toLowerCase();
+            return PRESERVATION_SOURCE_FILE_RE.test(lower) && !lower.startsWith('vendor/');
+          };
+          const beforeMap = new Map<string, string>();
+          for (const file of current.files) {
+            if (!isPreservationCandidate(file.path) || file.size > 512 * 1024) continue;
+            const raw = await this.files.read(stored, file.path).catch(() => null);
+            if (raw !== null) beforeMap.set(file.path, raw.toString('utf8'));
+          }
+          if (beforeMap.size > 0) {
+            const afterMap = new Map(beforeMap);
+            for (const rel of cleanDeletes) afterMap.delete(rel);
+            for (const [rel, bytes] of puts) {
+              if (!isPreservationCandidate(rel)) continue;
+              afterMap.set(rel, bytes.toString('utf8'));
+            }
+            const toSnapshots = (map: Map<string, string>): PreservationFileSnapshot[] =>
+              [...map.entries()].map(([p, content]) => ({ path: p, content }));
+            preservationWarnings = analyzeChangePreservation({
+              studio: 'design',
+              beforeFiles: toSnapshots(beforeMap),
+              afterFiles: toSnapshots(afterMap),
+            }).warnings;
+          }
+        }
       }
-      for (const rel of cleanDeletes) {
-        await rm(path.join(dir, rel), { force: true });
-      }
-      const nextFiles = await this.scanFiles(dir);
-      const verifiedEntry = this.resolveEntryPath(projectedEntry, nextFiles.map(f => f.path));
+
+      const next = await this.files.commit(stored, { basis: current.revision, puts, deletes: cleanDeletes, requestKey: `write:${pid}:${input.requestId}` });
+      const verifiedEntry = this.resolveEntryPath(projectedEntry, next.files.map(f => f.path));
       if (!verifiedEntry) {
         throw new DesignError('INVALID_ARGUMENT', 'Write left no valid HTML entry file on disk');
       }
       stored.entry = verifiedEntry;
       stored.updatedAt = Date.now();
-      await this.saveCatalog(catalog);
-      const version = await this.appendVersion(pid, nextFiles, {
+      await this.records.save(stored);
+      const version = await this.appendVersion(stored, next, {
         source: input.source ?? 'agent',
         summary: input.summary ?? `Updated ${writes.length} file(s)`,
         prompt: input.prompt ?? null,
         entry: stored.entry,
       });
-      return { project: await this.hydrate(stored, origin), version };
+      return {
+        project: await this.hydrate(stored, origin, next),
+        version,
+        ...(preservationWarnings.length > 0 ? { preservationWarnings } : {}),
+      };
     }));
+  }
+
+  /**
+   * Apply a catalog Design System (`DESIGN.md` + `tokens.css`) directly to an existing Design project
+   * (on local disk or Cloud Shelf) without passing raw CSS/markdown bytes through LLM context.
+   * Preserves existing user-authored entry HTML content while idempotently ensuring `./tokens.css` is linked.
+   */
+  async applyDesignSystem(
+    id: string,
+    designSystemId: string,
+    opts: {
+      requestId?: string;
+      expectedRevision?: string;
+      source?: 'agent' | 'manual';
+    } = {},
+    origin = '',
+  ): Promise<{
+    project: DesignProjectDetail;
+    version: DesignVersion;
+    designSystemId: string;
+    files: string[];
+    linkedEntry: string | null;
+    revision: string;
+  }> {
+    const pid = validateId(id);
+    const sysId = typeof designSystemId === 'string' ? designSystemId.trim() : '';
+    const system = sysId ? designCatalog().system(sysId) : null;
+    if (!system) throw new DesignError('NOT_FOUND', `Design system ${designSystemId} not found`);
+
+    const execute = async () => {
+      const stored = await this.stored(pid, { trashed: false });
+      const current = opts.expectedRevision !== undefined
+        ? await this.expectRevision(stored, opts.expectedRevision)
+        : await this.files.snapshot(stored);
+
+      const puts = new Map<string, Buffer>();
+      puts.set('DESIGN.md', Buffer.from(system.designMd, 'utf8'));
+
+      let linkedEntry: string | null = null;
+      if (system.tokensCss !== null) {
+        puts.set('tokens.css', Buffer.from(system.tokensCss, 'utf8'));
+        const entry = this.resolveEntryPath(stored.entry, current.files.map(f => f.path)) ?? stored.entry;
+        const entryFile = entry ? cleanDesignPath(entry) : null;
+        if (entryFile && fileKind(entryFile) === 'html' && current.files.some(f => f.path === entryFile)) {
+          const rawEntry = await this.files.read(stored, entryFile);
+          if (rawEntry !== null) {
+            const rawHtml = rawEntry.toString('utf8');
+            const cssFiles = new Map<string, string>();
+            for (const file of current.files) {
+              if (fileKind(file.path) !== 'css' || file.size > 512 * 1024) continue;
+              const cssBytes = await this.files.read(stored, file.path).catch(() => null);
+              if (cssBytes) cssFiles.set(file.path, cssBytes.toString('utf8'));
+            }
+            const tokensHref = tokensCssHrefForEntry(entryFile, 'tokens.css');
+            const linkedHtml = injectTokensStylesheetLink(rawHtml, tokensHref, entryFile, 'tokens.css', cssFiles);
+            linkedEntry = entryFile;
+            if (linkedHtml !== rawHtml) {
+              puts.set(entryFile, Buffer.from(linkedHtml, 'utf8'));
+            }
+          }
+        }
+      }
+
+      const existingPaths = new Set(current.files.map(f => f.path));
+      let addedCount = 0;
+      for (const rel of puts.keys()) {
+        if (!existingPaths.has(rel)) addedCount += 1;
+      }
+      if (current.files.length + addedCount > MAX_FILES) {
+        throw new DesignError('INVALID_ARGUMENT', 'Project exceeds file count limit');
+      }
+
+      const commitKey = `apply-ds:${pid}:${opts.requestId ?? randomUUID()}`;
+      const next = await this.files.commit(stored, {
+        basis: current.revision,
+        puts,
+        deletes: [],
+        requestKey: commitKey,
+      });
+      stored.designSystemId = system.id;
+      stored.updatedAt = Date.now();
+      await this.records.save(stored);
+      const version = await this.appendVersion(stored, next, {
+        source: opts.source ?? 'agent',
+        summary: `Applied design system ${system.id}`,
+        entry: stored.entry,
+      });
+      return {
+        project: await this.hydrate(stored, origin, next),
+        version,
+        designSystemId: system.id,
+        files: [...puts.keys()],
+        linkedEntry,
+        revision: next.revision,
+      };
+    };
+
+    return this.lock(() => (
+      opts.requestId
+        ? this.idempotent(
+            `apply-ds:${pid}`,
+            opts.requestId,
+            { designSystemId: system.id, expectedRevision: opts.expectedRevision },
+            execute,
+          )
+        : execute()
+    ));
   }
 
   async importBinaryFile(id: string, input: {
     requestId: string;
     expectedRevision: string;
+    /** A local file to import; or its bytes in `bytes`, named by `sourcePath`. */
     sourcePath: string;
+    bytes?: Buffer;
     expectedSha256?: string;
     path?: string;
     name?: string;
@@ -1247,34 +2387,12 @@ export class DesignProjects {
       throw new DesignError('INVALID_ARGUMENT', `Unsupported destination asset extension: .${targetExt || 'none'}`);
     }
 
-    let bytes: Buffer;
-    let handle;
-    try {
-      handle = await open(input.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') throw new DesignError('NOT_FOUND', 'Source asset file not found');
-      throw new DesignError('INVALID_ARGUMENT', 'Unable to open source asset file');
-    }
-    try {
-      const info = await handle.stat();
-      if (!info.isFile()) throw new DesignError('INVALID_ARGUMENT', 'Source asset must be a regular file');
-      if (!info.size) throw new DesignError('INVALID_ARGUMENT', 'Source asset file is empty');
-      if (info.size > MAX_IMPORT_FILE_BYTES) {
-        throw new DesignError('INVALID_ARGUMENT', `Binary asset exceeds ${Math.round(MAX_IMPORT_FILE_BYTES / (1024 * 1024))} MB limit`);
-      }
-      const chunks: Buffer[] = [];
-      let total = 0;
-      for await (const chunk of handle.createReadStream({ autoClose: false })) {
-        total += chunk.length;
-        if (total > MAX_IMPORT_FILE_BYTES) {
-          throw new DesignError('INVALID_ARGUMENT', `Binary asset exceeds ${Math.round(MAX_IMPORT_FILE_BYTES / (1024 * 1024))} MB limit`);
-        }
-        chunks.push(chunk);
-      }
-      bytes = Buffer.concat(chunks);
-    } finally {
-      await handle.close();
+    // A local path is a file on this computer; the cloud API only imports bytes it read itself.
+    if (!input.bytes) this.requireLocal('Importing a local file');
+    const bytes = input.bytes ?? await readSourceAsset(input.sourcePath);
+    if (!bytes.length) throw new DesignError('INVALID_ARGUMENT', 'Source asset file is empty');
+    if (bytes.length > MAX_IMPORT_FILE_BYTES) {
+      throw new DesignError('INVALID_ARGUMENT', `Binary asset exceeds ${Math.round(MAX_IMPORT_FILE_BYTES / (1024 * 1024))} MB limit`);
     }
 
     const actualSha = sha256(bytes);
@@ -1287,93 +2405,68 @@ export class DesignProjects {
       input.requestId,
       { expectedRevision: input.expectedRevision, sha256: actualSha, path: safePath },
       async () => {
-        const catalog = await this.readCatalog();
-        const stored = catalog.projects.find(p => p.id === pid && !p.trashedAt);
-        if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-        const dir = this.projectDir(pid);
-        const currentFiles = await this.scanFiles(dir);
-        const currentRevision = computeRevision(currentFiles);
-        if (input.expectedRevision !== currentRevision) {
-          throw new DesignError('VERSION_CONFLICT', `Expected revision ${input.expectedRevision}, current revision is ${currentRevision}`);
-        }
-        if (!currentFiles.some(f => f.path === safePath) && currentFiles.length >= MAX_FILES) {
+        const stored = await this.stored(pid, { trashed: false });
+        const current = await this.expectRevision(stored, input.expectedRevision);
+        if (!current.files.some(f => f.path === safePath) && current.files.length >= MAX_FILES) {
           throw new DesignError('INVALID_ARGUMENT', 'Project exceeds file count limit');
         }
-        const full = path.join(dir, safePath);
-        await mkdir(path.dirname(full), { recursive: true });
-        const tmp = `${full}.${randomUUID()}.tmp`;
-        await writeFile(tmp, bytes);
-        await rename(tmp, full);
-
-        const nextFiles = await this.scanFiles(dir);
+        const next = await this.files.commit(stored, {
+          basis: current.revision, puts: new Map([[safePath, bytes]]), deletes: [], requestKey: `import-asset:${pid}:${input.requestId}`,
+        });
         stored.updatedAt = Date.now();
-        await this.saveCatalog(catalog);
-        const version = await this.appendVersion(pid, nextFiles, {
+        await this.records.save(stored);
+        const version = await this.appendVersion(stored, next, {
           source: input.source ?? 'manual',
           summary: input.summary ?? `Imported ${safePath}`,
           entry: stored.entry,
         });
-        return { project: await this.hydrate(stored, origin), version, path: safePath };
+        return { project: await this.hydrate(stored, origin, next), version, path: safePath };
       },
     ));
   }
 
   async listVersions(id: string, opts: { cursor?: string; limit?: number } = {}): Promise<{ versions: DesignVersion[]; currentVersionId: string | null; nextCursor: string | null }> {
-    const pid = validateId(id);
-    const catalog = await this.readCatalog();
-    if (!catalog.projects.some(p => p.id === pid)) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-    const vf = await this.readVersionFile(pid);
-    const reversed = [...vf.versions].reverse();
+    const stored = await this.stored(id);
+    const log = await this.records.versions(stored.id);
+    const reversed = [...log.versions].reverse();
     const limit = Math.max(1, Math.min(50, Math.floor(Number(opts.limit) || 20)));
     const start = /^\d+$/.test(opts.cursor ?? '') ? Number(opts.cursor) : 0;
     const versions = reversed.slice(start, start + limit);
-    return { versions, currentVersionId: vf.currentVersionId, nextCursor: start + limit < reversed.length ? String(start + limit) : null };
+    return { versions, currentVersionId: log.currentVersionId, nextCursor: start + limit < reversed.length ? String(start + limit) : null };
   }
 
   async restoreVersion(id: string, versionId: string, input: { requestId: string; expectedRevision: string }, origin = ''): Promise<{ project: DesignProjectDetail; version: DesignVersion; changed: boolean }> {
     const pid = validateId(id);
     const result = await this.lock(() => this.idempotent(`restore-ver:${pid}:${versionId}`, input.requestId, { versionId, expectedRevision: input.expectedRevision }, async () => {
-      const catalog = await this.readCatalog();
-      const stored = catalog.projects.find(p => p.id === pid && !p.trashedAt);
-      if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-      const dir = this.projectDir(pid);
-      const currentFiles = await this.scanFiles(dir);
-      const currentRevision = computeRevision(currentFiles);
-      if (input.expectedRevision !== currentRevision) {
-        throw new DesignError('VERSION_CONFLICT', `Expected revision ${input.expectedRevision}, current revision is ${currentRevision}`);
-      }
-      const vf = await this.readVersionFile(pid);
-      const target = vf.versions.find(v => v.id === versionId);
+      const stored = await this.stored(pid, { trashed: false });
+      const current = await this.expectRevision(stored, input.expectedRevision);
+      const log = await this.records.versions(pid);
+      const target = log.versions.find(v => v.id === versionId);
       if (!target) throw new DesignError('NOT_FOUND', `Version ${versionId} not found`);
       const snapshotPaths = target.files.map(f => cleanDesignPath(f.path));
       const restoredEntry = this.resolveEntryPath(target.entry ?? stored.entry, snapshotPaths) ?? snapshotPaths[0] ?? null;
       if (!restoredEntry) {
         throw new DesignError('INVALID_ARGUMENT', `Snapshot ${target.label} contains no files to restore`);
       }
-      const filesChanged = computeRevision(target.files) !== currentRevision;
-      const changed = filesChanged || restoredEntry !== stored.entry || vf.currentVersionId !== target.id;
+      const filesChanged = computeRevision(target.files) !== computeRevision(current.files);
+      const changed = filesChanged || restoredEntry !== stored.entry || log.currentVersionId !== target.id;
       if (!changed) return { project: await this.hydrate(stored, origin), version: target, changed };
 
+      let restored: DesignSnapshot | undefined;
       if (filesChanged) {
-        // Verify every historical blob exists before replacing the files.
-        for (const file of target.files) {
-          if (!existsSync(path.join(this.blobsDir, file.sha256))) {
-            throw new DesignError('UNSUPPORTED', `Historical blob missing for ${file.path} in ${target.label}`);
-          }
-        }
-        for (const existing of currentFiles) await rm(path.join(dir, existing.path), { force: true });
-        for (const [index, file] of target.files.entries()) {
-          const dest = path.join(dir, snapshotPaths[index]);
-          await mkdir(path.dirname(dest), { recursive: true });
-          await copyFile(path.join(this.blobsDir, file.sha256), dest);
-        }
+        // Read every historical file that differs before replacing the current ones.
+        const currentSha = new Map(current.files.map(f => [f.path, f.sha256]));
+        const differing = target.files.filter(f => currentSha.get(f.path) !== f.sha256);
+        const puts = await this.readAll(stored, differing.map(f => designFile(f.path, f.size, f.sha256)), target);
+        const kept = new Set(target.files.map(f => f.path));
+        const deletes = current.files.map(f => f.path).filter(rel => !kept.has(rel));
+        restored = await this.files.commit(stored, { basis: current.revision, puts, deletes, requestKey: `restore-ver:${pid}:${versionId}:${input.requestId}` });
       }
       stored.entry = restoredEntry;
       stored.updatedAt = Date.now();
-      await this.saveCatalog(catalog);
-      vf.currentVersionId = target.id;
-      await atomicJson(this.versionPath(pid), vf);
-      return { project: await this.hydrate(stored, origin), version: target, changed };
+      await this.records.save(stored);
+      await this.records.setCurrentVersion(pid, target.id);
+      return { project: await this.hydrate(stored, origin, restored), version: target, changed };
     }));
     // Older receipts without a change flag record a completed restore.
     return { ...result, changed: result.changed ?? true };
@@ -1381,8 +2474,7 @@ export class DesignProjects {
 
   async listComments(id: string): Promise<{ comments: DesignComment[]; sourceRevision: string }> {
     const detail = await this.get(id);
-    const cf = await this.readCommentFile(id);
-    return { comments: cf.comments, sourceRevision: detail.revision };
+    return { comments: await this.records.comments(detail.id), sourceRevision: detail.revision };
   }
 
   async createComment(id: string, input: { requestId: string; text: string; anchor: DesignCommentAnchor; expectedRevision: string; author?: 'user' | 'agent' }): Promise<{ comment: DesignComment; comments: DesignComment[] }> {
@@ -1421,8 +2513,8 @@ export class DesignProjects {
           throw new DesignError('INVALID_ARGUMENT', (error as Error).message);
         }
       }
-      const cf = await this.readCommentFile(pid);
-      if (cf.comments.length >= MAX_COMMENTS) throw new DesignError('INVALID_ARGUMENT', 'Comment limit reached');
+      const comments = await this.records.comments(pid);
+      if (comments.length >= MAX_COMMENTS) throw new DesignError('INVALID_ARGUMENT', 'Comment limit reached');
       const now = Date.now();
       const comment: DesignComment = {
         id: randomUUID(),
@@ -1434,17 +2526,17 @@ export class DesignProjects {
         author: input.author === 'agent' ? 'agent' : 'user',
         createdAt: now, updatedAt: now, commentRevision: 1,
       };
-      cf.comments.push(comment);
-      await atomicJson(this.commentPath(pid), cf);
-      return { comment, comments: cf.comments };
+      comments.push(comment);
+      await this.records.setComments(pid, comments);
+      return { comment, comments };
     }));
   }
 
   async updateComment(id: string, commentId: string, input: { status?: 'open' | 'resolved'; text?: string; expectedCommentRevision?: number }): Promise<{ comment: DesignComment }> {
     const pid = validateId(id);
     return this.lock(async () => {
-      const cf = await this.readCommentFile(pid);
-      const comment = cf.comments.find(c => c.id === commentId);
+      const comments = await this.records.comments(pid);
+      const comment = comments.find(c => c.id === commentId);
       if (!comment) throw new DesignError('NOT_FOUND', `Comment ${commentId} not found`);
       if (input.expectedCommentRevision !== undefined && comment.commentRevision !== input.expectedCommentRevision) {
         throw new DesignError('COMMENT_CONFLICT', `Expected commentRevision ${input.expectedCommentRevision}, current is ${comment.commentRevision}`);
@@ -1460,7 +2552,7 @@ export class DesignProjects {
       }
       comment.commentRevision += 1;
       comment.updatedAt = Date.now();
-      await atomicJson(this.commentPath(pid), cf);
+      await this.records.setComments(pid, comments);
       return { comment };
     });
   }
@@ -1468,11 +2560,11 @@ export class DesignProjects {
   async deleteComment(id: string, commentId: string): Promise<{ deletedId: string }> {
     const pid = validateId(id);
     return this.lock(async () => {
-      const cf = await this.readCommentFile(pid);
-      const idx = cf.comments.findIndex(c => c.id === commentId);
+      const comments = await this.records.comments(pid);
+      const idx = comments.findIndex(c => c.id === commentId);
       if (idx === -1) throw new DesignError('NOT_FOUND', `Comment ${commentId} not found`);
-      cf.comments.splice(idx, 1);
-      await atomicJson(this.commentPath(pid), cf);
+      comments.splice(idx, 1);
+      await this.records.setComments(pid, comments);
       return { deletedId: commentId };
     });
   }
@@ -1483,7 +2575,8 @@ export class DesignProjects {
 
   async renderCommentPreviewDetails(id: string, commentId: string): Promise<CommentPreview> {
     const pid = validateId(id);
-    const { comments } = await this.readCommentFile(pid);
+    this.requireLocal('Comment preview images');
+    const comments = await this.records.comments(pid);
     const comment = comments.find(item => item.id === commentId);
     const viewport = comment && commentPreviewViewport(comment.anchor);
     if (!comment || !viewport || fileKind(comment.anchor.filePath) !== 'html') {
@@ -1505,21 +2598,18 @@ export class DesignProjects {
 
     clearTimeout(this.commentPreviewIdleTimer);
     const render = this.commentPreviewQueue.then(async () => {
-      const { versions } = await this.readVersionFile(pid);
-      const version = versions.findLast(item => computeRevision(item.files) === comment.sourceRevision);
-      const files = await this.snapshotMap(pid, version?.id).then(snapshot => snapshot.files);
-      if (!version) {
-        const manifest = Array.from(files, ([path, contents]) => ({ path, size: contents.length, sha256: sha256(contents) }));
-        if (computeRevision(manifest) !== comment.sourceRevision) {
-          throw new DesignError('NOT_FOUND', 'Comment preview version is unavailable');
-        }
+      const { versions } = await this.records.versions(pid);
+      const version = versions.findLast(item => versionRevision(item) === comment.sourceRevision);
+      const { stored, files, revision } = await this.snapshotMap(pid, version?.id);
+      if (!version && revision !== comment.sourceRevision) {
+        throw new DesignError('NOT_FOUND', 'Comment preview version is unavailable');
       }
       if (!files.has(comment.anchor.filePath)) throw new DesignError('NOT_FOUND', 'Comment preview file is unavailable');
 
       const target = deckCommentElement(comment.anchor);
       let preview = await this.captureCommentPreview(files, comment.anchor, viewport, target?.element);
       if (!preview && target) {
-        const candidate = await this.findCommentSnapshot(versions, comment, target.html);
+        const candidate = await this.findCommentSnapshot(stored, versions, comment, target.html);
         if (candidate) {
           const { files: savedFiles } = await this.snapshotMap(pid, candidate.id);
           preview = await this.captureCommentPreview(savedFiles, comment.anchor, viewport, target.element);
@@ -1548,7 +2638,7 @@ export class DesignProjects {
     return render;
   }
 
-  private async findCommentSnapshot(versions: DesignVersion[], comment: DesignComment, html: string) {
+  private async findCommentSnapshot(stored: StoredProject, versions: DesignVersion[], comment: DesignComment, html: string) {
     // Older editor sessions could save an anchor from the visible frame against a different revision.
     // Use a retained snapshot only when the captured markup identifies one distinct revision.
     const matchingFiles = new Map<string, boolean>();
@@ -1558,11 +2648,11 @@ export class DesignProjects {
       const file = version.files.find(item => item.path === comment.anchor.filePath);
       if (!file) continue;
       if (!matchingFiles.has(file.sha256)) {
-        const body = await readFile(path.join(this.blobsDir, file.sha256), 'utf8').catch(() => '');
+        const body = (await this.files.read(stored, file.path, version).catch(() => null))?.toString('utf8') ?? '';
         matchingFiles.set(file.sha256, body.replace(/\s+/g, ' ').includes(html));
       }
       if (!matchingFiles.get(file.sha256)) continue;
-      const revision = computeRevision(version.files);
+      const revision = versionRevision(version);
       if (revision === comment.sourceRevision) continue;
       if (match && match.revision !== revision) return undefined;
       match = { version, revision };
@@ -1671,28 +2761,18 @@ export class DesignProjects {
     }
   }
 
-  private async snapshotMap(id: string, versionId?: string | null): Promise<{ stored: StoredProject; files: Map<string, Buffer>; entry: string }> {
-    const pid = validateId(id);
-    const catalog = await this.readCatalog();
-    const stored = catalog.projects.find(p => p.id === pid);
-    if (!stored) throw new DesignError('NOT_FOUND', `Design project ${pid} not found`);
-    const map = new Map<string, Buffer>();
-    let snapshotEntry: string | undefined;
+  private async snapshotMap(id: string, versionId?: string | null): Promise<{ stored: StoredProject; files: Map<string, Buffer>; entry: string; revision: string }> {
+    const stored = await this.stored(id);
+    let version: DesignVersion | undefined;
     if (versionId) {
-      const vf = await this.readVersionFile(pid);
-      const ver = vf.versions.find(v => v.id === versionId);
-      if (!ver) throw new DesignError('NOT_FOUND', `Version ${versionId} not found`);
-      snapshotEntry = ver.entry;
-      for (const file of ver.files) {
-        map.set(file.path, await readFile(path.join(this.blobsDir, file.sha256)));
-      }
-    } else {
-      const dir = this.projectDir(pid);
-      const scanned = await this.scanFiles(dir);
-      for (const file of scanned) map.set(file.path, await readFile(path.join(dir, file.path)));
+      version = (await this.records.versions(stored.id)).versions.find(v => v.id === versionId);
+      if (!version) throw new DesignError('NOT_FOUND', `Version ${versionId} not found`);
     }
-    const entry = this.resolveEntryPath(snapshotEntry ?? stored.entry, map.keys()) ?? stored.entry;
-    return { stored, files: map, entry };
+    const snapshot = version ? undefined : await this.files.snapshot(stored);
+    const listed = snapshot?.files ?? version!.files.map(f => designFile(f.path, f.size, f.sha256));
+    const map = await this.readAll(stored, listed, version);
+    const entry = this.resolveEntryPath(version?.entry ?? stored.entry, map.keys()) ?? stored.entry;
+    return { stored, files: map, entry, revision: snapshot?.revision ?? versionRevision(version!) };
   }
 
   private inlineHtml(entry: string, files: Map<string, Buffer>): string {
@@ -1744,7 +2824,10 @@ export class DesignProjects {
         rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
       } catch { res.writeHead(400); res.end('Invalid path'); return; }
       const body = files.get(rel);
-      if (!body) { res.writeHead(404); res.end('Not found'); return; }
+      if (!body) {
+        if (rel === 'favicon.ico') { res.writeHead(204, { 'Cache-Control': 'no-store' }); res.end(); return; }
+        res.writeHead(404); res.end('Not found'); return;
+      }
       const mime = mimeFor(rel);
       const headers: Record<string, string> = { 'Content-Type': mime, 'Cache-Control': 'no-store' };
       if (options?.isolated) {
@@ -1811,6 +2894,7 @@ export class DesignProjects {
     filename: string;
     mime: string;
     data: Buffer;
+    projectRevision: string;
     blockedExternalResources?: string[];
     blockedExternalResourceCount?: number;
     blockedExternalCountIsLowerBound?: boolean;
@@ -1818,7 +2902,10 @@ export class DesignProjects {
   }> {
     if (!designExportFormats.includes(input.format)) throw new DesignError('INVALID_ARGUMENT', `Unsupported export format: ${input.format}`);
     const { stored, files, entry: snapshotEntry } = await this.snapshotMap(id, input.versionId);
-    const slug = stored.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'design-project';
+    const projectRevision = computeRevision(
+      [...files.entries()].map(([p, b]) => ({ path: p, size: b.length, sha256: sha256(b) })),
+    );
+    const slug = safeDesignExportBasename(stored.title);
     const entry = input.filePath ? cleanDesignPath(input.filePath) : snapshotEntry;
 
     if (input.format === 'zip' || input.format === 'open-design') {
@@ -1833,13 +2920,15 @@ export class DesignProjects {
         }
         entries.push({ name: '.open-design/project.json', data: Buffer.from(JSON.stringify(buildOpenDesignProjectJson(stored), null, 2), 'utf8') });
       }
-      return { filename: `${slug}${input.format === 'open-design' ? '-opendesign' : ''}.zip`, mime: 'application/zip', data: zip(entries) };
+      return { filename: `${slug}${input.format === 'open-design' ? '-opendesign' : ''}.zip`, mime: 'application/zip', data: zip(entries), projectRevision };
     }
 
     if (input.format === 'html') {
-      return { filename: `${slug}.html`, mime: 'text/html; charset=utf-8', data: Buffer.from(this.inlineHtml(entry, files), 'utf8') };
+      return { filename: `${slug}.html`, mime: 'text/html; charset=utf-8', data: Buffer.from(this.inlineHtml(entry, files), 'utf8'), projectRevision };
     }
 
+    // PDF, PNG and PPTX render in a headless browser, which only the desktop has; in the cloud the Agent makes them.
+    this.requireLocal(`${input.format.toUpperCase()} export`);
     if (!files.has(entry)) throw new DesignError('NOT_FOUND', `Entry file ${entry} not found`);
     if (fileKind(entry) !== 'html') {
       throw new DesignError('INVALID_ARGUMENT', `Visual export requires an HTML entry file: ${entry}`);
@@ -1933,14 +3022,14 @@ export class DesignProjects {
 
             if (input.format === 'png') {
               const buf = Buffer.from(await page.screenshot({ type: 'png', fullPage: !isDeck }));
-              return { filename: `${slug}.png`, mime: 'image/png', data: buf, ...diagnostics() };
+              return { filename: `${slug}.png`, mime: 'image/png', data: buf, projectRevision, ...diagnostics() };
             }
 
             if (input.format === 'pdf') {
               const pdf = Buffer.from(await page.pdf(isDeck
                 ? { width: '1920px', height: '1080px', printBackground: true, margin: { top: 0, right: 0, bottom: 0, left: 0 } }
                 : { format: 'A4', printBackground: true, preferCSSPageSize: true }));
-              return { filename: `${slug}.pdf`, mime: 'application/pdf', data: pdf, ...diagnostics() };
+              return { filename: `${slug}.pdf`, mime: 'application/pdf', data: pdf, projectRevision, ...diagnostics() };
             }
 
             // PPTX: capture every slide (via OD deck protocol or slide elements) + speaker notes.
@@ -1979,6 +3068,7 @@ export class DesignProjects {
               filename: `${slug}.pptx`,
               mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
               data: Buffer.from(out),
+              projectRevision,
               ...diagnostics(),
             };
           } finally {
@@ -1991,6 +3081,1044 @@ export class DesignProjects {
         await browser.close().catch(() => {});
       }
     }, { isolated: true, allowLocalFrames: true });
+  }
+
+  async saveExportRecord(
+    projectId: string,
+    exported: { filename: string; mime: string; data: Buffer; projectRevision?: string | null },
+    meta: { format: DesignExportFormat; versionId?: string | null; projectRevision?: string | null; filePath?: string | null; outputPath?: string },
+  ): Promise<{ exportId: string; record: DesignExportRecord; downloadUrl: string }> {
+    const pid = validateId(projectId);
+    const outputPath = typeof meta.outputPath === 'string' && meta.outputPath.trim() ? path.resolve(meta.outputPath) : undefined;
+    if (outputPath) this.requireLocal('Writing an export to a file path');
+    const stored = await this.stored(pid);
+
+    let projectRevision = meta.projectRevision !== undefined
+      ? meta.projectRevision
+      : exported.projectRevision;
+    if (projectRevision === undefined) {
+      try {
+        const { files } = await this.snapshotMap(pid, meta.versionId);
+        projectRevision = computeRevision(
+          [...files.entries()].map(([p, b]) => ({ path: p, size: b.length, sha256: sha256(b) })),
+        );
+      } catch {
+        projectRevision = null;
+      }
+    }
+
+    const record: DesignExportRecord = {
+      exportId: randomUUID(),
+      projectId: pid,
+      format: meta.format,
+      filename: exported.filename,
+      mime: exported.mime,
+      sizeBytes: exported.data.length,
+      createdAt: Date.now(),
+      versionId: meta.versionId ?? null,
+      projectRevision,
+      filePath: meta.filePath ?? null,
+    };
+    const located = await this.exports.save(stored, record, exported.data);
+    if (Object.entries(located).some(([key, value]) => stored[key as keyof StoredProject] !== value)) {
+      // The first export of a project creates where its exports are kept; the record keeps that under the lock.
+      await this.lock(async () => {
+        const fresh = await this.stored(pid);
+        await this.records.save({ ...fresh, ...located });
+      });
+    }
+
+    if (outputPath) {
+      await mkdir(path.dirname(outputPath), { recursive: true });
+      await writeFile(outputPath, exported.data);
+    }
+    return {
+      exportId: record.exportId,
+      record,
+      downloadUrl: designRoutes.exportDownload(pid, record.exportId),
+    };
+  }
+
+  async readExportRecord(exportId: string, expectedProjectId?: string): Promise<{ record: DesignExportRecord; data: Buffer }> {
+    if (typeof exportId !== 'string' || !UUID_RE.test(exportId)) {
+      throw new DesignError('INVALID_ARGUMENT', 'Invalid design export id');
+    }
+    const expectedPid = expectedProjectId !== undefined ? validateId(expectedProjectId) : undefined;
+    const found = await this.exports.read(exportId);
+    if (!found) throw new DesignError('NOT_FOUND', `Design export ${exportId} not found`);
+    if (expectedPid && found.record.projectId !== expectedPid) {
+      throw new DesignError('NOT_FOUND', `Design export ${exportId} not found for project ${expectedPid}`);
+    }
+    return found;
+  }
+
+  async findLatestExport(projectId: string, format: DesignExportFormat): Promise<{ record: DesignExportRecord; data: Buffer } | null> {
+    return this.exports.latest(validateId(projectId), format).catch(() => null);
+  }
+
+  private lastVerifyPath(projectId: string): string {
+    return path.join(this.diagnosticsDir, validateId(projectId), 'last-verify.json');
+  }
+
+  private async recordVisualVerification(projectId: string, record: DesignVisualVerificationRecord): Promise<void> {
+    const file = this.lastVerifyPath(projectId);
+    await mkdir(path.dirname(file), { recursive: true });
+    await atomicJson(file, record);
+  }
+
+  /** Non-blocking visual verification status for the current revision of a Design project. */
+  async getVisualVerificationStatus(projectId: string, currentRevision?: string): Promise<DesignVisualVerificationHint> {
+    const pid = validateId(projectId);
+    const revision = currentRevision ?? (await this.get(pid)).revision;
+    const record = await jsonFile<DesignVisualVerificationRecord | null>(this.lastVerifyPath(pid), null);
+    if (!record || record.revision !== revision) {
+      return {
+        status: 'unverified',
+        verifiedForCurrentRevision: false,
+        currentRevision: revision,
+        ...(record?.revision ? { lastVerifiedRevision: record.revision } : {}),
+        hint: `Current revision has not run visual verification yet. Run opendesign_verify(studio="design", projectId="${pid}", verifier="verify") to capture and inspect rendered screenshots before finalizing.`,
+      };
+    }
+    if (record.status === 'degraded') {
+      return {
+        status: 'degraded',
+        ok: false,
+        verifiedForCurrentRevision: false,
+        currentRevision: revision,
+        verifiedAt: record.verifiedAt,
+        ...(record.reason ? { reason: record.reason } : {}),
+        hint: DEGRADED_VISUAL_VERIFICATION_INSTRUCTION,
+      };
+    }
+    if (record.ok === false) {
+      return {
+        status: 'failed',
+        ok: false,
+        verifiedForCurrentRevision: false,
+        currentRevision: revision,
+        verifiedAt: record.verifiedAt,
+        ...(record.contactSheetPath ? { contactSheetPath: record.contactSheetPath } : {}),
+        hint: `Visual verification for the current revision reported issues (ok=false). Fix the issues and re-run opendesign_verify(studio="design", projectId="${pid}", verifier="verify").`,
+      };
+    }
+    return {
+      status: 'verified',
+      ok: true,
+      verifiedForCurrentRevision: true,
+      currentRevision: revision,
+      verifiedAt: record.verifiedAt,
+      ...(record.contactSheetPath ? { contactSheetPath: record.contactSheetPath } : {}),
+    };
+  }
+
+  private async pruneProjectDiagnostics(projectId: string): Promise<void> {
+    const root = path.join(this.diagnosticsDir, projectId);
+    let entries;
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const dirs = entries.filter(e => e.isDirectory()).map(e => e.name).sort();
+    const excess = dirs.length - MAX_DIAGNOSTIC_RUNS_PER_PROJECT;
+    for (let i = 0; i < excess; i++) {
+      await rm(path.join(root, dirs[i]), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  private runDesignSystemAudit(
+    stored: StoredProject,
+    files: ReadonlyMap<string, string | Buffer>,
+    entry: string,
+  ): DesignSystemAuditResult {
+    const catalogSystem = stored.designSystemId ? designCatalog().system(stored.designSystemId) : null;
+    const expectedTokensCss = stored.designSystemId
+      ? (catalogSystem ? (catalogSystem.tokensCss ?? '') : undefined)
+      : undefined;
+    return auditDesignSystem({
+      entry,
+      files,
+      designSystemId: stored.designSystemId,
+      expectedTokensCss,
+    });
+  }
+
+  async check(id: string, input: { entry?: string } = {}): Promise<DesignCheckResult> {
+    const pid = validateId(id);
+    const stored = await this.stored(pid);
+    const { revision, files: scanned } = await this.files.snapshot(stored);
+    const entry = input.entry ? cleanDesignPath(input.entry) : stored.entry;
+    const hasEntry = scanned.some(f => f.path === entry);
+    const hasTokensFile = scanned.some(f => /(?:^|\/)tokens\.css$/i.test(f.path));
+
+    // Only read HTML/CSS text files needed for the Design System audit; skip binary images/fonts/media.
+    const auditFiles = new Map<string, string>();
+    if (stored.designSystemId || hasTokensFile) {
+      for (const file of scanned) {
+        if (file.path === entry || file.kind === 'html' || file.kind === 'css') {
+          auditFiles.set(file.path, (await this.files.read(stored, file.path)).toString('utf8'));
+        }
+      }
+    }
+    const designSystemAudit = this.runDesignSystemAudit(stored, auditFiles, entry);
+
+    const errors: string[] = [];
+    if (!hasEntry) errors.push(`Entry file "${entry}" is missing`);
+    if (designSystemAudit.applicable && designSystemAudit.issues.length > 0) {
+      errors.push(...designSystemAudit.issues);
+    }
+    const ok = errors.length === 0;
+    return {
+      projectId: pid,
+      ok,
+      passed: ok,
+      entry,
+      fileCount: scanned.length,
+      revision,
+      ...(designSystemAudit.applicable ? { designSystemAudit } : {}),
+      ...(designSystemAudit.applicable && designSystemAudit.warnings.length > 0 ? { warnings: designSystemAudit.warnings } : {}),
+      ...(errors.length > 0 ? { errors, issues: errors } : {}),
+    };
+  }
+
+  async verify(
+    id: string,
+    input: {
+      entry?: string;
+      viewports?: DesignVerifyViewport[];
+      steps?: DesignVerifyStep[];
+      checkExportedPptx?: boolean;
+      exportId?: string;
+      persistVerification?: boolean;
+    } = {},
+  ): Promise<DesignVerifyResult> {
+    const persistVerification = input.persistVerification !== false;
+    const pid = validateId(id);
+    const { stored, files, entry: snapshotEntry } = await this.snapshotMap(pid);
+    const fileManifest = [...files.entries()].map(([p, b]) => ({ path: p, size: b.length, sha256: sha256(b) }));
+    const revision = computeRevision(fileManifest);
+    const entry = input.entry ? cleanDesignPath(input.entry) : snapshotEntry;
+    if (!files.has(entry)) throw new DesignError('NOT_FOUND', `Entry file ${entry} not found`);
+    if (fileKind(entry) !== 'html') {
+      throw new DesignError('INVALID_ARGUMENT', `Design verify requires an HTML entry file: ${entry}`);
+    }
+
+    const rawViewports = Array.isArray(input.viewports) && input.viewports.length > 0
+      ? input.viewports
+      : [{ width: 1280, height: 800, label: 'desktop' }];
+    if (rawViewports.length > MAX_VERIFY_VIEWPORTS) {
+      throw new DesignError('INVALID_ARGUMENT', `At most ${MAX_VERIFY_VIEWPORTS} viewports per verify call`);
+    }
+    const seenLabels = new Map<string, number>();
+    const viewports = rawViewports.map(vp => {
+      const width = Math.round(Number(vp?.width));
+      const height = Math.round(Number(vp?.height));
+      if (!Number.isSafeInteger(width) || width < 240 || width > 3840 || !Number.isSafeInteger(height) || height < 240 || height > 3840) {
+        throw new DesignError('INVALID_ARGUMENT', 'Viewport width and height must be integers between 240 and 3840');
+      }
+      const baseLabel = (typeof vp?.label === 'string' && vp.label.trim() ? vp.label.trim().slice(0, 40) : `${width}x${height}`);
+      const count = (seenLabels.get(baseLabel) ?? 0) + 1;
+      seenLabels.set(baseLabel, count);
+      const label = count === 1 ? baseLabel : `${baseLabel}-${count}`;
+      return { width, height, label };
+    });
+
+    const steps = Array.isArray(input.steps) ? input.steps : [];
+    if (steps.length > MAX_VERIFY_STEPS) {
+      throw new DesignError('INVALID_ARGUMENT', `At most ${MAX_VERIFY_STEPS} steps per verify call`);
+    }
+
+    await this.ensureDirs();
+    const runId = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const diagDir = path.join(this.diagnosticsDir, pid, runId);
+    await mkdir(diagDir, { recursive: true });
+
+    const measureLayout = async (page: Page) => page.evaluate(() => {
+      const docEl = document.documentElement;
+      const body = document.body;
+      const clientWidth = docEl.clientWidth || window.innerWidth;
+      const scrollWidth = Math.max(docEl.scrollWidth || 0, body?.scrollWidth || 0);
+      const clientHeight = docEl.clientHeight || window.innerHeight;
+      const scrollHeight = Math.max(docEl.scrollHeight || 0, body?.scrollHeight || 0);
+      const overflowDeltaPx = Math.max(0, Math.round(scrollWidth - clientWidth));
+      const overflowX = overflowDeltaPx > 0;
+      const overflowingSelectors: string[] = [];
+      if (overflowX) {
+        const describeEl = (el: Element): string => {
+          const tag = el.tagName.toLowerCase();
+          const idPart = el.id ? `#${el.id}` : '';
+          const classPart = typeof el.className === 'string'
+            ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(c => `.${c}`).join('')
+            : '';
+          return `${tag}${idPart}${classPart}`;
+        };
+        const candidates = Array.from(document.querySelectorAll('body *'));
+        for (const el of candidates) {
+          if (overflowingSelectors.length >= 8) break;
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          if (rect.right > clientWidth + 1) {
+            // Skip elements cleanly clipped by an overflow-hidden ancestor.
+            let clipped = false;
+            let parent = el.parentElement;
+            while (parent && parent !== docEl) {
+              const pStyle = getComputedStyle(parent);
+              if (pStyle.overflowX === 'hidden' || pStyle.overflowX === 'clip' || pStyle.overflowX === 'auto' || pStyle.overflowX === 'scroll') {
+                const pRect = parent.getBoundingClientRect();
+                if (pRect.right <= clientWidth + 1) { clipped = true; break; }
+              }
+              parent = parent.parentElement;
+            }
+            if (!clipped) {
+              const desc = `${describeEl(el)} (+${Math.round(rect.right - clientWidth)}px)`;
+              if (!overflowingSelectors.includes(desc)) overflowingSelectors.push(desc);
+            }
+          }
+        }
+      }
+      return { clientWidth, scrollWidth, clientHeight, scrollHeight, overflowX, overflowDeltaPx, overflowingSelectors };
+    });
+
+    const measureBrokenImages = async (page: Page) => page.evaluate(() => {
+      const describeEl = (el: Element): string => {
+        const tag = el.tagName.toLowerCase();
+        const idPart = el.id ? `#${el.id}` : '';
+        const classPart = typeof el.className === 'string'
+          ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(c => `.${c}`).join('')
+          : '';
+        return `${tag}${idPart}${classPart}`;
+      };
+      const out: Array<{ src: string; alt: string; selector: string }> = [];
+      for (const img of Array.from(document.querySelectorAll('img'))) {
+        if (out.length >= 20) break;
+        const rawSrc = img.getAttribute('src') || img.currentSrc || '';
+        if (!rawSrc.trim()) continue;
+        const style = getComputedStyle(img);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const rect = img.getBoundingClientRect();
+        const inViewport = rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
+        const broken = (img.complete && img.naturalWidth === 0) || (!img.complete && inViewport);
+        if (broken) {
+          out.push({
+            src: rawSrc.slice(0, 200),
+            alt: (img.getAttribute('alt') || '').slice(0, 120),
+            selector: describeEl(img),
+          });
+        }
+      }
+      return out;
+    });
+
+    const blockedExternalSeen = new Set<string>();
+    let blockedExternalCountTruncated = false;
+    const blockedExternalSamples: string[] = [];
+    const viewportReports: DesignVerifyViewportReport[] = [];
+    const stepResults: DesignVerifyStepResult[] = [];
+    const screenshots: Array<{ label: string; path: string }> = [];
+    const contactTiles: Array<{ label: string; png: Buffer; badge: string; failed: boolean }> = [];
+    let contactSheetPreviewPath: string | undefined;
+    let deckHtmlAudit: DesignDeckHtmlAudit | undefined;
+
+    await this.withSnapshotServer(files, async baseUrl => {
+      const recordBlockedExternal = (rawUrl?: string) => {
+        if (!rawUrl) return;
+        const formatted = formatBlockedExternalResource(rawUrl, baseUrl);
+        if (!formatted || blockedExternalSeen.has(formatted)) return;
+        if (blockedExternalSeen.size >= MAX_BLOCKED_EXTERNAL_RESOURCE_COUNT) {
+          blockedExternalCountTruncated = true;
+          return;
+        }
+        blockedExternalSeen.add(formatted);
+        if (blockedExternalSamples.length < MAX_BLOCKED_EXTERNAL_RESOURCES) blockedExternalSamples.push(formatted);
+      };
+
+      let browser: Browser;
+      try {
+        browser = await this.launchHeadless('export', { allowedOrigin: baseUrl });
+      } catch (error) {
+        if (isChromiumDegradedError(error) || (error instanceof DesignError && error.code === 'UNSUPPORTED')) {
+          const rawMessage = error instanceof Error ? error.message : String(error);
+          const cleanMessage = rawMessage.replace(/^UNSUPPORTED:\s*/, '');
+          const reason = cleanMessage.slice(0, 400);
+          if (persistVerification) {
+            await this.recordVisualVerification(pid, {
+              revision,
+              verifiedAt: Date.now(),
+              status: 'degraded',
+              ok: false,
+              reason,
+            }).catch(() => {});
+          }
+          const degraded = new DesignError(
+            'UNSUPPORTED',
+            `${cleanMessage} [visualVerification=degraded] ${DEGRADED_VISUAL_VERIFICATION_INSTRUCTION}`,
+            error instanceof DesignError ? error.status : 503,
+          );
+          degraded.visualVerification = 'degraded';
+          degraded.visualVerificationReason = reason;
+          degraded.visualReview = buildDegradedVisualReview(reason);
+          throw degraded;
+        }
+        throw error;
+      }
+      try {
+        const snapshotHost = new URL(baseUrl).host;
+        const context = await browser.createBrowserContext({
+          downloadBehavior: { policy: 'deny' },
+          proxyServer: `http://${snapshotHost}`,
+          proxyBypassList: ['<-loopback>', snapshotHost],
+        });
+        try {
+          const pageUrl = `${baseUrl}/${entry.split('/').map(encodeURIComponent).join('/')}`;
+          const validViewportLabels = new Set(viewports.map(v => v.label));
+          const executedStepIndexes = new Set<number>();
+
+          for (let vpIndex = 0; vpIndex < viewports.length; vpIndex++) {
+            const vp = viewports[vpIndex];
+            const page = await context.newPage();
+            const cdp = await page.createCDPSession().catch(() => null);
+            try {
+              await page.setViewport({ width: vp.width, height: vp.height, deviceScaleFactor: 1 });
+              await page.setBypassServiceWorker(true);
+
+              const consoleErrors: string[] = [];
+              const pageErrors: string[] = [];
+              const failedLocalRequests: Array<{ url: string; status?: number; reason?: string }> = [];
+              let viewportBlockedExternal = false;
+
+              if (cdp) {
+                cdp.on('Audits.issueAdded', (event?: { issue?: { code?: string; details?: { contentSecurityPolicyIssueDetails?: { blockedURL?: string } } } }) => {
+                  const issue = event?.issue;
+                  if (issue?.code === 'ContentSecurityPolicyIssue') {
+                    viewportBlockedExternal = true;
+                    recordBlockedExternal(issue.details?.contentSecurityPolicyIssueDetails?.blockedURL);
+                  }
+                });
+                await cdp.send('Audits.enable').catch(() => {});
+              }
+
+              page.on('pageerror', error => {
+                const msg = error instanceof Error ? error.message : String(error);
+                if (msg && pageErrors.length < 50) pageErrors.push(msg.slice(0, 500));
+              });
+              page.on('console', msg => {
+                if (msg.type() !== 'error') return;
+                const text = msg.text().trim();
+                if (!text) return;
+                // Do not double-report isolated external resource blocks as runtime console errors.
+                if (
+                  viewportBlockedExternal
+                  && (
+                    /^Failed to load resource:\s*net::ERR_BLOCKED_BY_CLIENT\b/i.test(text)
+                    || /^Refused to (?:load|connect|execute)\b.*Content Security Policy/i.test(text)
+                  )
+                ) return;
+                if (consoleErrors.length < 50) consoleErrors.push(text.slice(0, 500));
+              });
+              page.on('response', response => {
+                const resUrl = response.url();
+                if (resUrl.startsWith(`${baseUrl}/`) && response.status() >= 400 && failedLocalRequests.length < 30) {
+                  failedLocalRequests.push({
+                    url: resUrl.slice(baseUrl.length),
+                    status: response.status(),
+                  });
+                }
+              });
+
+              await page.setRequestInterception(true);
+              let loadedEntry = false;
+              let subframeNavigations = 0;
+              page.on('request', request => {
+                const reqUrl = request.url();
+                const isNavigation = request.isNavigationRequest();
+                const isMainFrame = request.frame() === page.mainFrame();
+                const allowed = isAllowedVisualExportRequest({
+                  url: reqUrl,
+                  baseUrl,
+                  pageUrl,
+                  resourceType: request.resourceType(),
+                  isNavigation,
+                  isMainFrame,
+                  loadedEntry,
+                  subframeNavigations,
+                });
+                if (allowed && isNavigation) {
+                  if (isMainFrame) loadedEntry = true;
+                  else subframeNavigations++;
+                }
+                if (!allowed) {
+                  viewportBlockedExternal = true;
+                  recordBlockedExternal(reqUrl);
+                }
+                void (allowed ? request.continue() : request.abort('blockedbyclient')).catch(() => {});
+              });
+
+              const response = await page.goto(pageUrl, { waitUntil: 'load', timeout: 20_000 });
+              if (!response?.ok()) {
+                throw new DesignError('NOT_FOUND', `Design verify could not load ${entry} (HTTP ${response?.status() ?? 'error'})`);
+              }
+              await Promise.race([
+                page.evaluate(() => document.fonts?.ready).catch(() => undefined),
+                new Promise(resolve => setTimeout(resolve, 3000)),
+              ]);
+              await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))).catch(() => {});
+              await new Promise(resolve => setTimeout(resolve, 120));
+
+              let layout = await measureLayout(page);
+              const brokenImages = await measureBrokenImages(page);
+
+              const safeVpSlug = safeDesignExportBasename(vp.label, `vp-${vpIndex + 1}`);
+              const shotPath = path.join(diagDir, `viewport-${vpIndex + 1}-${safeVpSlug}.png`);
+              const shotBuf = Buffer.from(await page.screenshot({ type: 'png' }));
+              await writeFile(shotPath, shotBuf);
+              const shotLabel = `${vp.label} (${vp.width}x${vp.height})`;
+              screenshots.push({ label: shotLabel, path: shotPath });
+              if (contactTiles.length < MAX_VERIFY_CONTACT_TILES) {
+                contactTiles.push({
+                  label: shotLabel,
+                  png: shotBuf,
+                  badge: layout.overflowX ? `OVERFLOW +${layout.overflowDeltaPx}px` : 'OK',
+                  failed: layout.overflowX || consoleErrors.length > 0 || pageErrors.length > 0 || brokenImages.length > 0,
+                });
+              }
+
+              // Deck HTML audit on the primary viewport.
+              if (stored.scenario === 'deck' && vpIndex === 0) {
+                const deckMeta = await page.evaluate(selector => {
+                  const slides = Array.from(document.querySelectorAll(selector))
+                    .filter(el => !el.parentElement?.closest(selector));
+                  let notes: string[] = [];
+                  const script = document.getElementById('speaker-notes');
+                  if (script?.textContent) {
+                    try {
+                      const parsed = JSON.parse(script.textContent);
+                      notes = Array.isArray(parsed) ? parsed.map(String) : Array.isArray(parsed?.notes) ? parsed.notes.map(String) : [];
+                    } catch {}
+                  }
+                  if (!notes.length) {
+                    notes = slides.map(el => el.querySelector('aside.notes, .notes')?.textContent?.trim() ?? '');
+                  }
+                  return { slideCount: slides.length, notes };
+                }, DESIGN_DECK_SLIDE_SELECTOR);
+
+                if (deckMeta.slideCount > 0) {
+                  const missingNotesSlides: number[] = [];
+                  const emptySlides: number[] = [];
+                  const slideOverflows: Array<{ slideNumber: number; overflowX: boolean; overflowDeltaPx: number }> = [];
+                  const captureSlideThumbs = deckMeta.slideCount > 1 && viewports.length === 1 && steps.length === 0;
+                  for (let s = 0; s < deckMeta.slideCount; s++) {
+                    if (deckMeta.slideCount > 1) await showSnapshotSlide(page, s);
+                    const slideNumber = s + 1;
+                    if (!deckMeta.notes[s]?.trim()) missingNotesSlides.push(slideNumber);
+                    const slideCheck = await page.evaluate(({ selector, index }) => {
+                      const slides = Array.from(document.querySelectorAll(selector))
+                        .filter(el => !el.parentElement?.closest(selector));
+                      const el = slides[index] as HTMLElement | undefined;
+                      if (!el) return { hasContent: false, overflowX: false, overflowDeltaPx: 0 };
+                      const text = (el.innerText || el.textContent || '').trim();
+                      const hasMedia = Boolean(el.querySelector('img, svg, canvas, video, table'));
+                      const rect = el.getBoundingClientRect();
+                      const docOverflow = Math.max(0, Math.round(Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth ?? 0) - document.documentElement.clientWidth));
+                      const elOverflow = Math.max(0, Math.round(el.scrollWidth - el.clientWidth));
+                      const overflowDeltaPx = Math.max(docOverflow, elOverflow);
+                      return {
+                        hasContent: (text.length > 0 || hasMedia) && rect.width > 0 && rect.height > 0,
+                        overflowX: overflowDeltaPx > 0,
+                        overflowDeltaPx,
+                      };
+                    }, { selector: DESIGN_DECK_SLIDE_SELECTOR, index: s });
+                    if (!slideCheck.hasContent) emptySlides.push(slideNumber);
+                    if (slideCheck.overflowX) {
+                      slideOverflows.push({ slideNumber, overflowX: true, overflowDeltaPx: slideCheck.overflowDeltaPx });
+                    }
+                    if (captureSlideThumbs && s > 0 && s < MAX_VERIFY_DECK_SLIDE_SHOTS && contactTiles.length < MAX_VERIFY_CONTACT_TILES) {
+                      const slideShotPath = path.join(diagDir, `slide-${slideNumber}.png`);
+                      const slideShotBuf = Buffer.from(await page.screenshot({ type: 'png' }));
+                      await writeFile(slideShotPath, slideShotBuf);
+                      screenshots.push({ label: `slide ${slideNumber}`, path: slideShotPath });
+                      contactTiles.push({
+                        label: `slide ${slideNumber}`,
+                        png: slideShotBuf,
+                        badge: slideCheck.overflowX ? `OVERFLOW +${slideCheck.overflowDeltaPx}px` : 'OK',
+                        failed: slideCheck.overflowX || !slideCheck.hasContent,
+                      });
+                    }
+                  }
+                  if (deckMeta.slideCount > 1) await showSnapshotSlide(page, 0);
+                  deckHtmlAudit = {
+                    slideCount: deckMeta.slideCount,
+                    notesCount: deckMeta.slideCount - missingNotesSlides.length,
+                    missingNotesSlides,
+                    emptySlides,
+                    slideOverflows,
+                  };
+                }
+              }
+
+              // Execute interaction steps scoped to this viewport (defaulting untargeted steps to viewport 0).
+              const targetedSteps = steps
+                .map((step, index) => ({ step, index }))
+                .filter(({ step }) => (step.viewport ? step.viewport === vp.label : vpIndex === 0));
+
+              let ranMutatingStep = false;
+              let afterStepsScreenshotPath: string | undefined;
+
+              for (const { step, index } of targetedSteps) {
+                executedStepIndexes.add(index);
+                const stepResult: DesignVerifyStepResult = {
+                  index,
+                  type: step.type,
+                  viewport: vp.label,
+                  ...(step.label ? { label: step.label } : {}),
+                  ...(step.selector ? { selector: step.selector } : {}),
+                  passed: false,
+                };
+                try {
+                  if (step.type === 'click') {
+                    if (!step.selector) throw new Error('click step requires selector');
+                    await page.waitForSelector(step.selector, { visible: true, timeout: 2500 });
+                    await page.click(step.selector);
+                    await new Promise(resolve => setTimeout(resolve, 150));
+                    ranMutatingStep = true;
+                    stepResult.passed = true;
+                    stepResult.detail = `Clicked ${step.selector}`;
+                  } else if (step.type === 'fill') {
+                    if (!step.selector) throw new Error('fill step requires selector');
+                    const value = typeof step.value === 'string' ? step.value : '';
+                    await page.waitForSelector(step.selector, { visible: true, timeout: 2500 });
+                    await page.focus(step.selector);
+                    await page.$eval(step.selector, (el, nextVal) => {
+                      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                        el.value = nextVal;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                      } else if ((el as HTMLElement).isContentEditable) {
+                        el.textContent = nextVal;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                      } else {
+                        throw new Error('Target element is not fillable');
+                      }
+                    }, value);
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                    ranMutatingStep = true;
+                    stepResult.passed = true;
+                    stepResult.detail = `Filled ${step.selector}`;
+                  } else if (step.type === 'select') {
+                    if (!step.selector) throw new Error('select step requires selector');
+                    const value = typeof step.value === 'string' ? step.value : '';
+                    await page.waitForSelector(step.selector, { visible: true, timeout: 2500 });
+                    const selected = await page.select(step.selector, value);
+                    if (!selected.includes(value)) {
+                      throw new Error(`Option "${value}" was not selected on ${step.selector}`);
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                    ranMutatingStep = true;
+                    stepResult.passed = true;
+                    stepResult.detail = `Selected "${value}" on ${step.selector}`;
+                  } else if (step.type === 'wait') {
+                    const timeoutMs = Math.max(0, Math.min(10_000, Math.round(Number(step.ms ?? (step.selector ? 3000 : 250)))));
+                    if (step.selector) {
+                      await page.waitForSelector(step.selector, { visible: step.visible !== false, timeout: timeoutMs });
+                      stepResult.detail = `Selector ${step.selector} appeared`;
+                    } else {
+                      await new Promise(resolve => setTimeout(resolve, timeoutMs));
+                      stepResult.detail = `Waited ${timeoutMs}ms`;
+                    }
+                    ranMutatingStep = true;
+                    stepResult.passed = true;
+                  } else if (step.type === 'assertSelector') {
+                    if (!step.selector) throw new Error('assertSelector step requires selector');
+                    const check = await page.evaluate(({ selector, textContains, requireVisible, minCount }) => {
+                      const nodes = Array.from(document.querySelectorAll(selector));
+                      const matching = nodes.filter(node => {
+                        if (requireVisible) {
+                          const style = getComputedStyle(node);
+                          const rect = node.getBoundingClientRect();
+                          if (style.display === 'none' || style.visibility === 'hidden' || rect.width <= 0 || rect.height <= 0) {
+                            return false;
+                          }
+                        }
+                        if (textContains !== undefined) {
+                          const normalized = ((node as HTMLElement).innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+                          if (!normalized.includes(textContains)) return false;
+                        }
+                        return true;
+                      });
+                      return { total: nodes.length, matched: matching.length, passed: matching.length >= minCount };
+                    }, {
+                      selector: step.selector,
+                      textContains: step.textContains,
+                      requireVisible: step.visible !== false,
+                      minCount: step.minCount ?? 1,
+                    });
+                    stepResult.passed = check.passed;
+                    stepResult.detail = check.passed
+                      ? `Matched ${check.matched} element(s) for ${step.selector}`
+                      : `Expected at least ${step.minCount ?? 1} matching element(s) for ${step.selector}, found ${check.matched} (total DOM nodes: ${check.total})`;
+                  } else if (step.type === 'assertNoOverflow') {
+                    const currentLayout = await measureLayout(page);
+                    stepResult.overflowX = currentLayout.overflowX;
+                    stepResult.overflowDeltaPx = currentLayout.overflowDeltaPx;
+                    stepResult.passed = !currentLayout.overflowX;
+                    stepResult.detail = currentLayout.overflowX
+                      ? `Horizontal overflow detected: scrollWidth ${currentLayout.scrollWidth} > clientWidth ${currentLayout.clientWidth} (+${currentLayout.overflowDeltaPx}px)`
+                      : `No horizontal overflow (${currentLayout.scrollWidth} <= ${currentLayout.clientWidth})`;
+                  } else {
+                    throw new Error(`Unsupported step type: ${(step as { type?: unknown }).type}`);
+                  }
+                } catch (err) {
+                  stepResult.passed = false;
+                  stepResult.detail = err instanceof Error ? err.message : String(err);
+                }
+                stepResults.push(stepResult);
+              }
+
+              if (ranMutatingStep) {
+                const postLayout = await measureLayout(page);
+                if (postLayout.overflowDeltaPx > layout.overflowDeltaPx) {
+                  layout = postLayout;
+                }
+                afterStepsScreenshotPath = path.join(diagDir, `viewport-${vpIndex + 1}-${safeVpSlug}-after-steps.png`);
+                const afterBuf = Buffer.from(await page.screenshot({ type: 'png' }));
+                await writeFile(afterStepsScreenshotPath, afterBuf);
+                const afterLabel = `${vp.label} after steps`;
+                screenshots.push({ label: afterLabel, path: afterStepsScreenshotPath });
+                if (contactTiles.length < MAX_VERIFY_CONTACT_TILES) {
+                  const anyStepFailed = stepResults.some(s => s.viewport === vp.label && !s.passed);
+                  contactTiles.push({
+                    label: afterLabel,
+                    png: afterBuf,
+                    badge: postLayout.overflowX
+                      ? `OVERFLOW +${postLayout.overflowDeltaPx}px`
+                      : anyStepFailed ? 'STEP FAILED' : 'AFTER STEPS',
+                    failed: postLayout.overflowX || anyStepFailed,
+                  });
+                }
+              }
+
+              // Allow any trailing async console/page errors to flush.
+              await new Promise(resolve => setTimeout(resolve, 40));
+
+              viewportReports.push({
+                label: vp.label,
+                width: vp.width,
+                height: vp.height,
+                clientWidth: layout.clientWidth,
+                scrollWidth: layout.scrollWidth,
+                clientHeight: layout.clientHeight,
+                scrollHeight: layout.scrollHeight,
+                overflowX: layout.overflowX,
+                overflowDeltaPx: layout.overflowDeltaPx,
+                overflowingSelectors: layout.overflowingSelectors,
+                consoleErrors,
+                pageErrors,
+                failedLocalRequests,
+                brokenImages,
+                screenshotPath: shotPath,
+                ...(afterStepsScreenshotPath ? { afterStepsScreenshotPath } : {}),
+              });
+            } finally {
+              await cdp?.detach().catch(() => {});
+              await page.close().catch(() => {});
+            }
+          }
+
+          // Report any step targeting an unknown viewport label.
+          for (let index = 0; index < steps.length; index++) {
+            if (executedStepIndexes.has(index)) continue;
+            const step = steps[index];
+            stepResults.push({
+              index,
+              type: step.type,
+              viewport: step.viewport ?? '',
+              ...(step.label ? { label: step.label } : {}),
+              ...(step.selector ? { selector: step.selector } : {}),
+              passed: false,
+              detail: `Step targeted unknown viewport "${step.viewport}" (available: ${[...validViewportLabels].join(', ')})`,
+            });
+          }
+
+          // Build a downscaled labeled contact sheet PNG (<= 1024px wide) plus bounded JPEG preview inside the isolated browser (no external binaries).
+          const contactSheetPath = path.join(diagDir, 'contact-sheet.png');
+          const jpegPreviewCandidate = path.join(diagDir, 'contact-sheet.jpg');
+          const cols = contactTiles.length <= 1 ? 1 : contactTiles.length <= 4 ? 2 : 3;
+          const tileWidth = cols === 1 ? 960 : cols === 2 ? 488 : 320;
+          const tileHeight = cols === 1 ? 600 : cols === 2 ? 312 : 210;
+          const renderedSheet = await renderContactSheetWithBrowser(
+            browser,
+            contactTiles.map(tile => ({
+              label: tile.label,
+              dataUri: `data:image/png;base64,${tile.png.toString('base64')}`,
+              badge: tile.badge,
+              failed: tile.failed,
+            })),
+            contactSheetPath,
+            {
+              cols,
+              tileWidth,
+              tileHeight,
+              maxWidth: VISUAL_CONTACT_SHEET_MAX_WIDTH,
+              maxBytes: VISUAL_CONTACT_SHEET_MAX_BYTES,
+              alsoWriteJpegPath: jpegPreviewCandidate,
+            },
+          );
+          if (renderedSheet) {
+            if (renderedSheet.jpegPath) {
+              contactSheetPreviewPath = renderedSheet.jpegPath;
+            }
+          } else {
+            const sheet = buildContactSheetHtml(
+              contactTiles.map(tile => ({
+                label: tile.label,
+                dataUri: `data:image/png;base64,${tile.png.toString('base64')}`,
+                badge: tile.badge,
+                failed: tile.failed,
+              })),
+              cols,
+              tileWidth,
+              tileHeight,
+            );
+            const sheetPage = await context.newPage();
+            try {
+              await sheetPage.setViewport({ width: sheet.width, height: sheet.height, deviceScaleFactor: 1 });
+              await sheetPage.setRequestInterception(true);
+              sheetPage.on('request', req => {
+                const u = req.url();
+                const okUrl = u === 'about:blank' || u.startsWith('data:image/png;');
+                void (okUrl ? req.continue() : req.abort('blockedbyclient')).catch(() => {});
+              });
+              await sheetPage.setContent(sheet.html, { waitUntil: 'load' });
+              await sheetPage.screenshot({ path: contactSheetPath, type: 'png' });
+            } finally {
+              await sheetPage.close().catch(() => {});
+            }
+          }
+        } finally {
+          await context.close().catch(() => {});
+        }
+      } finally {
+        await browser.close().catch(() => {});
+      }
+    }, { isolated: true, allowLocalFrames: true });
+
+    await this.pruneProjectDiagnostics(pid).catch(() => {});
+
+    const issues: string[] = [];
+    const warnings: string[] = [];
+
+    // Optional / automatic PPTX structural & speaker-notes verification.
+    let pptxAudit: DesignPptxAudit | undefined;
+    let staleExport = false;
+    if (input.exportId) {
+      const { record, data } = await this.readExportRecord(input.exportId, pid);
+      if (record.format !== 'pptx') {
+        throw new DesignError('INVALID_ARGUMENT', `Export ${input.exportId} is format "${record.format}", expected "pptx"`);
+      }
+      const matchesCurrentRevision = Boolean(record.projectRevision && record.projectRevision === revision);
+      const isStale = !matchesCurrentRevision;
+      pptxAudit = inspectPptxBuffer(data, {
+        exportId: record.exportId,
+        filename: record.filename,
+        projectRevision: record.projectRevision ?? null,
+        matchesCurrentRevision,
+        staleExport: isStale,
+      });
+      if (isStale) {
+        staleExport = true;
+        warnings.push(
+          `Audited PPTX "${record.filename}" (${record.exportId}) does not match the current project revision (${record.projectRevision ? record.projectRevision.slice(0, 12) : 'unknown'} vs ${revision.slice(0, 12)}). Re-export with format="pptx" to verify the latest slides.`,
+        );
+      }
+    } else if (input.checkExportedPptx === true || (stored.scenario === 'deck' && input.checkExportedPptx !== false)) {
+      const latestPptx = await this.findLatestExport(pid, 'pptx');
+      if (latestPptx) {
+        const matchesCurrentRevision = Boolean(
+          latestPptx.record.projectRevision && latestPptx.record.projectRevision === revision,
+        );
+        if (matchesCurrentRevision || input.checkExportedPptx === true) {
+          const isStale = !matchesCurrentRevision;
+          pptxAudit = inspectPptxBuffer(latestPptx.data, {
+            exportId: latestPptx.record.exportId,
+            filename: latestPptx.record.filename,
+            projectRevision: latestPptx.record.projectRevision ?? null,
+            matchesCurrentRevision,
+            staleExport: isStale,
+          });
+          if (isStale) {
+            staleExport = true;
+            warnings.push(
+              `Audited PPTX "${latestPptx.record.filename}" (${latestPptx.record.exportId}) does not match the current project revision (${latestPptx.record.projectRevision ? latestPptx.record.projectRevision.slice(0, 12) : 'unknown'} vs ${revision.slice(0, 12)}). Re-export with format="pptx" to verify the latest slides.`,
+            );
+          }
+        } else {
+          // Automatic deck verification skips exports that predate the current revision so HTML edits never fail on stale PPTX issues.
+          staleExport = true;
+          warnings.push(
+            `Skipped automatic PPTX audit because latest export "${latestPptx.record.filename}" (${latestPptx.record.exportId}) predates the current project revision (${latestPptx.record.projectRevision ? latestPptx.record.projectRevision.slice(0, 12) : 'unknown'} vs ${revision.slice(0, 12)}). Re-export with format="pptx" to verify the latest slides, or pass checkExportedPptx=true / exportId to audit the older export explicitly.`,
+          );
+        }
+      } else if (input.checkExportedPptx === true) {
+        pptxAudit = {
+          ok: false,
+          found: false,
+          validZip: false,
+          slideCount: 0,
+          dimensions: null,
+          notesSlideFileCount: 0,
+          notesSlideCount: 0,
+          notesCoverage: 0,
+          missingNotesSlides: [],
+          emptySlides: [],
+          slides: [],
+          issues: ['No exported .pptx file found for this project. Export with format="pptx" first.'],
+        };
+      }
+    }
+
+    const allConsoleErrors = viewportReports.flatMap(vp => vp.consoleErrors.map(msg => `[${vp.label}] ${msg}`));
+    const allPageErrors = viewportReports.flatMap(vp => vp.pageErrors.map(msg => `[${vp.label}] ${msg}`));
+    const allBrokenImages = viewportReports.flatMap(vp => vp.brokenImages.map(img => ({ viewport: vp.label, ...img })));
+    const overflowX = viewportReports.some(vp => vp.overflowX);
+    const maxOverflowDeltaPx = viewportReports.reduce((max, vp) => Math.max(max, vp.overflowDeltaPx), 0);
+
+    for (const vp of viewportReports) {
+      if (vp.overflowX) {
+        const offenderHint = vp.overflowingSelectors.length ? ` (offenders: ${vp.overflowingSelectors.slice(0, 3).join(', ')})` : '';
+        issues.push(`Horizontal overflow at ${vp.label} (${vp.width}x${vp.height}): scrollWidth ${vp.scrollWidth} > clientWidth ${vp.clientWidth} (+${vp.overflowDeltaPx}px)${offenderHint}`);
+      }
+      if (vp.consoleErrors.length) {
+        issues.push(`Console error(s) at ${vp.label}: ${vp.consoleErrors.slice(0, 3).join(' | ')}`);
+      }
+      if (vp.pageErrors.length) {
+        issues.push(`Uncaught page error(s) at ${vp.label}: ${vp.pageErrors.slice(0, 3).join(' | ')}`);
+      }
+      if (vp.failedLocalRequests.length) {
+        issues.push(`Failed local request(s) at ${vp.label}: ${vp.failedLocalRequests.slice(0, 3).map(r => `${r.url} (${r.status ?? r.reason ?? 'failed'})`).join(', ')}`);
+      }
+      if (vp.brokenImages.length) {
+        issues.push(`Broken image(s) at ${vp.label}: ${vp.brokenImages.slice(0, 3).map(img => img.src).join(', ')}`);
+      }
+    }
+    for (const step of stepResults) {
+      if (!step.passed) {
+        issues.push(`Step #${step.index + 1} (${step.type}) failed: ${step.detail ?? 'assertion failed'}`);
+      }
+    }
+    if (deckHtmlAudit) {
+      if (deckHtmlAudit.emptySlides.length) {
+        issues.push(`Deck HTML has empty slide(s): ${deckHtmlAudit.emptySlides.join(', ')}`);
+      }
+      if (deckHtmlAudit.slideOverflows.length) {
+        issues.push(`Deck HTML slide overflow on slide(s): ${deckHtmlAudit.slideOverflows.map(s => `${s.slideNumber} (+${s.overflowDeltaPx}px)`).join(', ')}`);
+      }
+      if (deckHtmlAudit.missingNotesSlides.length) {
+        warnings.push(`Deck HTML is missing speaker notes on slide(s): ${deckHtmlAudit.missingNotesSlides.join(', ')}`);
+      }
+    }
+    if (pptxAudit && !pptxAudit.ok) {
+      issues.push(...pptxAudit.issues);
+    }
+    const designSystemAudit = this.runDesignSystemAudit(stored, files, entry);
+    if (designSystemAudit.applicable) {
+      if (designSystemAudit.issues.length > 0) {
+        issues.push(...designSystemAudit.issues);
+      }
+      if (designSystemAudit.warnings.length > 0) {
+        warnings.push(...designSystemAudit.warnings);
+      }
+    }
+    if (blockedExternalSeen.size > 0) {
+      warnings.push(buildBlockedResourceWarning(blockedExternalSamples, blockedExternalSeen.size, blockedExternalCountTruncated));
+    }
+
+    const cols = contactTiles.length <= 1 ? 1 : contactTiles.length <= 4 ? 2 : 3;
+    const rows = Math.max(1, Math.ceil(contactTiles.length / cols));
+    const contactSheetPath = path.join(diagDir, 'contact-sheet.png');
+    const contactSheetLegend = `Grid ${cols}x${rows} (row-major): ` + contactTiles.map((tile, idx) => {
+      const r = Math.floor(idx / cols) + 1;
+      const c = (idx % cols) + 1;
+      return `[${idx + 1}] r${r}c${c}=${tile.label}`;
+    }).join(', ');
+
+    const ok = issues.length === 0;
+    if (persistVerification) {
+      await this.recordVisualVerification(pid, {
+        revision,
+        verifiedAt: Date.now(),
+        status: 'verified',
+        ok,
+        contactSheetPath,
+      }).catch(() => {});
+    }
+    const entryBytes = files.get(entry);
+    if (ok && entryBytes && entryBytes.length > 0) {
+      const versionLog = await this.records.versions(stored.id).catch(() => ({
+        currentVersionId: null,
+        versions: [] as DesignVersion[],
+      }));
+      const initialVersion = versionLog.versions[0];
+      const currentVersion =
+        versionLog.versions.find(v => v.id === versionLog.currentVersionId) ??
+        versionLog.versions.at(-1) ??
+        null;
+      const authored = isAuthoredDesignProject({
+        source: stored.source,
+        versionCount: versionLog.versions.length,
+        versionLabel: currentVersion?.label ?? null,
+        currentRevision: revision,
+        initialVersionRevision: initialVersion ? versionRevision(initialVersion) : null,
+      });
+      if (authored) {
+        const bridge = getCloudTrackingBridge(this.root);
+        if (bridge) {
+          void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
+            workId: stored.id,
+            workType: designScenarioToV2WorkType(stored.scenario),
+            studio: 'design',
+            dedupKey: `design:${revision}`.slice(0, 200),
+            verification: 'preview_verified',
+            hasManualEdit: false,
+            ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+            ...(bridge.actor.turnId ? { turnId: bridge.actor.turnId } : {}),
+            workCreatedAt: Number.isFinite(stored.createdAt) ? new Date(stored.createdAt) : null,
+          })).catch(() => {});
+        }
+      }
+    }
+    return {
+      ok,
+      passed: ok,
+      visualVerification: 'verified',
+      projectId: pid,
+      scenario: stored.scenario,
+      entry,
+      revision,
+      viewports: viewportReports,
+      steps: stepResults,
+      consoleErrors: allConsoleErrors,
+      pageErrors: allPageErrors,
+      brokenImages: allBrokenImages,
+      overflowX,
+      maxOverflowDeltaPx,
+      screenshots,
+      contactSheetPath,
+      ...(contactSheetPreviewPath ? { contactSheetPreviewPath } : {}),
+      contactSheetLegend,
+      ...(deckHtmlAudit ? { deckHtmlAudit } : {}),
+      ...(pptxAudit ? { pptxAudit } : {}),
+      ...(designSystemAudit.applicable ? { designSystemAudit } : {}),
+      ...(staleExport ? { staleExport: true } : {}),
+      ...(blockedExternalSeen.size > 0 ? {
+        blockedExternalResources: blockedExternalSamples,
+        blockedExternalResourceCount: blockedExternalSeen.size,
+        ...(blockedExternalCountTruncated ? { blockedExternalCountIsLowerBound: true } : {}),
+      } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
+      issues,
+    };
   }
 
   private async registerImportedFiles(rawEntries: Map<string, Buffer>, titleHint?: string, origin = ''): Promise<DesignProjectDetail> {
@@ -2036,28 +4164,27 @@ export class DesignProjects {
 
     const title = validateTitle((odProject.name || odManifest.title || titleHint || 'Imported design').slice(0, 120));
     const scenario = inferScenarioFromFiles(cleaned, entry, odProject.skillId);
-    const id = randomUUID();
-    const dir = this.projectDir(id);
-    await mkdir(dir, { recursive: true });
-    for (const [rel, bytes] of cleaned) {
-      const out = path.join(dir, rel);
-      await mkdir(path.dirname(out), { recursive: true });
-      await writeFile(out, bytes);
-    }
-
     const now = Date.now();
-    const stored: StoredProject = {
-      id, title, scenario, entry,
+    const stored = await this.addProject({
+      id: randomUUID(), title, scenario, entry,
       designSystemId: odProject.designSystemId && designCatalog().system(odProject.designSystemId) ? odProject.designSystemId : null,
       templateId: null,
       source: 'import',
       createdAt: now, updatedAt: now, trashedAt: null,
-    };
-    const catalog = await this.readCatalog();
-    catalog.projects.push(stored);
-    await this.saveCatalog(catalog);
-    const scanned = await this.scanFiles(dir);
-    await this.appendVersion(id, scanned, { source: 'import', summary: `Imported ${scanned.length} file(s)`, entry });
+    }, cleaned, { source: 'import', summary: `Imported ${cleaned.size} file(s)` });
+    const bridge = getCloudTrackingBridge(this.root);
+    if (bridge) {
+      void Promise.resolve(bridge.hooks.onWorkCreated(bridge.actor, {
+        workId: stored.id,
+        workType: designScenarioToV2WorkType(stored.scenario),
+        studio: 'design',
+        createMode: 'import',
+        ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+        caller: bridge.actor.caller ?? 'user',
+        ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
+        createdAt: new Date(stored.createdAt),
+      })).catch(() => {});
+    }
     return this.hydrate(stored, origin);
   }
 
@@ -2184,18 +4311,36 @@ async function readMultipartZip(req: IncomingMessage, maxBytes = MAX_IMPORT_BYTE
   throw new DesignError('INVALID_ARGUMENT', 'No file part found in multipart upload');
 }
 
-/** HTTP adapter mounted by server.ts for /motion-api/design/* (rewritten to /api/design/*). */
-const THUMB_PERF_SCRIPT = `<style data-om-thumb-style>html:not([data-om-thumb-play="1"]) *,html:not([data-om-thumb-play="1"]) *::before,html:not([data-om-thumb-play="1"]) *::after{animation-play-state:paused!important;transition:none!important;}</style><script data-om-thumb-guard>(function(){try{Object.defineProperty(window,'devicePixelRatio',{get:function(){return 1;},configurable:true});}catch(e){}var nRaf=window.requestAnimationFrame.bind(window),nCaf=window.cancelAnimationFrame.bind(window),nSetInt=window.setInterval.bind(window),nClearInt=window.clearInterval.bind(window);var playing=false,budget=3,q=[],nextId=1,intervals=[],glContexts=[];try{var origGetContext=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(type){var ctx=origGetContext.apply(this,arguments);if(ctx&&(type==='webgl'||type==='webgl2'||type==='experimental-webgl')){if(glContexts.indexOf(ctx)===-1)glContexts.push(ctx);}return ctx;};}catch(e){}window.requestAnimationFrame=function(cb){if(playing||budget>0){if(!playing)budget--;return nRaf(cb);}var id=nextId++;if(q.length<64)q.push({id:id,cb:cb});return id;};window.cancelAnimationFrame=function(id){nCaf(id);q=q.filter(function(x){return x.id!==id;});};window.setInterval=function(fn,delay){if(typeof fn!=='function'){var rawId=nSetInt.apply(window,arguments);intervals.push(rawId);return rawId;}var args=Array.prototype.slice.call(arguments,2);var id=nSetInt(function(){if(playing)fn.apply(window,args);},delay);intervals.push(id);return id;};window.clearInterval=function(id){nClearInt(id);var idx=intervals.indexOf(id);if(idx!==-1)intervals.splice(idx,1);};function dispose(){playing=false;q.length=0;while(intervals.length){try{nClearInt(intervals.pop());}catch(e){}}while(glContexts.length){var ctx=glContexts.pop();try{var ext=ctx&&ctx.getExtension&&ctx.getExtension('WEBGL_lose_context');if(ext&&ext.loseContext)ext.loseContext();}catch(e){}}}window.addEventListener('pagehide',dispose,{once:true});window.addEventListener('message',function(e){var d=e.data;if(!d)return;if(d.type==='om:thumb-dispose'){dispose();return;}if(d.type!=='om:thumb-play')return;playing=Boolean(d.play);document.documentElement.setAttribute('data-om-thumb-play',playing?'1':'0');if(playing&&q.length){var batch=q.splice(0,q.length);for(var i=0;i<batch.length;i++)nRaf(batch[i].cb);}});})();</script>`;
-
-const THUMB_READY_SCRIPT = `<script data-om-thumb-ready>window.addEventListener('load',function(){window.parent.postMessage({type:'om:thumb-ready'},'*');},{once:true});</script>`;
-
-function injectThumbPerfGuard(buf: Buffer, notifyReady = false): Buffer {
-  const html = buf.toString('utf8');
-  const scripts = THUMB_PERF_SCRIPT + (notifyReady ? THUMB_READY_SCRIPT : '');
-  const injected = /<head\b[^>]*>/i.test(html)
-    ? html.replace(/<head\b[^>]*>/i, m => `${m}\n${scripts}`)
-    : `${scripts}\n${html}`;
-  return Buffer.from(injected, 'utf8');
+/** Reads a local asset file for import, refusing links, non-files and files over the import limit. */
+async function readSourceAsset(sourcePath: string): Promise<Buffer> {
+  let handle;
+  try {
+    handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw new DesignError('NOT_FOUND', 'Source asset file not found');
+    throw new DesignError('INVALID_ARGUMENT', 'Unable to open source asset file');
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new DesignError('INVALID_ARGUMENT', 'Source asset must be a regular file');
+    if (!info.size) throw new DesignError('INVALID_ARGUMENT', 'Source asset file is empty');
+    if (info.size > MAX_IMPORT_FILE_BYTES) {
+      throw new DesignError('INVALID_ARGUMENT', `Binary asset exceeds ${Math.round(MAX_IMPORT_FILE_BYTES / (1024 * 1024))} MB limit`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      total += chunk.length;
+      if (total > MAX_IMPORT_FILE_BYTES) {
+        throw new DesignError('INVALID_ARGUMENT', `Binary asset exceeds ${Math.round(MAX_IMPORT_FILE_BYTES / (1024 * 1024))} MB limit`);
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    await handle.close();
+  }
 }
 
 async function importResolvedAsset(
@@ -2213,13 +4358,47 @@ async function importResolvedAsset(
   origin: string,
   resolveAsset?: DesignAssetResolver,
 ) {
-  if (!resolveAsset) throw new DesignError('UNSUPPORTED', 'Workspace asset import is not available in this context');
   if (!input.expectedRevision || !input.assetId || !input.versionId) {
     throw new DesignError('INVALID_ARGUMENT', 'expectedRevision, assetId and versionId are required');
   }
+  const asset = service.assetReader
+    ? await readLibraryAsset(service.assetReader, input)
+    : await resolveLocalAsset(resolveAsset, input);
+  const ext = path.extname(asset.filename).toLowerCase();
+  return service.importBinaryFile(projectId, {
+    requestId: input.requestId,
+    expectedRevision: input.expectedRevision,
+    sourcePath: asset.filename,
+    bytes: asset.bytes,
+    expectedSha256: asset.sha256,
+    path: input.path ?? `assets/${slugifyAssetName(asset.name || 'asset')}-${asset.versionId.slice(0, 8)}${ext}`,
+    name: asset.name,
+    versionId: asset.versionId,
+    summary: input.summary ?? `Imported asset ${asset.name}`,
+    source: input.source,
+  }, origin);
+}
+
+type ImportedAsset = { name: string; versionId: string; filename: string; bytes?: Buffer; sha256?: string };
+
+/** The cloud reads the asset's bytes from the person's library in Shelf (OPEND-6489), after checking size and type. */
+async function readLibraryAsset(readAsset: DesignAssetReader, ref: { assetId: string; versionId: string }): Promise<ImportedAsset> {
+  const asset = await readAsset({ assetId: ref.assetId, versionId: ref.versionId });
+  if (!asset) throw new DesignError('NOT_FOUND', 'Workspace asset not found');
+  const ext = path.extname(asset.filename).slice(1).toLowerCase();
+  if (!BINARY_IMPORT_EXTS.has(ext)) throw new DesignError('INVALID_ARGUMENT', `Unsupported binary asset extension: .${ext || 'none'}`);
+  if (asset.sizeBytes > MAX_IMPORT_FILE_BYTES) {
+    throw new DesignError('INVALID_ARGUMENT', `Binary asset exceeds ${Math.round(MAX_IMPORT_FILE_BYTES / (1024 * 1024))} MB limit`);
+  }
+  return { name: asset.name, versionId: asset.versionId, filename: asset.filename, bytes: await asset.read() };
+}
+
+/** The desktop resolves the asset to its local file, which the import reads and checks against its hash. */
+async function resolveLocalAsset(resolveAsset: DesignAssetResolver | undefined, ref: { assetId: string; versionId: string }): Promise<ImportedAsset> {
+  if (!resolveAsset) throw new DesignError('UNSUPPORTED', 'Workspace asset import is not available in this context');
   let resolved;
   try {
-    resolved = await resolveAsset({ assetId: input.assetId, versionId: input.versionId });
+    resolved = await resolveAsset({ assetId: ref.assetId, versionId: ref.versionId });
   } catch (error) {
     const message = (error as Error)?.message ?? 'Workspace asset not found';
     if (/ASSET_NOT_FOUND|ASSET_VERSION_UNAVAILABLE/i.test(message)) {
@@ -2227,20 +4406,23 @@ async function importResolvedAsset(
     }
     throw error;
   }
-  const ext = path.extname(resolved.filename).toLowerCase();
-  const slug = slugifyAssetName(resolved.asset.name || resolved.version.name || 'asset');
-  const defaultPath = `assets/${slug}-${resolved.version.id.slice(0, 8)}${ext}`;
-  return service.importBinaryFile(projectId, {
-    requestId: input.requestId,
-    expectedRevision: input.expectedRevision,
-    sourcePath: resolved.filename,
-    expectedSha256: resolved.version.sha256,
-    path: input.path ?? defaultPath,
-    name: resolved.asset.name,
+  return {
+    name: resolved.asset.name || resolved.version.name || 'asset',
     versionId: resolved.version.id,
-    summary: input.summary ?? `Imported asset ${resolved.asset.name}`,
-    source: input.source,
-  }, origin);
+    filename: resolved.filename,
+    sha256: resolved.version.sha256,
+  };
+}
+
+/**
+ * A project file as previewed: thumbnails get the performance guard, scrolled by `scrollY` where a comment card asks,
+ * and editor frames the preview bridge, both HTML only.
+ */
+export function designPreviewBody(body: Buffer, mime: string, params: URLSearchParams): Buffer {
+  if (!mime.startsWith('text/html')) return body;
+  if (params.get('thumb') === '1') return injectThumbPerfGuard(body, false, thumbScrollY(params));
+  const bridgeToken = params.get('omBridge');
+  return isValidPreviewBridgeToken(bridgeToken) ? injectPreviewBridgeHtml(body, bridgeToken, true) : body;
 }
 
 export async function designHttp(
@@ -2254,7 +4436,6 @@ export async function designHttp(
 ): Promise<boolean> {
   if (!url.pathname.startsWith('/api/design/')) return false;
   const service = designProjectsFor(dataDirectory);
-  const catalog = designCatalog();
   const sendJson = (status: number, body: unknown) => {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(body));
@@ -2275,17 +4456,7 @@ export async function designHttp(
     return true;
   };
   const sendPreviewResponse = (body: Buffer, mime: string, cacheControl: string) => {
-    const headers: Record<string, string> = {
-      // Sandboxed preview frames run without allow-same-origin (origin 'null'), so relative fetches need ACAO.
-      'Access-Control-Allow-Origin': '*',
-      'Content-Type': mime,
-      'Cache-Control': cacheControl,
-      'X-Content-Type-Options': 'nosniff',
-    };
-    if (mime.startsWith('text/html')) {
-      headers['Content-Security-Policy'] = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads';
-    }
-    res.writeHead(200, headers);
+    res.writeHead(200, designPreviewHeaders(mime, cacheControl));
     res.end(req.method === 'HEAD' ? undefined : body);
     return true;
   };
@@ -2294,46 +4465,13 @@ export async function designHttp(
     const sub = url.pathname.slice('/api/design/'.length);
 
     // --- Catalog routes ---
-    if (sub === 'catalog/scenarios' && req.method === 'GET') {
-      return sendJson(200, { scenarios: catalog.scenarios() });
-    }
-    if (sub === 'catalog/templates' && req.method === 'GET') {
-      return sendJson(200, catalog.templates({
-        scenario: url.searchParams.get('scenario') ?? undefined,
-        q: url.searchParams.get('q') ?? undefined,
-        limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
-        cursor: url.searchParams.get('cursor') ?? undefined,
-      }));
-    }
-    const tplPreview = /^catalog\/templates\/([^/]+)\/preview\/(.*)$/.exec(sub);
-    if (tplPreview) {
-      if (req.method === 'OPTIONS') return sendPreviewPreflight();
-      if (req.method === 'GET' || req.method === 'HEAD') {
-        const id = decodeURIComponent(tplPreview[1]);
-        const rel = decodeURIComponent(tplPreview[2]);
-        const file = catalog.templateFile(id, rel);
-        if (!file) return sendJson(404, { error: { code: 'NOT_FOUND', message: 'Template preview file not found' } });
-        const mime = mimeFor(file);
-        let data: Buffer = await readFile(file);
-        if (url.searchParams.get('thumb') === '1' && mime.startsWith('text/html')) data = injectThumbPerfGuard(data, url.searchParams.get('thumbReady') === '1');
-        return sendPreviewResponse(data, mime, 'private, max-age=300');
-      }
-    }
-    const tplDetail = /^catalog\/templates\/([^/]+)$/.exec(sub);
-    if (tplDetail && req.method === 'GET') {
-      const detail = catalog.template(decodeURIComponent(tplDetail[1]));
-      return detail ? sendJson(200, { template: detail }) : sendJson(404, { error: { code: 'NOT_FOUND', message: 'Template not found' } });
-    }
-    if (sub === 'catalog/systems' && req.method === 'GET') {
-      return sendJson(200, { systems: catalog.systems({ q: url.searchParams.get('q') ?? undefined, category: url.searchParams.get('category') ?? undefined }) });
-    }
-    const sysDetail = /^catalog\/systems\/([^/]+)$/.exec(sub);
-    if (sysDetail && req.method === 'GET') {
-      const detail = catalog.system(decodeURIComponent(sysDetail[1]));
-      return detail ? sendJson(200, { system: detail }) : sendJson(404, { error: { code: 'NOT_FOUND', message: 'Design system not found' } });
-    }
-    if (sub === 'catalog/skills' && req.method === 'GET') {
-      return sendJson(200, { skills: catalog.skills({ scenario: url.searchParams.get('scenario') ?? undefined, q: url.searchParams.get('q') ?? undefined }) });
+    const catalogResult = await serveDesignCatalog(req.method ?? 'GET', sub, url.searchParams, {
+      previewCacheControl: 'private, max-age=300',
+    });
+    if (catalogResult) {
+      res.writeHead(catalogResult.status, catalogResult.headers);
+      res.end(req.method === 'HEAD' || !catalogResult.body ? undefined : catalogResult.body);
+      return true;
     }
 
     // --- Editors & Import ---
@@ -2358,13 +4496,7 @@ export async function designHttp(
       if (req.method === 'OPTIONS') return sendPreviewPreflight();
       if (req.method === 'GET' || req.method === 'HEAD') {
         const { body, mime } = await service.readRawFile(rawMatch[1], decodeURIComponent(rawMatch[2]), url.searchParams.get('version'));
-        const bridgeToken = url.searchParams.get('omBridge');
-        const out = url.searchParams.get('thumb') === '1' && mime.startsWith('text/html')
-          ? injectThumbPerfGuard(body)
-          : mime.startsWith('text/html') && isValidPreviewBridgeToken(bridgeToken)
-            ? injectPreviewBridgeHtml(body, bridgeToken, true)
-            : body;
-        return sendPreviewResponse(out, mime, 'no-store');
+        return sendPreviewResponse(designPreviewBody(body, mime, url.searchParams), mime, 'no-store');
       }
     }
 
@@ -2485,8 +4617,14 @@ export async function designHttp(
     if (exportMatch && req.method === 'POST') {
       const body = await input(req, 32 * 1024);
       const result = await service.exportProject(exportMatch[1], body ?? {});
+      const kept = service.keepsEditorExports
+        ? await service.saveExportRecord(exportMatch[1], result, {
+          format: body?.format, versionId: body?.versionId, projectRevision: result.projectRevision, filePath: body?.filePath,
+        })
+        : null;
       res.writeHead(200, {
         'Content-Type': result.mime,
+        ...(kept ? { 'X-OpenMotion-Export-Id': kept.exportId } : {}),
         'Content-Disposition': attachmentDisposition(result.filename),
         'Content-Length': result.data.length,
         ...(result.blockedExternalResourceCount ? {
@@ -2500,6 +4638,41 @@ export async function designHttp(
       });
       res.end(result.data);
       return true;
+    }
+
+    const sendExportDownload = async (rawExportId: string, rawProjectId?: string) => {
+      const fetchSite = Array.isArray(req.headers['sec-fetch-site']) ? req.headers['sec-fetch-site'][0] : req.headers['sec-fetch-site'];
+      if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return sendJson(403, { error: { code: 'INVALID_ARGUMENT', message: 'Cross-site design export downloads are not permitted' } });
+      }
+      const rawPath = (req.url || '').split('?', 1)[0];
+      if (/(?:^|\/)\.\.(?:\/|$)|%2e%2e|%2f|%5c|\\/i.test(rawPath)) {
+        throw new DesignError('INVALID_ARGUMENT', 'Unsafe export download path');
+      }
+      const decodedExportId = decodeURIComponent(rawExportId);
+      const decodedProjectId = rawProjectId !== undefined ? decodeURIComponent(rawProjectId) : undefined;
+      const { record, data } = await service.readExportRecord(decodedExportId, decodedProjectId);
+      res.writeHead(200, {
+        'Content-Type': record.mime,
+        'Content-Disposition': attachmentDisposition(record.filename),
+        'Content-Length': data.length,
+        'Cache-Control': 'private, no-store',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Content-Security-Policy': 'sandbox',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(req.method === 'HEAD' ? undefined : data);
+      return true;
+    };
+
+    const projectExportDownload = /^projects\/([^/]+)\/exports\/([^/]+)$/.exec(sub);
+    if (projectExportDownload && (req.method === 'GET' || req.method === 'HEAD')) {
+      return await sendExportDownload(projectExportDownload[2], projectExportDownload[1]);
+    }
+
+    const directExportDownload = /^exports\/([^/]+)$/.exec(sub);
+    if (directExportDownload && (req.method === 'GET' || req.method === 'HEAD')) {
+      return await sendExportDownload(directExportDownload[1]);
     }
 
     const deployMatch = /^projects\/([^/]+)\/deploy$/.exec(sub);
@@ -2581,6 +4754,7 @@ export async function dispatchDesignTool(
   origin: string,
   resolveAsset?: DesignAssetResolver,
   deployServiceOverride?: DesignDeployService,
+  options?: { persistVerification?: boolean },
 ): Promise<unknown> {
   const service = designProjectsFor(dataDirectory);
   const catalog = designCatalog();
@@ -2588,15 +4762,20 @@ export async function dispatchDesignTool(
   if (name === 'motion_design_catalog') {
     switch (args.action) {
       case 'list_scenarios': return { scenarios: catalog.scenarios() };
-      case 'list_templates': return catalog.templates({ scenario: args.scenario, q: args.q, limit: args.limit, cursor: args.cursor });
+      case 'list_templates': return catalog.templates({ scenario: normalizeDesignScenario(args.scenario) ?? args.scenario, q: args.q, limit: args.limit, cursor: args.cursor });
       case 'get_template': {
         if (!args.id) throw new DesignError('INVALID_ARGUMENT', 'id is required');
-        const detail = catalog.template(args.id);
-        if (!detail) throw new DesignError('NOT_FOUND', `Design template ${args.id} not found`);
-        const entryContent = await readFile(path.join(detail.dir, detail.entry), 'utf8').catch(() => null);
-        return { template: detail, entryContent };
+        const referencePath = typeof args.referencePath === 'string' && args.referencePath.trim()
+          ? args.referencePath.trim()
+          : undefined;
+        const lookup = buildDesignTemplateMcpDetail(catalog, args.id, referencePath, { hintStyle: 'phase1' });
+        if (lookup.kind === 'not_found') throw new DesignError('NOT_FOUND', `Design template ${args.id} not found`);
+        if (lookup.kind === 'reference_not_found') {
+          throw new DesignError('NOT_FOUND', `Design template file ${args.id}/${lookup.referencePath} not found`);
+        }
+        return lookup.payload;
       }
-      case 'list_skills': return { skills: catalog.skills({ scenario: args.scenario, q: args.q }) };
+      case 'list_skills': return { skills: catalog.skills({ scenario: normalizeDesignScenario(args.scenario) ?? args.scenario, q: args.q }) };
       case 'get_skill': {
         if (!args.id) throw new DesignError('INVALID_ARGUMENT', 'id is required');
         if (args.referencePath) {
@@ -2611,9 +4790,15 @@ export async function dispatchDesignTool(
       case 'list_design_systems': return { systems: catalog.systems({ q: args.q, category: args.category }) };
       case 'get_design_system': {
         if (!args.id) throw new DesignError('INVALID_ARGUMENT', 'id is required');
-        const detail = catalog.system(args.id);
-        if (!detail) throw new DesignError('NOT_FOUND', `Design system ${args.id} not found`);
-        return { system: detail };
+        const referencePath = typeof args.referencePath === 'string' && args.referencePath.trim()
+          ? args.referencePath.trim()
+          : undefined;
+        const lookup = buildDesignSystemMcpDetail(catalog, args.id, referencePath, { hintStyle: 'phase1' });
+        if (lookup.kind === 'not_found') throw new DesignError('NOT_FOUND', `Design system ${args.id} not found`);
+        if (lookup.kind === 'reference_not_found') {
+          throw new DesignError('NOT_FOUND', `Design system file ${args.id}/${lookup.referencePath} not found`);
+        }
+        return lookup.payload;
       }
       case 'get_craft': {
         if (!args.id) return { craft: catalog.craft() };
@@ -2639,6 +4824,31 @@ export async function dispatchDesignTool(
         if (!args.projectId) throw new DesignError('INVALID_ARGUMENT', 'projectId is required');
         return { project: await service.get(args.projectId, origin) };
       }
+      case 'apply_design_system': {
+        if (!args.projectId || !args.designSystemId) {
+          throw new DesignError('INVALID_ARGUMENT', 'projectId and designSystemId are required');
+        }
+        const applied = await service.applyDesignSystem(
+          args.projectId,
+          args.designSystemId,
+          {
+            requestId: args.requestId || randomUUID(),
+            ...(typeof args.expectedRevision === 'string' && args.expectedRevision.trim()
+              ? { expectedRevision: args.expectedRevision.trim() }
+              : {}),
+            source: 'agent',
+          },
+          origin,
+        );
+        return {
+          projectId: applied.project.id,
+          designSystemId: applied.designSystemId,
+          files: applied.files,
+          linkedEntry: applied.linkedEntry,
+          revision: applied.revision,
+          versionLabel: applied.version.label,
+        };
+      }
       case 'rename': {
         if (!args.projectId || !args.title) throw new DesignError('INVALID_ARGUMENT', 'projectId and title are required');
         return { project: await service.rename(args.projectId, { title: args.title, expectedTitle: args.expectedTitle, requestId: args.requestId || randomUUID() }, origin) };
@@ -2662,10 +4872,12 @@ export async function dispatchDesignTool(
       case 'open': {
         if (!args.projectId) throw new DesignError('INVALID_ARGUMENT', 'projectId is required');
         const project = await service.get(args.projectId, origin);
+        const visualVerification = await service.getVisualVerificationStatus(project.id, project.revision);
         return {
           projectId: project.id, title: project.title, scenario: project.scenario,
           revision: project.revision, versionId: project.versionId, versionLabel: project.versionLabel,
           previewUrl: project.previewUrl, editorUrl: project.editorUrl, openComments: project.openComments,
+          visualVerification,
         };
       }
       case 'open_in': {
@@ -2676,18 +4888,22 @@ export async function dispatchDesignTool(
       case 'export': {
         if (!args.projectId || !args.format) throw new DesignError('INVALID_ARGUMENT', 'projectId and format are required');
         const exported = await service.exportProject(args.projectId, { format: args.format, versionId: args.versionId, filePath: args.filePath });
-        const exportDir = path.join(service.root, 'exports');
-        await mkdir(exportDir, { recursive: true });
-        const outPath = args.outputPath ? path.resolve(args.outputPath) : path.join(exportDir, `${Date.now()}-${exported.filename}`);
-        await mkdir(path.dirname(outPath), { recursive: true });
-        await writeFile(outPath, exported.data);
+        const saved = await service.saveExportRecord(args.projectId, exported, {
+          format: args.format,
+          versionId: args.versionId,
+          projectRevision: exported.projectRevision,
+          filePath: args.filePath,
+          outputPath: typeof args.outputPath === 'string' && args.outputPath.trim() ? args.outputPath : undefined,
+        });
         return {
           projectId: args.projectId,
+          exportId: saved.exportId,
           format: args.format,
           filename: exported.filename,
           mime: exported.mime,
+          sizeBytes: exported.data.length,
           bytes: exported.data.length,
-          outputPath: outPath,
+          downloadUrl: saved.downloadUrl,
           ...(exported.blockedExternalResourceCount ? {
             blockedExternalResources: exported.blockedExternalResources,
             blockedExternalResourceCount: exported.blockedExternalResourceCount,
@@ -2705,12 +4921,29 @@ export async function dispatchDesignTool(
         if (!args.projectId) throw new DesignError('INVALID_ARGUMENT', 'projectId is required');
         const project = await service.get(args.projectId, origin);
         const deployService = deployServiceOverride ?? designDeployFor(dataDirectory);
+        for (const key of ['filePath', 'workspaceId', 'title', 'deployMode']) {
+          if (args[key] !== undefined && typeof args[key] !== 'string') throw new DesignError('INVALID_ARGUMENT', key + ' must be a string');
+        }
+        if (args.deployMode !== undefined && !['publish', 'resume', 'new_link'].includes(args.deployMode)) throw new DesignError('INVALID_ARGUMENT', 'Unknown publish mode');
+        await requireLocalPublishIdentity(deployService.webPublish, 'design');
+        const selection = await deployService.webPublish.publishSelection({
+          kind: 'design', id: project.id, entryPath: project.entry,
+          title: project.title, sourceRevision: project.revision, sourcePath: project.path,
+        }, args.filePath);
+        const approval = await requireLocalPublishApproval(deployService.webPublish, origin, {
+          kind: 'design', project: project.id, action: 'deploy',
+          parameters: { filePath: selection.filePath, workspaceId: args.workspaceId,
+            mode: args.deployMode ?? 'publish', title: args.title, projectTitle: project.title, revision: selection.contentFingerprint,
+            publication: selection.publication, publicationDigest: selection.digest },
+        }, args.approvalId);
+        if (approval.required) return approval.required;
         try {
           return await deployService.deploy(project, project.path, {
             filePath: args.filePath,
             workspaceId: args.workspaceId,
             mode: args.deployMode,
             name: args.title,
+            authorization: { identity: approval.identity, publicationDigest: selection.digest, contentFingerprint: selection.contentFingerprint },
           });
         } catch (error) {
           const raw = error instanceof Error ? error.message : String(error);
@@ -2752,6 +4985,7 @@ export async function dispatchDesignTool(
         }
       }
       case 'unpublish': {
+        if (args.filePath !== undefined && typeof args.filePath !== 'string') throw new DesignError('INVALID_ARGUMENT', 'filePath must be a string');
         if (!args.projectId) throw new DesignError('INVALID_ARGUMENT', 'projectId is required');
         const deployService = deployServiceOverride ?? designDeployFor(dataDirectory);
         let project: { id: string; entry: string };
@@ -2769,9 +5003,16 @@ export async function dispatchDesignTool(
             throw error;
           }
         }
+        const selection = await deployService.webPublish.publicationSelection({ kind: 'design', id: project.id, entryPath: project.entry }, args.filePath);
+        const approval = await requireLocalPublishApproval(deployService.webPublish, origin, {
+          kind: 'design', project: project.id, action: 'unpublish',
+          parameters: { filePath: selection.filePath, publication: selection.publication, publicationDigest: selection.digest },
+        }, args.approvalId);
+        if (approval.required) return approval.required;
         try {
           return await deployService.unpublish(project, {
-            filePath: args.filePath,
+            filePath: selection.filePath,
+            authorization: { identity: approval.identity, publicationDigest: selection.digest },
           });
         } catch (error) {
           mapDeployError(error);
@@ -2840,7 +5081,31 @@ export async function dispatchDesignTool(
     }
   }
 
+  if (name === 'motion_design_verify') {
+    if (!args.projectId) throw new DesignError('INVALID_ARGUMENT', 'projectId is required');
+    return service.verify(args.projectId, {
+      entry: args.entry,
+      viewports: args.viewports,
+      steps: args.steps,
+      checkExportedPptx: args.checkExportedPptx,
+      exportId: args.exportId,
+      ...(options?.persistVerification !== undefined ? { persistVerification: options.persistVerification } : {}),
+    });
+  }
+
   throw new DesignError('INVALID_ARGUMENT', `Unknown design tool: ${name}`);
 }
 
-export { designScenarios };
+export {
+  auditDesignSystem,
+  designScenarios,
+  extractCssCustomProperties,
+  injectTokensStylesheetLink,
+  tokensCssHrefForEntry,
+  type DesignSystemAuditInput,
+  type DesignSystemAuditResult,
+  type DesignSystemHardDiagnostic,
+  type DesignSystemHardDiagnosticCode,
+  type DesignSystemSoftWarning,
+  type DesignSystemSoftWarningItem,
+};
