@@ -1,5 +1,12 @@
 import { isDesignScenario } from './design-project.ts';
-import type { SuperAgentArtifact, SuperAgentContextTag, SuperAgentDesignModuleId, SuperAgentResourceAttachment } from './super-agent.ts';
+import {
+  resourceAttachmentKey,
+  type SuperAgentArtifact,
+  type SuperAgentContextTag,
+  type SuperAgentDesignModuleId,
+  type SuperAgentInteractionTrack,
+  type SuperAgentResourceAttachment,
+} from './super-agent.ts';
 
 export type CapabilityDomainId =
   | 'motion'
@@ -26,19 +33,14 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Motion Studio',
     description: 'Author editable HyperFrames HTML/GSAP compositions, versions, templates, and verified MP4 renders.',
     tools: [
-      'openmotion_list_templates',
-      'openmotion_get_template',
-      'openmotion_create_project',
-      'openmotion_get_project',
-      'openmotion_edit_project',
-      'openmotion_open_preview',
-      'openmotion_import_assets',
-      'openmotion_list_versions',
-      'openmotion_restore_version',
-      'openmotion_export_request',
-      'openmotion_export_cancel',
-      'openmotion_manage_project',
-      'openmotion_project_archive',
+      'opendesign_catalog',
+      'opendesign_project_read',
+      'opendesign_project_write',
+      'opendesign_file_read',
+      'opendesign_file_write',
+      'opendesign_studio_action',
+      'opendesign_job_write',
+      'opendesign_present',
     ],
     resourceKinds: ['motion-template', 'motion-project'],
     directEntry: 'motion',
@@ -48,10 +50,14 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Design Studio',
     description: 'Create responsive prototypes, mobile apps, slide decks, documents, live artifacts, and WebGL scenes.',
     tools: [
-      'openmotion_design_catalog',
-      'openmotion_design_project',
-      'openmotion_design_edit',
-      'openmotion_design_comments',
+      'opendesign_catalog',
+      'opendesign_project_read',
+      'opendesign_project_write',
+      'opendesign_file_read',
+      'opendesign_file_write',
+      'opendesign_verify',
+      'opendesign_studio_action',
+      'opendesign_present',
     ],
     resourceKinds: ['design-template', 'design-skill', 'design-project'],
     directEntry: 'design',
@@ -61,21 +67,15 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Game Studio',
     description: 'Build, validate, simulate, playtest, capture covers, and publish single-player HTML games; search community posts for ideas.',
     tools: [
-      'openmotion_game_create',
-      'openmotion_game_get',
-      'openmotion_game_read_file',
-      'openmotion_game_write_files',
-      'openmotion_game_update_meta',
-      'openmotion_game_capture_cover',
-      'openmotion_game_playtest',
-      'openmotion_game_simulate',
-      'openmotion_game_trailer',
-      'openmotion_game_validate',
-      'openmotion_game_set_status',
-      'openmotion_game_publish',
-      'openmotion_game_wechat',
-      'openmotion_game_tune',
-      'openmotion_game_community',
+      'opendesign_catalog',
+      'opendesign_project_read',
+      'opendesign_project_write',
+      'opendesign_file_read',
+      'opendesign_file_write',
+      'opendesign_verify',
+      'opendesign_studio_action',
+      'opendesign_publish',
+      'opendesign_present',
     ],
     resourceKinds: ['game-project'],
     directEntry: 'game',
@@ -85,12 +85,13 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Media Models & Generation',
     description: 'Discover configured providers and models to generate or edit images, videos, music, SFX, and speech.',
     tools: [
-      'openmotion_capability_discover',
-      'openmotion_capability_run',
-      'openmotion_job_manage',
-      'openmotion_asset_manage',
-      'openmotion_media_use',
-      'openmotion_assets_use',
+      'opendesign_discover',
+      'opendesign_capability_run',
+      'opendesign_job_read',
+      'opendesign_job_write',
+      'opendesign_asset_read',
+      'opendesign_asset_write',
+      'opendesign_present',
     ],
     resourceKinds: ['model', 'asset'],
     directEntry: 'image',
@@ -100,9 +101,9 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Brand Kits',
     description: 'Extract and reuse brand styles, palettes, typography, logos, and visual rules across every workflow.',
     tools: [
-      'openmotion_asset_manage',
-      'openmotion_assets_use',
-      'openmotion_design_catalog',
+      'opendesign_catalog',
+      'opendesign_asset_read',
+      'opendesign_asset_write',
     ],
     resourceKinds: ['brand-kit'],
     directEntry: 'brand-kit',
@@ -112,9 +113,7 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Creative & Technique Skills',
     description: 'Apply curated production, motion technique, and design Skills inside projects or external Agents.',
     tools: [
-      'openmotion_list_skills',
-      'openmotion_get_skill',
-      'openmotion_design_catalog',
+      'opendesign_catalog',
     ],
     resourceKinds: ['skill', 'design-skill'],
     directEntry: 'skills',
@@ -124,7 +123,11 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Multi-Step Workflows',
     description: 'Orchestrate end-to-end campaign and role workflows with shared Asset Pools and step-bound iterations.',
     tools: [
-      'openmotion_assets_use',
+      'opendesign_catalog',
+      'opendesign_capability_run',
+      'opendesign_job_read',
+      'opendesign_asset_read',
+      'opendesign_asset_write',
     ],
     resourceKinds: ['workflow'],
     directEntry: 'scenarios',
@@ -134,8 +137,10 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = [
     title: 'Workspace Assets & Captions',
     description: 'Manage reusable media versions, references, speech transcription, and synced project captions.',
     tools: [
-      'openmotion_assets_use',
-      'openmotion_import_assets',
+      'opendesign_asset_read',
+      'opendesign_asset_write',
+      'opendesign_file_write',
+      'opendesign_studio_action',
     ],
     resourceKinds: ['asset'],
     directEntry: 'assets',
@@ -167,6 +172,7 @@ export type CapabilityResourceRef =
       title: string;
       subtitle?: string;
       tags?: string[];
+      studio?: 'game' | 'motion' | 'design';
     }
   | {
       kind: 'design-skill';
@@ -234,6 +240,11 @@ export type CapabilityResourceRef =
       attachments?: SuperAgentResourceAttachment[];
     };
 
+export type SuperAgentMotionHandoffOptions = {
+  aspect?: '16:9' | '9:16' | '1:1' | '4:5';
+  duration?: '5s' | '10s' | '15s' | '20s' | '30s';
+};
+
 export type SuperAgentHandoffPayload = {
   prompt: string;
   /** Optional Skill/workflow execution context passed to the Agent behind the scenes without cluttering the user's visible message. */
@@ -244,13 +255,21 @@ export type SuperAgentHandoffPayload = {
   initialArtifact?: Partial<SuperAgentArtifact>;
   mode?: 'game' | 'design' | 'website' | 'motion' | 'deck' | 'image' | 'media' | 'audio';
   designModule?: SuperAgentDesignModuleId;
+  motionOptions?: SuperAgentMotionHandoffOptions;
   title?: string;
   autoSend?: boolean;
+  /** Caller-owned idempotency key for deduplicating new-chat sends and manual retries. */
+  requestId?: string;
+  /** Submit a new game brief through the Game Studio composer, reusing this key after sign-in. */
+  gameBriefRequestId?: string;
   newChat?: boolean;
   /** Auto-send only while this existing conversation is open. */
   existingChatId?: string;
   /** Route to `existingChatId` when another view is showing, instead of dropping the handoff. */
   openExistingChat?: boolean;
+  /** Optional session/turn dual-track binding for this handoff (templates/resources/quick-starts lock to 'direct'). */
+  interactionTrack?: SuperAgentInteractionTrack;
+  supportsChoiceCard?: boolean;
 };
 
 export function capabilityRefToAttachment(ref: CapabilityResourceRef): SuperAgentResourceAttachment | null {
@@ -350,48 +369,55 @@ export function buildResourceMcpPrompt(
   switch (ref.kind) {
     case 'motion-template': {
       const actionLine = ref.workflow === 'template'
-        ? `1. Inspect template "${ref.id}" with openmotion_get_template(templateId="${ref.id}") and create an editable project with openmotion_create_project(projectType="template", templateId="${ref.id}").`
-        : `1. Inspect template "${ref.id}" with openmotion_get_template(templateId="${ref.id}") and follow its workflowGuide (use openmotion_create_project + openmotion_edit_project).`;
+        ? `1. Inspect template "${ref.id}" with opendesign_catalog(kind="templates", action="get", studio="motion", id="${ref.id}") and create an editable project with opendesign_project_write(action="create", studio="motion", params={projectType:"template", templateId:"${ref.id}"}).`
+        : `1. Inspect template "${ref.id}" with opendesign_catalog(kind="templates", action="get", studio="motion", id="${ref.id}") and follow its workflowGuide (use opendesign_project_write + opendesign_file_write with studio="motion").`;
       return [
-        `Use OpenMotion MCP tools to create a Motion Studio project based on template "${ref.title}" (${ref.id}).`,
+        `Use OpenDesign MCP tools to create a Motion Studio project based on template "${ref.title}" (${ref.id}).`,
         actionLine,
-        '2. Edit the HyperFrames HTML/CSS/GSAP composition with openmotion_edit_project and verify with openmotion_open_preview.',
+        '2. Edit the HyperFrames HTML/CSS/GSAP composition with opendesign_file_write(action="write", studio="motion", ...) and verify with opendesign_present(target="artifact", studio="motion", ...).',
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
     }
     case 'design-template':
       return [
-        `Use OpenMotion MCP tools to create a Design Studio project from template "${ref.title}" (${ref.id}).`,
-        `1. Inspect scenario/template with openmotion_design_catalog(action="get_template", id="${ref.id}").`,
-        `2. Create with openmotion_design_project(action="create", scenario="${ref.scenario || 'prototype'}", templateId="${ref.id}") and author complete HTML/CSS/JS via openmotion_design_edit(action="write").`,
-        '3. Present the updated design with openmotion_design_project(action="open").',
+        `Use OpenDesign MCP tools to create a Design Studio project from template "${ref.title}" (${ref.id}).`,
+        `1. Inspect scenario/template with opendesign_catalog(kind="templates", action="get", studio="design", id="${ref.id}").`,
+        `2. Create with opendesign_project_write(action="create", studio="design", params={scenario:"${ref.scenario || 'prototype'}", templateId:"${ref.id}"}) and author complete HTML/CSS/JS via opendesign_file_write(action="write", studio="design", ...).`,
+        '3. Present the updated design with opendesign_present(target="artifact", studio="design", ...).',
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
-    case 'skill':
+    case 'skill': {
+      const skillStudio = skillCatalogStudio(ref);
+      const createLine = skillStudio === 'design'
+        ? `2. Create a design project with opendesign_project_write(action="create", studio="design", params={scenario:"prototype"}) and apply the skill via opendesign_file_write(action="write", studio="design", ...).`
+        : skillStudio === 'game'
+          ? '2. Build or update the game with opendesign_project_write(action="create", studio="game", ...) and opendesign_file_write(action="write", studio="game", ...).'
+          : '2. Create a native project with opendesign_project_write(action="create", studio="motion", params={projectType:"natural_language"}) and build it via opendesign_file_write(action="write", studio="motion", ...).';
       return [
-        `Use OpenMotion MCP tools to apply Creative Skill "${ref.title}" (${ref.id}).`,
-        `1. Call openmotion_get_skill(skillId="${ref.id}") and read its instructions carefully.`,
-        '2. Create a native project with openmotion_create_project(projectType="natural_language") and build it via openmotion_edit_project.',
+        `Use OpenDesign MCP tools to apply Creative Skill "${ref.title}" (${ref.id}).`,
+        `1. Call opendesign_catalog(kind="skills", action="get", studio="${skillStudio}", id="${ref.id}") and read its instructions carefully.`,
+        createLine,
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
+    }
     case 'design-skill':
       return [
-        `Use OpenMotion MCP tools to apply Design Skill "${ref.title}" (${ref.id}).`,
-        `1. Read the skill with openmotion_design_catalog(action="get_skill", id="${ref.id}").`,
-        `2. Create a design project with openmotion_design_project(action="create", scenario="${ref.scenario || 'prototype'}") and apply the skill via openmotion_design_edit(action="write").`,
+        `Use OpenDesign MCP tools to apply Design Skill "${ref.title}" (${ref.id}).`,
+        `1. Read the skill with opendesign_catalog(kind="skills", action="get", studio="design", id="${ref.id}").`,
+        `2. Create a design project with opendesign_project_write(action="create", studio="design", params={scenario:"${ref.scenario || 'prototype'}"}) and apply the skill via opendesign_file_write(action="write", studio="design", ...).`,
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
     case 'brand-kit': {
       const kitId = ref.catalog && !ref.id.startsWith('catalog:') ? `catalog:${ref.id}` : ref.id;
       return [
-        `Use OpenMotion MCP tools to style a project using Brand Kit "${ref.title}" (${kitId}).`,
+        `Use OpenDesign MCP tools to style a project using Brand Kit "${ref.title}" (${kitId}).`,
         kitId.startsWith('catalog:')
-          ? `1. Read design system tokens with openmotion_design_catalog(action="get_design_system", id="${kitId.slice('catalog:'.length)}").`
-          : `1. Read Brand Kit tokens and rules with openmotion_assets_use(action="brand_kit", brandKit={command:"get", id:"${kitId}"}).`,
+          ? `1. Read design system tokens with opendesign_catalog(kind="design_systems", action="get", studio="design", id="${kitId.slice('catalog:'.length)}").`
+          : `1. Read Brand Kit tokens and rules with opendesign_asset_read(action="brand_kit_get", kitId="${kitId}").`,
         '2. Apply the palette, typography, and layout rules consistently across the project.',
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
@@ -399,46 +425,44 @@ export function buildResourceMcpPrompt(
     }
     case 'asset':
       return [
-        `Use OpenMotion MCP tools to reuse or iterate on Workspace Asset "${ref.title}" (assetId="${ref.id}", versionId="${ref.versionId}").`,
-        `1. Inspect asset metadata/contents with openmotion_assets_use(action="read", assetId="${ref.id}", versionId="${ref.versionId}").`,
+        `Use OpenDesign MCP tools to reuse or iterate on Workspace Asset "${ref.title}" (assetId="${ref.id}", versionId="${ref.versionId}").`,
+        `1. Inspect asset metadata/contents with opendesign_asset_read(action="get", assetId="${ref.id}", versionId="${ref.versionId}").`,
         ref.modality === 'image'
-          ? `2. Either adopt into a composition (openmotion_assets_use(action="import_to_project")) or generate a new version referencing it via openmotion_assets_use(action="generate", modality="image", referenceAssets=[{assetId:"${ref.id}", versionId:"${ref.versionId}"}]).`
-          : `2. Adopt this ${ref.modality} asset into a Motion project via openmotion_assets_use(action="import_to_project", assetId="${ref.id}", versionId="${ref.versionId}") or attach it to a video/audio generation.`,
+          ? `2. Either adopt into a composition (opendesign_file_write(action="import_asset", ...)) or generate a new version referencing it via opendesign_capability_run(modality="image", references=[{assetId:"${ref.id}", versionId:"${ref.versionId}"}]).`
+          : `2. Adopt this ${ref.modality} asset into a project via opendesign_file_write(action="import_asset", assetId="${ref.id}", versionId="${ref.versionId}") or attach it to a video/audio generation.`,
         customPrompt ? `Brief: ${customPrompt}` : ref.prompt ? `Original prompt: ${ref.prompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
     case 'model':
       return [
-        `Use OpenMotion MCP tools to run media model "${ref.title}" (gateway key: "${ref.id}", modality: "${ref.modality}").`,
-        `1. Inspect provider availability and schema via openmotion_media_use(action="inspect") and openmotion_media_use(action="models", modality="${ref.modality}", query="${ref.modelId}").`,
-        `2. Queue generation with openmotion_assets_use(action="generate", modality="${ref.modality}", model="${ref.id}", prompt=..., requestId=...), poll action="status", then inspect with action="read".`,
+        `Use OpenDesign MCP tools to run media model "${ref.title}" (gateway key: "${ref.id}", modality: "${ref.modality}").`,
+        `1. Inspect provider availability and schema via opendesign_discover(target="providers", modality="${ref.modality}") and opendesign_discover(target="models", modality="${ref.modality}", query="${ref.modelId}").`,
+        `2. Queue generation with opendesign_capability_run(modality="${ref.modality}", model="${ref.id}", prompt=..., requestId=...), await completion with opendesign_job_read(action="wait_all", jobIds=[...]), then inspect with opendesign_asset_read(action="get", ...).`,
         customPrompt ? `Prompt: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
     case 'workflow':
       return [
-        `Use OpenMotion MCP tools to run Workflow "${ref.title}" (${ref.id}${ref.runId ? `, runId="${ref.runId}"` : ''}${ref.stepId ? `, stepId="${ref.stepId}"` : ''}).`,
-        ref.runId
-          ? `1. Inspect the workflow run with openmotion_assets_use(action="scenario", scenario={command:"get", runId:"${ref.runId}"}) and record step iterations via openmotion_assets_use(action="scenario", scenario={command:"add_iteration", runId:"${ref.runId}", stepId:"${ref.stepId || 'brief'}", ...}).`
-          : `1. Start a workflow run with openmotion_assets_use(action="scenario", scenario={command:"create", scenarioId:"${ref.id}"}).`,
-        '2. Generate missing media assets with openmotion_assets_use(action="generate") and sync or adopt completed outputs into the workflow Asset Pool.',
+        `Use OpenDesign MCP tools to run Workflow "${ref.title}" (${ref.id}${ref.runId ? `, runId="${ref.runId}"` : ''}${ref.stepId ? `, stepId="${ref.stepId}"` : ''}).`,
+        '1. Discover available media capabilities and models via opendesign_discover(target="capabilities", action="list") and read any required workflow guide via opendesign_catalog(kind="workflows", action="get", ...).',
+        '2. Generate missing media assets with opendesign_capability_run, await completion with opendesign_job_read(action="wait_all", jobIds=[...]), and reuse completed outputs via opendesign_asset_read.',
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
     case 'game-project':
       return [
-        `Use OpenMotion MCP tools to inspect or extend Game Studio project "${ref.title}" (${ref.id}).`,
-        `1. Read openmotion://workflow/game/start, inspect files with openmotion_game_get(id="${ref.id}"), and read code via openmotion_game_read_file(id="${ref.id}", path=...).`,
-        `2. Optionally generate sprites, backgrounds, or sound via openmotion_assets_use(action="generate") and reference them with /motion-api/assets/<assetId>/versions/<versionId>/media.`,
-        `3. Write updates via openmotion_game_write_files(id="${ref.id}"), validate via openmotion_game_validate(id="${ref.id}"), and present the playable game via openmotion_present_artifact(kind="game-project", projectId="${ref.id}").`,
+        `Use OpenDesign MCP tools to inspect or extend Game Studio project "${ref.title}" (${ref.id}).`,
+        `1. Read opendesign://workflow/game/start, inspect files with opendesign_project_read(action="get", studio="game", projectId="${ref.id}"), and read code via opendesign_file_read(studio="game", projectId="${ref.id}", path=...).`,
+        `2. Optionally generate sprites, backgrounds, or sound via opendesign_capability_run and reference them with /motion-api/assets/<assetId>/versions/<versionId>/media.`,
+        `3. Write updates via opendesign_file_write(action="write", studio="game", projectId="${ref.id}", files=[...]), validate via opendesign_verify(studio="game", projectId="${ref.id}", verifier="validate"), and present the playable game via opendesign_present(target="artifact", studio="game", projectId="${ref.id}").`,
         customPrompt ? `Brief: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
     case 'scene-prompt':
       return [
-        `Use OpenMotion MCP tools for ${ref.modality} scene "${ref.title}" (${ref.sceneId}).`,
-        `1. Check available models with openmotion_media_use(action="models", modality="${ref.modality}").`,
-        `2. Generate an asset with openmotion_assets_use(action="generate", modality="${ref.modality}"${ref.modelId ? `, model="${ref.modelId}"` : ''}, prompt=...), poll status, and inspect with action="read".`,
+        `Use OpenDesign MCP tools for ${ref.modality} scene "${ref.title}" (${ref.sceneId}).`,
+        `1. Check available models with opendesign_discover(target="models", modality="${ref.modality}").`,
+        `2. Generate an asset with opendesign_capability_run(modality="${ref.modality}"${ref.modelId ? `, model="${ref.modelId}"` : ''}, prompt=...), await status with opendesign_job_read, and inspect with opendesign_asset_read.`,
         customPrompt ? `Prompt: ${customPrompt}` : null,
         localeLine || null,
       ].filter(Boolean).join('\n');
@@ -457,6 +481,31 @@ function defaultDesignModuleForRef(ref: CapabilityResourceRef): SuperAgentDesign
   }
 }
 
+function inferSkillMode(ref: Extract<CapabilityResourceRef, { kind: 'skill' }>): SuperAgentHandoffPayload['mode'] {
+  if (ref.studio) return ref.studio;
+  const id = ref.id.trim().toLowerCase();
+  if (/^(?:openmotion-game|opengame-)/.test(id) || /(?:^|[-_])game(?:$|[-_])/.test(id)) return 'game';
+  if (id === 'motionmaxxing' || /^openmotion-motion/.test(id)) return 'motion';
+  const tags = (ref.tags ?? []).map(tag => tag.trim().toLowerCase());
+  if (tags.some(tag => tag === 'game' || tag === 'game studio')) return 'game';
+  if (tags.some(tag => tag === 'motion techniques' || tag === 'motion' || tag === 'motion studio')) return 'motion';
+  return undefined;
+}
+
+function skillCatalogStudio(ref: Extract<CapabilityResourceRef, { kind: 'skill' }>): 'game' | 'motion' | 'design' {
+  if (ref.studio) return ref.studio;
+  const inferred = inferSkillMode(ref);
+  return inferred === 'game' || inferred === 'design' ? inferred : 'motion';
+}
+
+function inferWorkflowMode(ref: Extract<CapabilityResourceRef, { kind: 'workflow' }>): SuperAgentHandoffPayload['mode'] {
+  const id = ref.id.trim().toLowerCase();
+  if (id.startsWith('motion-')) return 'motion';
+  if (id.startsWith('design-')) return 'design';
+  if (id.startsWith('game-')) return 'game';
+  return undefined;
+}
+
 function defaultModeForRef(ref: CapabilityResourceRef): SuperAgentHandoffPayload['mode'] {
   switch (ref.kind) {
     case 'design-template':
@@ -464,43 +513,53 @@ function defaultModeForRef(ref: CapabilityResourceRef): SuperAgentHandoffPayload
     case 'brand-kit':
       return 'design';
     case 'motion-template':
-    case 'skill':
       return 'motion';
+    case 'skill':
+      return inferSkillMode(ref);
     case 'game-project':
       return 'game';
     case 'asset':
     case 'model':
     case 'scene-prompt':
-      return ref.modality === '3d' ? 'game' : ref.modality === 'audio' ? 'audio' : ref.modality === 'video' ? 'media' : 'image';
+      return ref.modality === '3d' ? undefined : ref.modality === 'audio' ? 'audio' : ref.modality === 'video' ? 'media' : 'image';
     case 'workflow':
-      return 'motion';
+      return inferWorkflowMode(ref);
   }
 }
 
 function buildCompactResourceDirective(ref: CapabilityResourceRef): string {
   switch (ref.kind) {
     case 'motion-template':
-      return `Use Motion Studio template "${ref.title}" (id="${ref.id}"). Read workflow "${ref.workflow || 'template'}" if needed, build an editable Motion project inspired by this template, and present it with openmotion_present_artifact(kind="motion-project").`;
+      return `Use Motion Studio template "${ref.title}" (id="${ref.id}"). Read workflow "${ref.workflow || 'template'}" if needed, build an editable Motion project inspired by this template, and present it with opendesign_present(target="artifact", studio="motion", ...).`;
     case 'design-template':
-      return `Use Design Studio template "${ref.title}" (id="${ref.id}", scenario="${ref.scenario || 'prototype'}"). Inspect via openmotion_design_catalog, build a clean HTML project, and open it in the Artifact Viewer.`;
-    case 'skill':
-      return `Apply OpenMotion library Skill "${ref.title}" (id="${ref.id}") via openmotion_get_skill and present the completed deliverable in the Artifact Viewer.`;
+      return `Use Design Studio template "${ref.title}" (id="${ref.id}", scenario="${ref.scenario || 'prototype'}"). Create the design project from it with opendesign_project_write(action="create", studio="design", requestId=<a new ID>, title, scenario="${ref.scenario || 'prototype'}", templateId="${ref.id}"), edit the project's files, and present the finished design project.`;
+    case 'skill': {
+      const skillStudio = skillCatalogStudio(ref);
+      return `Apply OpenDesign library Skill "${ref.title}" (id="${ref.id}") via opendesign_catalog(kind="skills", action="get", studio="${skillStudio}", id="${ref.id}") and present the completed deliverable in the Artifact Viewer.`;
+    }
     case 'design-skill':
-      return `Apply Design Studio Skill "${ref.title}" (id="${ref.id}"${ref.scenario ? `, scenario="${ref.scenario}"` : ''}) via openmotion_design_catalog and present the completed deliverable in the Artifact Viewer.`;
+      return `Apply Design Studio Skill "${ref.title}" (id="${ref.id}"${ref.scenario ? `, scenario="${ref.scenario}"` : ''}): read it via opendesign_catalog(kind="skills", action="get", studio="design", id="${ref.id}") first, then create the design project with opendesign_project_write(action="create", studio="design", requestId=<a new ID>, title${ref.scenario ? `, scenario="${ref.scenario}"` : ''}), edit the project's files, and present the finished design project.`;
     case 'brand-kit': {
       const kitId = ref.catalog && !ref.id.startsWith('catalog:') ? `catalog:${ref.id}` : ref.id;
-      return `Apply Brand Kit "${ref.title}" (id="${kitId}") colors, typography, and motion style via openmotion_assets_use(action="brand_kit") or openmotion_design_catalog and present the deliverable in the Artifact Viewer.`;
+      const toolHint = kitId.startsWith('catalog:')
+        ? `opendesign_catalog(kind="design_systems", action="get", studio="design", id="${kitId.slice('catalog:'.length)}")`
+        : `opendesign_asset_read(action="brand_kit_get", kitId="${kitId}")`;
+      // A catalog Brand Kit is a design system: a design project created with it starts from its tokens.
+      const designHint = kitId.startsWith('catalog:')
+        ? ` For a design project, pass designSystemId="${kitId.slice('catalog:'.length)}" to opendesign_project_write(action="create", studio="design", ...).`
+        : '';
+      return `Apply Brand Kit "${ref.title}" (id="${kitId}") colors, typography, and motion style via ${toolHint} and present the deliverable in the Artifact Viewer.${designHint}`;
     }
     case 'asset':
       return `Use workspace ${ref.modality} asset "${ref.title}" (assetId="${ref.id}", versionId="${ref.versionId}") as reference and present the result in the Artifact Viewer.`;
     case 'model':
-      return `Use configured ${ref.modality} model "${ref.title}" (model="${ref.id}") via openmotion_assets_use(action="generate") and present the generated asset in the Artifact Viewer.`;
+      return `Use configured ${ref.modality} model "${ref.title}" (model="${ref.id}") via opendesign_capability_run and present the generated asset in the Artifact Viewer.`;
     case 'workflow':
       return `Execute workflow "${ref.title}" (workflowId="${ref.id}"${ref.runId ? `, runId="${ref.runId}"` : ''}) step by step and present the deliverables in the Artifact Viewer.`;
     case 'game-project':
-      return `Use the openmotion-game Skill for game "${ref.title}" (id="${ref.id}"). Read openmotion://workflow/game/start and openmotion_game_get(id="${ref.id}"), implement/update and validate, and finish with openmotion_present_artifact(kind="game-project", projectId="${ref.id}").`;
+      return `Use the OpenDesign Game Studio workflow for game "${ref.title}" (id="${ref.id}"). Read opendesign://workflow/game/start and opendesign_project_read(action="get", studio="game", projectId="${ref.id}"), implement/update and validate via opendesign_verify, and finish with opendesign_present(target="artifact", studio="game", projectId="${ref.id}").`;
     case 'scene-prompt':
-      return `Create a ${ref.modality} asset for scene "${ref.title}" (sceneId="${ref.sceneId}"${ref.modelId ? `, model="${ref.modelId}"` : ''}) via openmotion_assets_use(action="generate") and present the result in the Artifact Viewer.`;
+      return `Create a ${ref.modality} asset for scene "${ref.title}" (sceneId="${ref.sceneId}"${ref.modelId ? `, model="${ref.modelId}"` : ''}) via opendesign_capability_run and present the result in the Artifact Viewer.`;
   }
 }
 
@@ -509,7 +568,9 @@ export function buildSuperAgentHandoff(
   options: {
     prompt?: string;
     hiddenInstructions?: string;
+    attachments?: SuperAgentResourceAttachment[];
     contextTags?: SuperAgentContextTag[];
+    motionOptions?: SuperAgentMotionHandoffOptions;
     locale?: string;
     autoSend?: boolean;
     newChat?: boolean;
@@ -522,10 +583,18 @@ export function buildSuperAgentHandoff(
   const extraAttachments = ref.kind === 'workflow' || ref.kind === 'scene-prompt'
     ? (ref.attachments ?? [])
     : [];
-  const attachments = [
+  const attachments: SuperAgentResourceAttachment[] = [];
+  const seenAttachmentKeys = new Set<string>();
+  for (const item of [
     ...(baseAttachment ? [baseAttachment] : []),
     ...extraAttachments,
-  ];
+    ...(options.attachments ?? []),
+  ]) {
+    const key = resourceAttachmentKey(item);
+    if (seenAttachmentKeys.has(key)) continue;
+    seenAttachmentKeys.add(key);
+    attachments.push(item);
+  }
 
   let prompt = custom || '';
   if (!prompt) {
@@ -590,6 +659,7 @@ export function buildSuperAgentHandoff(
   const hiddenInstructions = hiddenParts.join('\n');
 
   const designModule = defaultDesignModuleForRef(ref);
+  const mode = defaultModeForRef(ref);
 
   return {
     prompt,
@@ -597,8 +667,9 @@ export function buildSuperAgentHandoff(
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(options.contextTags?.length ? { contextTags: options.contextTags } : {}),
     ...(options.initialArtifact ? { initialArtifact: options.initialArtifact } : {}),
-    mode: defaultModeForRef(ref),
+    ...(mode ? { mode } : {}),
     ...(designModule ? { designModule } : {}),
+    ...(options.motionOptions ? { motionOptions: options.motionOptions } : {}),
     title: ref.title,
     autoSend: options.autoSend,
     ...(options.newChat !== undefined ? { newChat: options.newChat } : {}),

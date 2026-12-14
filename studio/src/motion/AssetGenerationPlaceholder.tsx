@@ -1,23 +1,18 @@
 import { Button } from 'open-design-ui/button';
 import { useEffect, useRef, useState } from 'react';
-import { assetMediaUrl } from '../../../shared/asset-library';
+import { assetThumbnailUrl } from '../../../shared/asset-library';
 import { resumableJob, type GenerationJob, type Model } from '../../../shared/gateway';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import { Tooltip } from '../components/ui/Tooltip';
 import { WorkingIndicator } from './AssetCreationVisuals';
-import { formatElapsed, modelDisplayLabel } from './generationLabels';
+import { FailureCardGateButton } from './monetization/FailureCardGateButton';
+import type { Fields } from './reporting';
+import { formatElapsed, formatJobParameterSpecs, formatJobTime, modelDisplayLabel } from './generationLabels';
+import { formatGenerationJobError } from './jobErrors';
+import { useOptionalWorkspaceChrome } from './WorkspaceChromeContext';
 
-function formatJobError(error: string | undefined, t: (key: string) => string): string | undefined {
-  if (!error) return undefined;
-  if (error.startsWith('SAVE_NOT_AVAILABLE:')) return t('The retained files are missing, changed or unreadable. Saving cannot be retried. No new generation was requested.');
-  if (error.startsWith('CODEX_IMAGE_PROXY_AUTH_REQUIRED:')) return t('The local Codex proxy requires its own authentication. In Codex settings, select the configured proxy provider and check its endpoint and credentials. Signing in again alone will not fix a missing proxy key. Your original asset is unchanged; no automatic retry was made.');
-  if (error.startsWith('CODEX_IMAGE_AUTH_REQUIRED:')) return t('The configured Codex image service rejected authorization. Check the active provider, endpoint and authentication in Codex settings; sign in again only if your account session has expired. Your original asset is unchanged; no automatic retry was made.');
-  if (error.startsWith('ASSET_MEDIA_RUNTIME_NOT_READY:')) return t('Local media components are unavailable. Prepare or repair this installation, then submit again. No model request was made; your original asset is unchanged.');
-  return t(error);
-}
-
-function useElapsedLabel(startedAt: number, active: boolean): string {
+function useElapsedMs(startedAt: number, active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!active) return;
@@ -27,7 +22,7 @@ function useElapsedLabel(startedAt: number, active: boolean): string {
     }, 1000);
     return () => window.clearInterval(id);
   }, [active, startedAt]);
-  return formatElapsed(Math.max(0, now - startedAt));
+  return Math.max(0, now - startedAt);
 }
 
 /**
@@ -40,26 +35,38 @@ export function AssetGenerationPlaceholder({
   job,
   variant = 'tile',
   active = true,
+  showTaskInfo = false,
   models,
+  pageName = 'creative_studio',
+  studioId,
   onCancel,
   onView,
   onRetrySave,
   onResume,
+  onRetryJob,
   onReusePrompt,
   onDismiss,
+  onOpenBilling,
 }: {
   job: GenerationJob;
   variant?: 'overlay' | 'tile';
   active?: boolean;
+  showTaskInfo?: boolean;
   models?: readonly Model[];
+  pageName?: NonNullable<Fields<'surface_view'>['page_name']>;
+  studioId?: string;
   onCancel: (job: GenerationJob) => void;
   onView: (job: GenerationJob) => void;
   onRetrySave?: (job: GenerationJob) => Promise<void>;
   onResume?: (job: GenerationJob) => Promise<void>;
+  onRetryJob?: (job: GenerationJob) => void | Promise<unknown>;
   onReusePrompt?: (prompt: string) => void;
   onDismiss?: (jobId: string) => void;
+  onOpenBilling?: () => void;
 }) {
   const { t } = useI18n();
+  const chrome = useOptionalWorkspaceChrome();
+  const openBilling = onOpenBilling ?? chrome?.openSubscriptionSettings ?? chrome?.openAccountSettings;
   const working = job.state === 'queued' || job.state === 'running';
   const done = job.state === 'completed';
   const saving = job.phase === 'downloading' || job.phase === 'saving';
@@ -70,15 +77,16 @@ export function AssetGenerationPlaceholder({
   const [backdropFailed, setBackdropFailed] = useState(false);
   const resuming = useRef(false);
 
-  const elapsed = useElapsedLabel(job.startedAt ?? job.createdAt, active && working);
+  const elapsedMs = useElapsedMs(job.startedAt ?? job.createdAt, active && working);
+  const elapsed = formatElapsed(elapsedMs);
 
   const reference = job.library?.references?.[0];
   const result = job.libraryAssets?.[0];
   const backdropUrl = !backdropFailed
     ? (done && result && job.modality === 'image'
-      ? assetMediaUrl(result.assetId, result.versionId)
+      ? assetThumbnailUrl(result.assetId, result.versionId, 'w320')
       : reference
-        ? assetMediaUrl(reference.assetId, reference.versionId)
+        ? assetThumbnailUrl(reference.assetId, reference.versionId, 'w320')
         : undefined)
     : undefined;
 
@@ -100,8 +108,14 @@ export function AssetGenerationPlaceholder({
                   ? t('Generation failed')
                   : t('Generation stopped');
 
-  const errorText = formatJobError(job.error, t);
+  const errorText = formatGenerationJobError(job.error, t);
   const modelName = modelDisplayLabel(models, job.model.id, job.model.label);
+  const taskTitle = job.prompt?.trim() || modelName || job.model.label;
+  const taskMeta = [
+    modelName || job.model.label,
+    ...formatJobParameterSpecs(job.parameters),
+    formatJobTime(job.createdAt),
+  ].filter(Boolean).join(' · ');
 
   const retrySave = async () => {
     if (!onRetrySave || retrying) return;
@@ -115,8 +129,16 @@ export function AssetGenerationPlaceholder({
     try { await onResume(job); } finally { resuming.current = false; setRetrying(false); }
   };
 
-  // 3-segment 2px progress bar: 0 = queued, 1 = generating, 2 = saving
-  const activeSegment = done ? 3 : saving ? 2 : job.state === 'running' ? 1 : 0;
+  // Single continuous bottom progress bar (0–100%).
+  const progressPercent = done
+    ? 100
+    : accountImage && job.download && job.download.totalBytes > 0
+      ? Math.round(78 + Math.min(1, job.download.receivedBytes / job.download.totalBytes) * 20)
+      : saving
+        ? 86
+        : job.state === 'running'
+          ? Math.round(24 + 56 * (1 - Math.exp(-elapsedMs / 35_000)))
+          : 14;
 
   const stage = (
     <div
@@ -190,6 +212,14 @@ export function AssetGenerationPlaceholder({
           )}
           {!working && !done && (
             <div className="om-placeholder-actions">
+              <FailureCardGateButton
+                job={job}
+                pageName={pageName}
+                studioId={studioId}
+                className="om-gen-action-pill"
+                onRetryJob={onRetryJob}
+                onOpenBilling={openBilling}
+              />
               {resumable && onResume && (
                 <Button variant="plain" className="om-gen-action-pill" disabled={retrying} onClick={() => void resume()}>
                   {t(accountImage ? (retrying ? 'Continuing download…' : 'Continue download') : (retrying ? 'Checking original task…' : 'Check original task'))}
@@ -214,16 +244,22 @@ export function AssetGenerationPlaceholder({
           )}
         </div>
 
+        {showTaskInfo && (
+          <div className="om-placeholder-meta">
+            <Tooltip label={taskTitle} wrap>
+              <strong className="om-placeholder-prompt">{taskTitle}</strong>
+            </Tooltip>
+            {taskMeta && <span className="om-placeholder-meta-sub">{taskMeta}</span>}
+          </div>
+        )}
+
         {(working || done) && (
-          <div className="om-placeholder-progress" role="progressbar" aria-valuemin={0} aria-valuemax={3} aria-valuenow={activeSegment} aria-label={t('Generation progress')}>
-            {[0, 1, 2].map(segment => (
-              <span
-                key={segment}
-                className="om-placeholder-segment"
-                data-complete={segment < activeSegment || undefined}
-                data-current={working && segment === activeSegment || undefined}
-              />
-            ))}
+          <div className="om-placeholder-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent} aria-label={t('Generation progress')}>
+            <span
+              className="om-placeholder-progress-bar"
+              style={{ transform: `scaleX(${progressPercent / 100})` }}
+              data-active={working || undefined}
+            />
           </div>
         )}
       </div>
