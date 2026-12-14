@@ -2,7 +2,7 @@
 
 # Core Loop Engines, Genre Modifiers, and Quality Floor
 
-Read alongside [3C contracts](game-3c-modules.md) during planning. Pick **one primary Core Loop Engine** (plus at most one complementary secondary engine) and instantiate its Target Bar and Hard Fails in `design/plan.md`.
+**Scope:** Optional deep genre mechanics & balance reference (load only for complex multi-level puzzles, strategy-combo, or economy tuning). Pick **one primary Core Loop Engine** (plus at most one complementary secondary engine) and instantiate its Target Bar and Hard Fails in your plan.
 
 ## 1. Universal Quality Floor (Every Game)
 
@@ -17,7 +17,7 @@ Read alongside [3C contracts](game-3c-modules.md) during planning. Pick **one pr
 
 ## 2. Starter Chassis & Runtime Freedom
 
-- **`arcade-2d`:** Default solo chassis (`index.html`, `logic.js`, `client.js`, `style.css`). Passing `style: "3d"` also copies vendored Three.js into `vendor/`.
+- Single-player projects start with only a blank `index.html`. Explicitly opt into built-in runtime kits via `runtimeKits` on `openmotion_game_create` (`three-3d`, `characters-cc0`, `one-hand-input`, `safe-audio`, `playable-shell`) or install them server-side post-create via `openmotion_asset_manage(action="acquire_model", projectId="<id>", id="game-kit:<kit>")`.
 - **`coop-3d`:** Existing multiplayer shooter/3D kit (`vendor/`, `characters/`, rooms).
 - **Choose the runtime that fits the game:** Keep deterministic `logic.js` + `openmotion_game_simulate` for rule/score/puzzle/card/turn-based and light arcade games. For high-entity-density 3D worlds, vehicle physics, voxel sandboxes or narrative experiences where single-file VM JSON serialization would distort the architecture, write clean modular local ESM (`src/*.js`) and verify via `validate` (ESM import graph) + `openmotion_game_playtest` (`runSelfTests()` + multi-point screenshots) — never bolt on a fake `logic.js` stub.
 
@@ -66,4 +66,4 @@ Read alongside [3C contracts](game-3c-modules.md) during planning. Pick **one pr
 - **Horror / escape:** Chained spatial clues, readable light/dark contrast, telegraphed threat cues, touch-reachable interactions.
 - **Visual novel (`story`):** Consistent character/scene illustration, tap-to-complete / tap-to-advance dialogue box, ≥ 3 stateful choices, ≥ 2 endings, backlog, readable `390×844` layout.
 - **Co-op survival (existing multiplayer):** Distinct enemy roles, Boss telegraph, ally revive ring, `?room=` auto-join verified via `playtest`.
-- **Playable Ad:** Follows [game-playable-ad.md](game-playable-ad.md) overrides.
+- **Playable Ad:** Follows the playable-ad format overrides routed from `section="start"`.

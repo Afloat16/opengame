@@ -6,11 +6,12 @@ import { readFileSync } from 'node:fs';
 import { WorkspaceStore } from './workspace.ts';
 import { ensureEditor, editorRequest, readEditor, sharedEditorEnabled } from './editor-runtime.ts';
 import { supportsPhase1Tool } from './shared/phase1-tools.ts';
-import { withProcessLock } from './shared/process-lock.ts';
+import { RuntimeEnv, runtimeEnv } from './shared/runtime-env.ts';
+import { isProcessLockHeld, waitForProcessLockRelease, withProcessLock } from './shared/process-lock.ts';
 
 const pluginRoot = fileURLToPath(new URL('./', import.meta.url));
 export const VERSION: string = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
-export type Health = { service: string; protocol: number; version: string; dataDirectory: string; ffmpeg: boolean; ready: boolean; editorReady?: boolean; studioUrl?: string; hyperframesCli?: string; authoringGuide?: string; mcp?: { protocol: number; tools: string[] } };
+export type Health = { service: string; protocol: number; version: string; dataDirectory: string; ffmpeg: boolean; ready: boolean; editorReady?: boolean; studioUrl?: string; hyperframesCli?: string; authoringGuide?: string; mcp?: { protocol: number; tools: string[]; webPublishApproval?: number } };
 export type Probe = { kind: 'free' | 'busy'; health?: never } | { kind: 'motion'; health: Health };
 export type Started = { pid?: number; alive: () => boolean; error: () => string; stop: () => void };
 export type PreviewRuntime = {
@@ -44,7 +45,7 @@ async function launch(port: number, directory: string, log: string, background =
   try {
     child = spawn(process.execPath, ['--experimental-strip-types', path.join(pluginRoot, 'server.ts')], {
       cwd: pluginRoot, detached: true, stdio: ['ignore', file.fd, file.fd],
-      env: { ...process.env, PORT: String(port), MOTION_DATA_DIR: directory, MOTION_HEADLESS: background ? '1' : '0' },
+      env: { ...process.env, ...RuntimeEnv.childEnv({ port, dataDir: directory, headless: background ? '1' : '0' }) },
     });
     child.on('error', error => { message = error.message; closed = true; });
     child.on('exit', () => { closed = true; });
@@ -57,7 +58,7 @@ async function launch(port: number, directory: string, log: string, background =
 const runtime: PreviewRuntime = { probe, launch, wait: () => new Promise(resolve => setTimeout(resolve, 150)), attempts: 2000 };
 
 function initialPort() {
-  const value = Number(process.env.PORT || 4173);
+  const value = Number(runtimeEnv.raw('port') || 4173);
   if (!Number.isInteger(value) || value < 1024 || value > 65526) throw new Error('PORT 必须在 1024–65526 之间');
   return value;
 }
@@ -89,7 +90,11 @@ export async function ensureService(store = new WorkspaceStore(), environment: P
   return openPreview(store, environment, { editor: false, mcpTool });
 }
 
-export async function openPreview(store = new WorkspaceStore(), environment: PreviewRuntime = runtime, options: { editor: boolean; mcpTool?: string } = { editor: true }) {
+export async function openPreview(
+  store = new WorkspaceStore(),
+  environment: PreviewRuntime = runtime,
+  options: { editor: boolean; mcpTool?: string; updateLockWaitMs?: number } = { editor: true },
+) {
   let existingLegacy = false;
   if (sharedEditorEnabled && environment === runtime && !await readEditor(store.directory)) {
     const port = await registeredPort(store);
@@ -144,6 +149,25 @@ export async function openPreview(store = new WorkspaceStore(), environment: Pre
       if (result.kind === 'free' && available === null) available = port;
     }
     if (available === null) throw new Error('本地预览端口均已占用；未停止或替换任何已有服务。');
+    // Avoid launching a fresh backend in the middle of an active source update
+    // (which may be replacing node_modules or rebuilding studio/build). If an update
+    // was in progress, re-probe once after it releases the lock in case it relaunched.
+    const updateLockPath = path.join(store.directory, '.source-update.lock');
+    if (await isProcessLockHeld(updateLockPath).catch(() => false)) {
+      const released = await waitForProcessLockRelease(updateLockPath, {
+        maxWaitMs: options.updateLockWaitMs ?? 240_000,
+      }).catch(() => false);
+      if (!released) {
+        throw Object.assign(
+          new Error('A local source update is currently updating dependencies or rebuilding Studio; wait for it to finish and retry.'),
+          { code: 'SOURCE_UPDATE_IN_PROGRESS', retrySafe: true },
+        );
+      }
+      for (const port of candidates) {
+        const result = await environment.probe(port);
+        if (matches(result)) return await ready(port, (result as { health: Health }).health, true);
+      }
+    }
     const log = path.join(store.directory, 'preview.log');
     const child = await environment.launch(available, store.directory, log, !options.editor);
     try {
@@ -162,6 +186,9 @@ export async function openPreview(store = new WorkspaceStore(), environment: Pre
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { console.log(JSON.stringify(await openPreview(), null, 2)); }
+  try {
+    const headless = runtimeEnv.get('headless') === '1' || process.argv.includes('--headless');
+    console.log(JSON.stringify(await openPreview(undefined, undefined, { editor: !headless }), null, 2));
+  }
   catch (error) { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; }
 }
