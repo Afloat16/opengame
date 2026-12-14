@@ -1,5 +1,7 @@
 {
   "zh-CN": {
+    "Follow (game community)": "关注",
+    "Unfollow (game community)": "取消关注",
     "Community (game community)": "社区",
     "All regions (game community)": "全部地区",
     "Region (game community)": "地区",
@@ -12,6 +14,7 @@
     "Trending now": "现在什么最火",
     "First-hand post": "作者原帖",
     "Nothing matches these filters yet.": "这些筛选条件下还没有内容。",
+    "This post is no longer in the feed.": "这条帖子已不在当前列表中。",
     "Self-reported": "作者自述",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "{date} 在原帖读到的数字",
@@ -71,6 +74,8 @@
     "Add a reaction": "添加表情"
   },
   "ja": {
+    "Follow (game community)": "フォロー",
+    "Unfollow (game community)": "フォロー解除",
     "Community (game community)": "コミュニティ",
     "All regions (game community)": "すべての地域",
     "Region (game community)": "地域",
@@ -83,6 +88,7 @@
     "Trending now": "いまのトレンド",
     "First-hand post": "本人の投稿",
     "Nothing matches these filters yet.": "この条件に一致する項目はまだありません。",
+    "This post is no longer in the feed.": "この投稿はフィードに表示されなくなりました。",
     "Self-reported": "本人申告",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "{date} に元の投稿で確認",
@@ -142,6 +148,8 @@
     "Add a reaction": "リアクションを追加"
   },
   "ko": {
+    "Follow (game community)": "팔로우",
+    "Unfollow (game community)": "팔로우 취소",
     "Community (game community)": "커뮤니티",
     "All regions (game community)": "모든 지역",
     "Region (game community)": "지역",
@@ -154,6 +162,7 @@
     "Trending now": "지금 뜨는 것",
     "First-hand post": "당사자 게시물",
     "Nothing matches these filters yet.": "이 필터에 맞는 항목이 아직 없습니다.",
+    "This post is no longer in the feed.": "이 게시물은 더 이상 피드에 없습니다.",
     "Self-reported": "본인 주장",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "{date}에 원문에서 확인",
@@ -213,6 +222,8 @@
     "Add a reaction": "반응 추가"
   },
   "de": {
+    "Follow (game community)": "Folgen",
+    "Unfollow (game community)": "Nicht mehr folgen",
     "Community (game community)": "Community",
     "All regions (game community)": "Alle Regionen",
     "Region (game community)": "Region",
@@ -225,6 +236,7 @@
     "Trending now": "Gerade im Trend",
     "First-hand post": "Beitrag aus erster Hand",
     "Nothing matches these filters yet.": "Zu diesen Filtern gibt es noch nichts.",
+    "This post is no longer in the feed.": "Dieser Beitrag ist nicht mehr im Feed.",
     "Self-reported": "Eigene Angabe",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "Am {date} im Original abgelesen",
@@ -284,6 +296,8 @@
     "Add a reaction": "Reaktion hinzufügen"
   },
   "fr": {
+    "Follow (game community)": "Suivre",
+    "Unfollow (game community)": "Ne plus suivre",
     "Community (game community)": "Communauté",
     "All regions (game community)": "Toutes les régions",
     "Region (game community)": "Région",
@@ -296,6 +310,7 @@
     "Trending now": "Tendances du moment",
     "First-hand post": "Publication de l’auteur",
     "Nothing matches these filters yet.": "Rien ne correspond encore à ces filtres.",
+    "This post is no longer in the feed.": "Cette publication n'est plus dans le fil.",
     "Self-reported": "Déclaré par l’auteur",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "Relevé sur l’original le {date}",
@@ -355,6 +370,8 @@
     "Add a reaction": "Ajouter une réaction"
   },
   "ru": {
+    "Follow (game community)": "Подписаться",
+    "Unfollow (game community)": "Отписаться",
     "Community (game community)": "Сообщество",
     "All regions (game community)": "Все регионы",
     "Region (game community)": "Регион",
@@ -367,6 +384,7 @@
     "Trending now": "Сейчас в тренде",
     "First-hand post": "Пост автора",
     "Nothing matches these filters yet.": "По этим фильтрам пока ничего нет.",
+    "This post is no longer in the feed.": "Эта публикация больше не отображается в ленте.",
     "Self-reported": "Со слов автора",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "По данным оригинала на {date}",
@@ -426,6 +444,8 @@
     "Add a reaction": "Добавить реакцию"
   },
   "es": {
+    "Follow (game community)": "Seguir",
+    "Unfollow (game community)": "Dejar de seguir",
     "Community (game community)": "Comunidad",
     "All regions (game community)": "Todas las regiones",
     "Region (game community)": "Región",
@@ -438,6 +458,7 @@
     "Trending now": "Tendencias actuales",
     "First-hand post": "Publicación del autor",
     "Nothing matches these filters yet.": "Aún no hay nada que coincida con estos filtros.",
+    "This post is no longer in the feed.": "Esta publicación ya no está en el feed.",
     "Self-reported": "Declarado por el autor",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "Leído en el original el {date}",
@@ -497,6 +518,8 @@
     "Add a reaction": "Añadir reacción"
   },
   "pt-BR": {
+    "Follow (game community)": "Seguir",
+    "Unfollow (game community)": "Deixar de seguir",
     "Community (game community)": "Comunidade",
     "All regions (game community)": "Todas as regiões",
     "Region (game community)": "Região",
@@ -509,6 +532,7 @@
     "Trending now": "Em alta agora",
     "First-hand post": "Publicação do autor",
     "Nothing matches these filters yet.": "Ainda não há nada com esses filtros.",
+    "This post is no longer in the feed.": "Esta publicação não está mais no feed.",
     "Self-reported": "Declarado pelo autor",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "Lido no original em {date}",
@@ -568,6 +592,8 @@
     "Add a reaction": "Adicionar reação"
   },
   "it": {
+    "Follow (game community)": "Segui",
+    "Unfollow (game community)": "Smetti di seguire",
     "Community (game community)": "Community",
     "All regions (game community)": "Tutte le regioni",
     "Region (game community)": "Regione",
@@ -580,6 +606,7 @@
     "Trending now": "Di tendenza ora",
     "First-hand post": "Post dell’autore",
     "Nothing matches these filters yet.": "Nessun risultato per questi filtri.",
+    "This post is no longer in the feed.": "Questo post non è più nel feed.",
     "Self-reported": "Dichiarato dall’autore",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "Letto sull’originale il {date}",
@@ -639,6 +666,8 @@
     "Add a reaction": "Aggiungi reazione"
   },
   "tr": {
+    "Follow (game community)": "Takip et",
+    "Unfollow (game community)": "Takibi bırak",
     "Community (game community)": "Topluluk",
     "All regions (game community)": "Tüm bölgeler",
     "Region (game community)": "Bölge",
@@ -651,6 +680,7 @@
     "Trending now": "Şu an trend",
     "First-hand post": "İlk elden gönderi",
     "Nothing matches these filters yet.": "Bu filtrelere uyan içerik henüz yok.",
+    "This post is no longer in the feed.": "Bu gönderi artık akışta değil.",
     "Self-reported": "Kendi beyanı",
     "{kind} · {name}": "{kind} · {name}",
     "Read on the original on {date}": "{date} tarihinde özgün gönderiden okundu",
