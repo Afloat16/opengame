@@ -1,11 +1,18 @@
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { GenerationJob, Model } from '../shared/gateway.ts';
+import { videoReferenceRoles, type AssetReferenceRole } from '../shared/asset-library.ts';
+import { modelReferenceLimit, type GenerationJob, type MediaModalityLimit, type MediaModelLimits, type Model } from '../shared/gateway.ts';
 import { isSfxModel, isSpeechModel } from '../shared/audio-kind.ts';
 import { openDesignImageReferenceCap } from '../shared/opendesign-models.ts';
-import { assertOpenDesignMediaRequestParameters, resolveGenerationParameters } from '../shared/generation-options.ts';
-import { apiJson, publicProviderFetch, ProviderError, readUpstreamErrorCode, retryIdempotentSubmit, retryRead, withErrorMeta, type Fetcher } from './network.ts';
+import { assertOpenDesignMediaRequestParameters, musicWireParameters, resolveGenerationParameters } from '../shared/generation-options.ts';
+import {
+  applyAmrSpatialRowPatch,
+  getAmrSpatialFallbackLabel,
+  getAmrSpatialParameters,
+  type AmrSpatialParameter,
+} from '../shared/amr-media-contract.ts';
+import { apiJson, isPreConnectNetworkError, publicProviderFetch, ProviderError, readUpstreamErrorCode, retryIdempotentSubmit, retryRead, withErrorMeta, type Fetcher } from './network.ts';
 import { resolveRemoteTaskUpstreamCode } from '../tracking/tool-fields.ts';
 import type { ProviderAdapter, ProviderContext } from './providers.ts';
 import {
@@ -17,10 +24,29 @@ import {
 } from './reference-upload.ts';
 
 export const productionApi = 'https://amr-api.open-design.ai';
-// TODO(OPEND-5839): switch to `/api/v1/media/models?include_all=true&expand=schema` once AMR ships full schema discovery.
+// Native ADR 0005 media catalog path (OPEND-5839 `expand=schema` retired; transitional audio/spatial
+// rules live in `shared/amr-media-contract.ts` until replaced by the official multimodal SDK).
 export const OPEN_DESIGN_MEDIA_MODELS_PATH = '/api/v1/media/models?include_audio=true';
 const CLOUD_MODEL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,179}$/;
 const ACCOUNT_MODEL_ID_PATTERN = /^[\w./:-]{1,180}$/;
+
+/** Fetch the native ADR 0005 `/api/v1/media/models` catalogue. */
+export async function fetchOpenDesignMediaModels(
+  baseUrl: string,
+  bearer: string,
+  fetcher: Fetcher = publicProviderFetch,
+  options: { signal?: AbortSignal; timeoutMs?: number; maxBytes?: number } = {},
+): Promise<{ models: unknown[] }> {
+  const init: RequestInit = {
+    headers: { Authorization: `Bearer ${bearer}` },
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
+  const limits = {
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+  };
+  return apiJson(fetcher, baseUrl + OPEN_DESIGN_MEDIA_MODELS_PATH, init, limits);
+}
 
 /** Custom Cloud gateways keep their existing idempotency protocol. */
 export function mediaSubmitHeaders(baseUrl: string, jobId: string, idempotencyKey = jobId): Record<string, string> {
@@ -32,9 +58,97 @@ export function mediaSubmitHeaders(baseUrl: string, jobId: string, idempotencyKe
 
 export type ParsedOpenDesignMediaModel = Model & { enabled: boolean };
 
-const MAX_MODEL_DESCRIPTION_CHARS = 500;
+const MAX_MODEL_DESCRIPTION_CHARS = 1500;
+const MAX_MODEL_LABEL_CHARS = 120;
 const MAX_RECOMMENDED_CAPABILITIES = 16;
 const MAX_CAPABILITY_TAG_CHARS = 64;
+const SAFE_OPERATION_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/i;
+const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parsePositiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function parseMimeTypes(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = [...new Set(
+    raw
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map(entry => entry.trim().toLowerCase())
+      .filter(entry => MIME_TYPE_PATTERN.test(entry)),
+  )].slice(0, 32);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function parseModalityLimit(raw: unknown): MediaModalityLimit | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const maxFileBytes = parsePositiveInt(raw.max_file_bytes);
+  const allowedMimeTypes = parseMimeTypes(raw.allowed_mime_types);
+  if (maxFileBytes === undefined && !allowedMimeTypes) return undefined;
+  return {
+    ...(maxFileBytes !== undefined ? { max_file_bytes: maxFileBytes } : {}),
+    ...(allowedMimeTypes ? { allowed_mime_types: allowedMimeTypes } : {}),
+  };
+}
+
+export function parseMediaModelLimits(raw: unknown): MediaModelLimits | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const maxFileBytes = parsePositiveInt(raw.max_file_bytes);
+  const maxPromptLength = parsePositiveInt(raw.max_prompt_length);
+  const motionMaxPromptLength = parsePositiveInt(raw.motion_max_prompt_length);
+  const allowedMimeTypes = parseMimeTypes(raw.allowed_mime_types);
+  let byModality: Partial<Record<'image' | 'video' | 'audio', MediaModalityLimit>> | undefined;
+  if (isPlainRecord(raw.by_modality)) {
+    const collected: Partial<Record<'image' | 'video' | 'audio', MediaModalityLimit>> = {};
+    for (const key of ['image', 'video', 'audio'] as const) {
+      const parsed = parseModalityLimit(raw.by_modality[key]);
+      if (parsed) collected[key] = parsed;
+    }
+    if (Object.keys(collected).length > 0) byModality = collected;
+  }
+  if (
+    maxFileBytes === undefined
+    && maxPromptLength === undefined
+    && motionMaxPromptLength === undefined
+    && !allowedMimeTypes
+    && !byModality
+  ) {
+    return undefined;
+  }
+  return {
+    ...(maxFileBytes !== undefined ? { max_file_bytes: maxFileBytes } : {}),
+    ...(allowedMimeTypes ? { allowed_mime_types: allowedMimeTypes } : {}),
+    ...(maxPromptLength !== undefined ? { max_prompt_length: maxPromptLength } : {}),
+    ...(motionMaxPromptLength !== undefined ? { motion_max_prompt_length: motionMaxPromptLength } : {}),
+    ...(byModality ? { by_modality: byModality } : {}),
+  };
+}
+
+export function extractSpatialOperations(row: any): string[] | undefined {
+  const ops = new Set<string>();
+  const addList = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (SAFE_OPERATION_NAME_PATTERN.test(trimmed)) ops.add(trimmed);
+    }
+  };
+  addList(row?.capabilities?.operations);
+  addList(row?.operations);
+  return ops.size > 0 ? [...ops] : undefined;
+}
+
+function publishedDisplayName(row: any): string | undefined {
+  if (typeof row?.display_name === 'string' && row.display_name.trim()) {
+    return row.display_name.trim().slice(0, MAX_MODEL_LABEL_CHARS);
+  }
+  return undefined;
+}
 
 /** Parse server-published `llm_description` / `description` and `recommended_capabilities` tags from `/api/v1/media/models`. */
 function routingMetadata(row: any): { description?: string; recommendedCapabilities?: string[] } {
@@ -74,11 +188,12 @@ export function parseOpenDesignMediaCatalog(rows: unknown[], provider: 'opendesi
       && ['image', 'video', 'audio', 'audio_speech', 'audio_music', 'audio_sound_effects'].includes(row.kind))
     .map((row: any) => {
       const audioKind = openDesignAudioKind(row.kind);
+      const limits = parseMediaModelLimits(row.limits);
       return {
         id: `${provider}:${row.model}`,
         provider,
         modelId: row.model,
-        label: row.model,
+        label: publishedDisplayName(row) ?? row.model,
         modality: row.kind.startsWith('audio') ? 'audio' : row.kind,
         mode: row.kind === 'audio_music' || row.kind === 'audio_sound_effects' ? 'text-to-audio' : row.kind.startsWith('audio') ? 'text-to-speech' : 'text-to-' + row.kind,
         ...(audioKind ? { audioKind } : {}),
@@ -86,17 +201,13 @@ export function parseOpenDesignMediaCatalog(rows: unknown[], provider: 'opendesi
         source: 'live' as const,
         ...routingMetadata(row),
         ...inputImages(row, provider),
+        ...(limits ? { limits } : {}),
       };
     });
 }
 
 export async function cloudModels(baseUrl: string, key: string, fetcher: Fetcher = publicProviderFetch, signal?: AbortSignal): Promise<Model[]> {
-  const body = await apiJson(
-    fetcher,
-    baseUrl + OPEN_DESIGN_MEDIA_MODELS_PATH,
-    { headers: { Authorization: `Bearer ${key}` }, ...(signal ? { signal } : {}) },
-    { timeoutMs: 15_000 },
-  );
+  const body = await fetchOpenDesignMediaModels(baseUrl, key, fetcher, { signal, timeoutMs: 15_000 });
   if (!Array.isArray(body.models)) throw new Error('OpenDesign Cloud catalogue format changed');
   return parseOpenDesignMediaCatalog(body.models, 'opendesign')
     .filter(model => model.enabled)
@@ -107,32 +218,47 @@ export type Cloud3dModelEntry = {
   modelId: string;
   label: string;
   capabilities?: Record<string, unknown>;
+  operations?: string[];
+  limits?: MediaModelLimits;
+  parameters?: AmrSpatialParameter[];
   description?: string;
   recommendedCapabilities?: string[];
   tier?: 'flagship' | 'balanced' | 'fast';
   bestFor?: string[];
-};
-
-const SPATIAL_3D_LABELS: Record<string, string> = {
-  'tripo-3.0': 'Tripo 3D v3 (GLB + PBR + optional rig/retarget)',
-};
-const SPATIAL_WORLD_LABELS: Record<string, string> = {
-  'worldlabs-atlas': 'World Labs Atlas v2 (Scene frames, RGB-D, Splats & Mesh)',
+  defaultRank?: number;
 };
 
 function filterSpatialEntries(
   models: unknown[],
   kind: '3d_generations' | 'world_generations',
-  labels: Record<string, string>,
 ): Cloud3dModelEntry[] {
   return models
     .filter((row: any) => row?.enabled !== false && typeof row?.model === 'string' && CLOUD_MODEL_ID_PATTERN.test(row.model) && row.kind === kind)
-    .map((row: any) => ({
-      modelId: row.model,
-      label: labels[row.model] ?? row.model,
-      ...routingMetadata(row),
-      ...(row.capabilities && typeof row.capabilities === 'object' && !Array.isArray(row.capabilities) ? { capabilities: row.capabilities } : {}),
-    }));
+    .map((rawRow: any) => {
+      // Transitional AMR spatial patch: server-wins when present, missing-field fallbacks from shared/amr-media-contract.ts.
+      const row = applyAmrSpatialRowPatch(rawRow) as any;
+      const limits = parseMediaModelLimits(row.limits);
+      const operations = extractSpatialOperations(row);
+      const parameters = getAmrSpatialParameters(row.model);
+      const rawDefaultRank = typeof row.default_rank === 'number'
+        ? row.default_rank
+        : typeof row.defaultRank === 'number'
+          ? row.defaultRank
+          : undefined;
+      const defaultRank = typeof rawDefaultRank === 'number' && Number.isFinite(rawDefaultRank)
+        ? rawDefaultRank
+        : undefined;
+      return {
+        modelId: row.model,
+        label: publishedDisplayName(row) ?? getAmrSpatialFallbackLabel(row.model) ?? row.model,
+        ...routingMetadata(row),
+        ...(row.capabilities && typeof row.capabilities === 'object' && !Array.isArray(row.capabilities) ? { capabilities: row.capabilities } : {}),
+        ...(operations ? { operations } : {}),
+        ...(limits ? { limits } : {}),
+        ...(parameters?.length ? { parameters } : {}),
+        ...(defaultRank !== undefined ? { defaultRank } : {}),
+      };
+    });
 }
 
 export async function cloudSpatialCatalog(
@@ -140,12 +266,11 @@ export async function cloudSpatialCatalog(
   bearer: string,
   fetcher: Fetcher = publicProviderFetch,
 ): Promise<{ models3d: Cloud3dModelEntry[]; modelsWorld: Cloud3dModelEntry[] }> {
-  // AMR returns only image/video unless include_audio=true is passed.
-  const body = await apiJson(fetcher, baseUrl + OPEN_DESIGN_MEDIA_MODELS_PATH, { headers: { Authorization: `Bearer ${bearer}` } });
+  const body = await fetchOpenDesignMediaModels(baseUrl, bearer, fetcher);
   if (!Array.isArray(body.models)) return { models3d: [], modelsWorld: [] };
   return {
-    models3d: filterSpatialEntries(body.models, '3d_generations', SPATIAL_3D_LABELS),
-    modelsWorld: filterSpatialEntries(body.models, 'world_generations', SPATIAL_WORLD_LABELS),
+    models3d: filterSpatialEntries(body.models, '3d_generations'),
+    modelsWorld: filterSpatialEntries(body.models, 'world_generations'),
   };
 }
 
@@ -161,14 +286,19 @@ export async function cloudWorldModels(baseUrl: string, bearer: string, fetcher:
 function inputImages(row: any, provider: 'opendesign' | 'account' = 'opendesign'): Partial<Model> {
   const capabilities = row.capabilities && typeof row.capabilities === 'object' && !Array.isArray(row.capabilities) ? row.capabilities as Record<string, unknown> : undefined;
   if (!capabilities) return {};
+  if (row.kind === 'image' && capabilities.max_input_images === 0) {
+    return {
+      nativeOptions: capabilities,
+      maxInputImages: 0,
+      ...(provider === 'opendesign' || capabilities.edits === true ? { supportsImageReference: false } : {}),
+    };
+  }
   const max = Number.isInteger(capabilities.max_input_images) && (capabilities.max_input_images as number) > 0 ? capabilities.max_input_images as number : undefined;
-  // TODO(OPEND-5839): remove openDesignImageReferenceCap fallback once expand=schema guarantees max_input_images on all edit-capable image models.
   if (row.kind === 'image' && capabilities.edits === true) {
     const cap = max ?? (provider === 'opendesign' ? openDesignImageReferenceCap(row.model) ?? 1 : undefined);
     return { nativeOptions: capabilities, supportsImageReference: true, ...(cap !== undefined ? { maxInputImages: cap } : {}) };
   }
-  // Only the first-frame role is implemented; the provider maximum stays visible in nativeOptions.
-  if (row.kind === 'video' && max) return { nativeOptions: capabilities, maxInputImages: 1 };
+  if (row.kind === 'video' && max) return { nativeOptions: capabilities, maxInputImages: max };
   return { nativeOptions: capabilities, ...(provider === 'opendesign' && row.kind === 'image' && capabilities.edits === false ? { supportsImageReference: false } : {}) };
 }
 
@@ -177,6 +307,7 @@ export function buildOpenDesignMediaRequest(
   job: Pick<GenerationJob, 'modality' | 'model' | 'prompt'>,
   parameters: Record<string, unknown>,
   uploadedIds: string[],
+  referenceRoles?: readonly (AssetReferenceRole | undefined)[],
 ): { endpoint: string; payload: Record<string, unknown> } {
   const audio = job.modality === 'audio';
   const speech = audio && isSpeechModel(job.model);
@@ -195,13 +326,9 @@ export function buildOpenDesignMediaRequest(
         payload: { model: job.model.modelId, parameters: { ...audioOptions, text: job.prompt } },
       };
     }
-    const { duration, ...rest } = parameters;
-    const musicParameters = typeof duration === 'number' && Number.isFinite(duration) && duration > 0 && rest.music_length_ms === undefined
-      ? { ...rest, music_length_ms: Math.round(duration * 1000) }
-      : parameters;
     return {
       endpoint: '/audio/music',
-      payload: { model: job.model.modelId, parameters: { ...musicParameters, prompt: job.prompt } },
+      payload: { model: job.model.modelId, parameters: { ...musicWireParameters(parameters), prompt: job.prompt } },
     };
   }
   if (job.modality === 'image') {
@@ -212,7 +339,22 @@ export function buildOpenDesignMediaRequest(
       payload: { ...wireParameters, model: job.model.modelId, prompt: job.prompt, ...(uploadedIds.length ? { images: uploadedIds } : {}) },
     };
   }
-  const images = uploadedIds.length ? { images: [{ asset_id: uploadedIds[0], role: 'first_frame' }] } : {};
+  const singleVideoInputOnly = modelReferenceLimit(job.model) <= 1;
+  const images = uploadedIds.length
+    ? {
+        images: uploadedIds.map((asset_id, index) => {
+          const explicitRole = referenceRoles?.[index];
+          const role: AssetReferenceRole = singleVideoInputOnly
+            ? 'first_frame'
+            : explicitRole && videoReferenceRoles.includes(explicitRole)
+              ? explicitRole
+              : uploadedIds.length === 1
+                ? 'first_frame'
+                : 'reference';
+          return { asset_id, role };
+        }),
+      }
+    : {};
   return {
     endpoint: '/videos/tasks',
     payload: { ...parameters, model: job.model.modelId, prompt: job.prompt, ...images },
@@ -273,16 +415,44 @@ export async function uploadInputs(
       transport: {
         uploadAttempt: async (prepared, keySuffix) => {
           await ctx.progress('uploading');
-          // Do not auto-retry POST /uploads: AMR allocates a fresh asset_id on every call rather than replaying Idempotency-Key.
-          const created = await apiJson(fetcher, api + '/uploads', {
-            method: 'POST',
-            headers: { ...headers, 'Idempotency-Key': `${jobId}-upload-${index}${keySuffix}` },
-            body: JSON.stringify({ size_bytes: prepared.bytes.length, mime_type: prepared.mimeType }),
-            signal: ctx.signal,
-          });
+          // AMR allocates a fresh asset_id on every POST /uploads call rather than replaying Idempotency-Key.
+          // Only retry pre-connect network failures (where no TCP/TLS connection reached AMR) — never
+          // post-connect drops or HTTP responses.
+          const maxCreateAttempts = 3;
+          let created!: Record<string, unknown>;
+          for (let createAttempt = 1; ; createAttempt++) {
+            try {
+              if (createAttempt > 1) {
+                await ctx.progress('uploading');
+                await retryOptions?.verifyBeforeRetry?.();
+              }
+              created = await apiJson(
+                fetcher,
+                api + '/uploads',
+                {
+                  method: 'POST',
+                  headers: { ...headers, 'Idempotency-Key': `${jobId}-upload-${index}${keySuffix}` },
+                  body: JSON.stringify({ size_bytes: prepared.bytes.length, mime_type: prepared.mimeType }),
+                  signal: ctx.signal,
+                },
+                { timeoutMs: 45_000 },
+              );
+              break;
+            } catch (error) {
+              if (ctx.signal.aborted || !isPreConnectNetworkError(error) || createAttempt >= maxCreateAttempts) {
+                throw error;
+              }
+              await ctx.progress('reconnecting');
+              ctx.signal.throwIfAborted();
+              const baseDelayMs = retryOptions?.baseDelayMs ?? 2000;
+              await delay(Math.min(baseDelayMs * createAttempt, 10_000), undefined, { signal: ctx.signal });
+            }
+          }
           if (typeof created.asset_id !== 'string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(created.asset_id) || typeof created.upload_url !== 'string' || !created.upload_url.startsWith('https://')) {
             throw new Error('OpenDesign Cloud did not return an upload target');
           }
+          const createdAssetId = created.asset_id;
+          const uploadUrl = created.upload_url;
           // Presigned storage PUT is idempotent: retry transient network drops and 5xx/429, never 4xx (e.g. 413/403).
           let putAttempt = 0;
           await retryRead(
@@ -292,7 +462,7 @@ export async function uploadInputs(
                 await ctx.progress('uploading');
                 await retryOptions?.verifyBeforeRetry?.();
               }
-              const put = await fetcher(created.upload_url, {
+              const put = await fetcher(uploadUrl, {
                 method: 'PUT',
                 headers: { 'Content-Type': prepared.mimeType, 'Content-Length': String(prepared.bytes.length) },
                 body: prepared.bytes as unknown as BodyInit,
@@ -320,7 +490,7 @@ export async function uploadInputs(
                 await ctx.progress('uploading');
                 await retryOptions?.verifyBeforeRetry?.();
               }
-              return apiJson(fetcher, api + `/uploads/${created.asset_id}/commit`, {
+              return apiJson(fetcher, api + `/uploads/${createdAssetId}/commit`, {
                 method: 'POST',
                 headers: { ...headers, 'Idempotency-Key': `${jobId}-commit-${index}${keySuffix}` },
                 body: '{}',
@@ -335,7 +505,7 @@ export async function uploadInputs(
             },
           );
           if (committed.status !== 'ready') throw new Error('OpenDesign Cloud did not accept the reference image');
-          return created.asset_id;
+          return createdAssetId;
         },
       },
     });
@@ -372,7 +542,7 @@ export const opendesign: ProviderAdapter = {
         resolveOpenDesignUploadConstraints(job, parameters),
       );
       await ctx.progress('submitting');
-      const { endpoint, payload } = buildOpenDesignMediaRequest(job, parameters, inputs);
+      const { endpoint, payload } = buildOpenDesignMediaRequest(job, parameters, inputs, ctx.references?.map(item => item.role));
       // On the official AMR origin (`productionApi`), every submission enforces `Idempotency-Key`,
       // so retrying a transient network drop and waiting out HTTP 409 `request_in_progress` safely recovers
       // the original task ID without double-charging. Custom third-party origins are never auto-retried.
