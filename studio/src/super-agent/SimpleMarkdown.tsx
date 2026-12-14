@@ -1,8 +1,11 @@
-import { Fragment, useMemo, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
+import { detectGameAssetPreview } from '../../../shared/game-asset-preview';
+import { isSpaRoutePath } from '../../../shared/spa-routes';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
+import { PreviewLink } from './PreviewLink';
 
 type TableAlign = 'left' | 'center' | 'right';
 
@@ -21,6 +24,33 @@ type Block =
   | { type: 'paragraph'; text: string };
 
 const TABLE_SEPARATOR_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/;
+const CODE_FENCE_OPEN_RE = /^(\s*)(`{3,})([^`]*)$/;
+const HR_RE = /^\s*(?:[-*_]\s*){3,}$/;
+const HEADING_RE = /^(#{1,4})\s+(\S.*)$/;
+const UL_ITEM_RE = /^\s*[-*]\s+(\S.*)$/;
+const OL_ITEM_RE = /^\s*\d+\.\s+(\S.*)$/;
+
+function isHrLine(line: string): boolean {
+  return HR_RE.test(line) && !/^\s*[-*]\s+\S/.test(line);
+}
+
+function isClosingCodeFence(line: string, fenceLength: number): boolean {
+  const trimmed = line.trim();
+  return trimmed.length >= fenceLength && /^`+$/.test(trimmed);
+}
+
+function isBlockStart(lines: string[], index: number): boolean {
+  const line = lines[index];
+  return (
+    CODE_FENCE_OPEN_RE.test(line)
+    || isHrLine(line)
+    || HEADING_RE.test(line)
+    || isTableStart(lines, index)
+    || line.startsWith('>')
+    || UL_ITEM_RE.test(line)
+    || OL_ITEM_RE.test(line)
+  );
+}
 
 function splitTableRow(line: string): string[] {
   let trimmed = line.trim();
@@ -61,7 +91,7 @@ function isTableStart(lines: string[], index: number): boolean {
   return lines[index].includes('|') && TABLE_SEPARATOR_RE.test(lines[index + 1]);
 }
 
-function parseBlocks(source: string): Block[] {
+export function parseBlocks(source: string): Block[] {
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   const blocks: Block[] = [];
   let i = 0;
@@ -73,13 +103,14 @@ function parseBlocks(source: string): Block[] {
       continue;
     }
 
-    const fence = line.match(/^(\s*)```([\w-]*)\s*$/);
+    const fence = line.match(CODE_FENCE_OPEN_RE);
     if (fence) {
       const indent = fence[1] || '';
-      const lang = fence[2] || '';
+      const fenceLength = fence[2].length;
+      const lang = (fence[3] || '').trim().split(/\s+/)[0] || '';
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+      while (i < lines.length && !isClosingCodeFence(lines[i], fenceLength)) {
         const raw = lines[i];
         codeLines.push(indent && raw.startsWith(indent) ? raw.slice(indent.length) : raw);
         i++;
@@ -89,13 +120,13 @@ function parseBlocks(source: string): Block[] {
       continue;
     }
 
-    if (/^\s*(?:[-*_]\s*){3,}$/.test(line) && !/^\s*[-*]\s+\S/.test(line)) {
+    if (isHrLine(line)) {
       blocks.push({ type: 'hr' });
       i++;
       continue;
     }
 
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    const heading = line.match(HEADING_RE);
     if (heading) {
       blocks.push({
         type: 'heading',
@@ -131,13 +162,13 @@ function parseBlocks(source: string): Block[] {
       continue;
     }
 
-    const ul = line.match(/^\s*[-*]\s+(.+)$/);
-    const ol = line.match(/^\s*\d+\.\s+(.+)$/);
+    const ul = line.match(UL_ITEM_RE);
+    const ol = line.match(OL_ITEM_RE);
     if (ul || ol) {
       const ordered = Boolean(ol);
       const items: ListItem[] = [];
       while (i < lines.length) {
-        const match = ordered ? lines[i].match(/^\s*\d+\.\s+(.+)$/) : lines[i].match(/^\s*[-*]\s+(.+)$/);
+        const match = ordered ? lines[i].match(OL_ITEM_RE) : lines[i].match(UL_ITEM_RE);
         if (!match) break;
         const body = match[1];
         const taskMatch = !ordered ? body.match(/^\[( |x|X)\]\s+(.+)$/) : null;
@@ -153,16 +184,12 @@ function parseBlocks(source: string): Block[] {
     }
 
     const paraLines: string[] = [];
-    while (
-      i < lines.length
-      && lines[i].trim()
-      && !/^\s*```/.test(lines[i])
-      && !/^#{1,4}\s+/.test(lines[i])
-      && !lines[i].startsWith('>')
-      && !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i])
-      && !(/^\s*(?:[-*_]\s*){3,}$/.test(lines[i]) && !/^\s*[-*]\s+\S/.test(lines[i]))
-      && !isTableStart(lines, i)
-    ) {
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines, i)) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    if (paraLines.length === 0 && i < lines.length) {
+      // Defensive guard: always advance at least one line to prevent non-termination.
       paraLines.push(lines[i]);
       i++;
     }
@@ -175,7 +202,8 @@ function parseBlocks(source: string): Block[] {
 
 function isInternalAppHref(raw: string): boolean {
   const trimmed = raw.trim();
-  return trimmed.startsWith('/api/') || trimmed.startsWith('/motion-api/');
+  return trimmed.startsWith('/api/') || trimmed.startsWith('/motion-api/') || trimmed.startsWith('/cloud-api/')
+    || (trimmed.startsWith('/') && !trimmed.startsWith('//') && isSpaRoutePath(trimmed.split(/[?#]/)[0]));
 }
 
 function safeHref(raw: string): string | null {
@@ -199,10 +227,17 @@ function safeImageSrc(raw: string): string | null {
   return safeHref(trimmed);
 }
 
-const LOCAL_FILE_EXT_RE = /\.(?:md|markdown|mdx|txt|json|jsonl|csv|tsx?|jsx?|mjs|cjs|css|scss|less|html?|py|sh|ya?ml|svg|png|jpe?g|webp|gif|pdf|glsl|wgsl|xml)$/i;
-const INLINE_MARKDOWN_FILE_RE = /^(?:\.{0,2}\/|[A-Za-z0-9_@.-]+\/)*[A-Za-z0-9_@.-]+\.(?:md|markdown|mdx)(?:#[^\s`]+)?$/i;
+const LOCAL_FILE_EXT_RE = /\.(?:md|markdown|mdx|txt|json|jsonl|csv|tsx?|jsx?|mjs|cjs|css|scss|less|html?|py|sh|ya?ml|svg|png|jpe?g|webp|gif|pdf|glb|glsl|wgsl|xml)$/i;
+function isInlinePreviewFile(raw: string): boolean {
+  if (!isLocalFileLinkTarget(raw) || /[<>|`\r\n]/.test(raw) || !raw.includes('.')) return false;
+  const path = stripFileTargetMeta(raw);
+  return /\.(?:md|markdown|mdx)$/i.test(path) || detectGameAssetPreview(path) !== null;
+}
 
 function stripFileTargetMeta(raw: string): string {
+  if (/^file:\/\/\/(?!\/)/i.test(raw)) {
+    try { return decodeURIComponent(new URL(raw).pathname).replace(/^\/(?=[a-z]:\/)/i, ''); } catch { /* Keep the original path for reader error feedback. */ }
+  }
   const withoutScheme = raw.trim().replace(/^file:\/\//i, '');
   const hashIdx = withoutScheme.indexOf('#');
   return hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
@@ -210,12 +245,12 @@ function stripFileTargetMeta(raw: string): string {
 
 function isLocalFileLinkTarget(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return false;
+  if (!trimmed || trimmed.startsWith('#') || /^[\\/]{2}/.test(trimmed)) return false;
   if (isInternalAppHref(trimmed)) return false;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed)) return false;
   const clean = stripFileTargetMeta(trimmed);
   if (!clean || isInternalAppHref(clean)) return false;
-  return clean.startsWith('./') || clean.startsWith('../') || clean.startsWith('/') || LOCAL_FILE_EXT_RE.test(clean);
+  return clean.startsWith('./') || clean.startsWith('../') || clean.startsWith('/') || LOCAL_FILE_EXT_RE.test(clean) || detectGameAssetPreview(clean) !== null;
 }
 
 function formatFileChipLabel(fileRef: string): { fullPath: string; display: string; isMarkdown: boolean } {
@@ -250,58 +285,14 @@ function renderLink(
   href: string,
   opts: InlineRenderOptions,
 ): ReactNode {
-  if (isInternalAppHref(href)) {
-    const isGameHref = /^\/(?:motion-api|api)\/games\//i.test(href);
-    return (
-      <Button
-        key={key}
-        variant="plain"
-        type="button"
-        className="om-sa-file-chip om-sa-artifact-inline-chip"
-        onClick={() => {
-          if (opts.onOpenWebUrl) {
-            opts.onOpenWebUrl(href);
-          } else {
-            window.open(href, '_blank', 'noopener,noreferrer');
-          }
-        }}
-      >
-        <RemixIcon name={isGameHref ? 'play-fill' : 'eye-line'} size={12} />
-        <span>{label}</span>
-      </Button>
-    );
-  }
   return (
-    <span key={key} className="om-sa-link-group">
-      <a
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="om-sa-link"
-        onClick={event => {
-          if (!opts.onOpenWebUrl) return;
-          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          event.preventDefault();
-          opts.onOpenWebUrl(href);
-        }}
-      >
-        {label}
-      </a>
-      {opts.onOpenWebUrl && (
-        <IconButton
-          variant="plain"
-          className="om-sa-link-viewer-btn"
-          aria-label={opts.openViewerLabel}
-          title={opts.openViewerLabel}
-          onClick={() => opts.onOpenWebUrl?.(href)}
-          icon={<RemixIcon name="arrow-right-up-line" size={12} />}
-        />
-      )}
-    </span>
+    <PreviewLink key={key} href={href} onOpen={opts.onOpenWebUrl && (() => opts.onOpenWebUrl!(href))}>
+      {label}
+    </PreviewLink>
   );
 }
 
-function renderFileChip(
+function renderFileLink(
   key: number,
   rawTarget: string,
   label: string | undefined,
@@ -310,13 +301,12 @@ function renderFileChip(
   const { fullPath, display, isMarkdown } = formatFileChipLabel(rawTarget);
   const displayLabel = label || display;
   return (
-    <Button
+    <PreviewLink
       key={key}
-      variant="plain"
-      type="button"
-      className="om-sa-file-chip"
+      filePath={fullPath}
+      className={label === undefined ? 'om-sa-file-chip' : 'om-sa-link'}
       title={opts.onOpenFilePath ? `${opts.openViewerLabel}: ${fullPath}` : `${opts.copyPathLabel}: ${fullPath}`}
-      onClick={() => {
+      onOpen={() => {
         if (opts.onOpenFilePath) {
           opts.onOpenFilePath(fullPath, displayLabel);
         } else {
@@ -324,15 +314,15 @@ function renderFileChip(
         }
       }}
     >
-      <RemixIcon name={isMarkdown ? 'markdown-line' : 'file-text-line'} size={12} />
-      <span>{displayLabel}</span>
-    </Button>
+      {label === undefined && <RemixIcon name={isMarkdown ? 'markdown-line' : 'file-text-line'} size={12} />}
+      {displayLabel}
+    </PreviewLink>
   );
 }
 
 function renderInline(text: string, opts: InlineRenderOptions): ReactNode[] {
   const tokens: ReactNode[] = [];
-  const pattern = /(!\[[^\]]*\]\((?:<[^>\n]+>|[^\s)]+)\)|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|file:\/\/\/[^)\n]+|\/[^)\n]+|\.{1,2}\/[^)\n]+|[^)\s]+)\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|https?:\/\/[^\s<>()]+|file:\/\/\/[^\s<>()]+|(?:\/|\.{1,2}\/)?(?:[A-Za-z0-9_@.-]+\/)*[A-Za-z0-9_@.-]+\.(?:md|markdown|mdx)(?:#[A-Za-z0-9_./:-]+)?(?![A-Za-z0-9_./:-]))/gi;
+  const pattern = /(!\[[^\]]*\]\((?:<[^>\n]+>|[^\s)]+)\)|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|file:\/\/\/[^)\n]+|\/[^)\n]+|\.{1,2}\/[^)\n]+|[^)\s]+)\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|https?:\/\/[^\s<>()]+|file:\/\/\/[^\s<>()]+|(?:[a-z]:[\\/]|\/|\.{1,2}[\\/])?(?:[A-Za-z0-9_@.-]+[\\/])*[A-Za-z0-9_@.-]+\.[a-z\d]+(?:#[A-Za-z0-9_./:-]+)?(?![A-Za-z0-9_/:?-]|\.[A-Za-z0-9_.-]))/gi;
   let last = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -357,10 +347,10 @@ function renderInline(text: string, opts: InlineRenderOptions): ReactNode[] {
       }
     } else if (full.startsWith('`')) {
       const inner = full.slice(1, -1);
-      if (inner.startsWith('file://') && (opts.onOpenFilePath || opts.onCopyCode)) {
-        tokens.push(renderFileChip(key++, inner, undefined, opts));
-      } else if (opts.onOpenFilePath && INLINE_MARKDOWN_FILE_RE.test(inner)) {
-        tokens.push(renderFileChip(key++, inner, undefined, opts));
+      if (/^file:\/\/\/(?!\/)/i.test(inner) && (opts.onOpenFilePath || opts.onCopyCode)) {
+        tokens.push(renderFileLink(key++, inner, undefined, opts));
+      } else if (opts.onOpenFilePath && isInlinePreviewFile(inner)) {
+        tokens.push(renderFileLink(key++, inner, undefined, opts));
       } else {
         tokens.push(<code key={key++} className="om-sa-inline-code">{inner}</code>);
       }
@@ -374,8 +364,8 @@ function renderInline(text: string, opts: InlineRenderOptions): ReactNode[] {
       const labelEnd = full.indexOf('](');
       const label = full.slice(1, labelEnd);
       const rawTarget = full.slice(labelEnd + 2, -1).trim().replace(/^<([\s\S]*)>$/, '$1');
-      if (rawTarget.startsWith('file://') || isLocalFileLinkTarget(rawTarget)) {
-        tokens.push(renderFileChip(key++, rawTarget, label, opts));
+      if (/^file:\/\/\/(?!\/)/i.test(rawTarget) || isLocalFileLinkTarget(rawTarget)) {
+        tokens.push(renderFileLink(key++, rawTarget, label, opts));
       } else {
         const href = safeHref(rawTarget);
         if (href) {
@@ -387,7 +377,7 @@ function renderInline(text: string, opts: InlineRenderOptions): ReactNode[] {
     } else if (full.startsWith('file://')) {
       const trimmed = full.replace(/[.,;:!?)]+$/, '');
       const suffix = full.slice(trimmed.length);
-      tokens.push(renderFileChip(key++, trimmed, undefined, opts));
+      tokens.push(renderFileLink(key++, trimmed, undefined, opts));
       if (suffix) tokens.push(suffix);
     } else if (full.startsWith('http://') || full.startsWith('https://')) {
       const trimmed = full.replace(/[.,;:!?)]+$/, '');
@@ -403,8 +393,8 @@ function renderInline(text: string, opts: InlineRenderOptions): ReactNode[] {
       const prevChar = match.index > 0 ? text[match.index - 1] : '';
       const afterScheme = match.index >= 3 && text.slice(match.index - 3, match.index) === '://';
       const cleanStart = prevChar === '' || /[\s(>\[（【「"'`:：]/.test(prevChar);
-      if (opts.onOpenFilePath && cleanStart && !afterScheme) {
-        tokens.push(renderFileChip(key++, full, undefined, opts));
+      if (opts.onOpenFilePath && cleanStart && !afterScheme && isInlinePreviewFile(full)) {
+        tokens.push(renderFileLink(key++, full, undefined, opts));
       } else {
         tokens.push(full);
       }
@@ -415,15 +405,183 @@ function renderInline(text: string, opts: InlineRenderOptions): ReactNode[] {
   return tokens;
 }
 
+const CODE_BLOCK_COLLAPSE_LINE_THRESHOLD = 18;
+const CODE_COPY_FEEDBACK_MS = 1600;
+
+function countCodeLines(code: string): number {
+  if (!code) return 0;
+  const normalized = code.endsWith('\n') ? code.slice(0, -1) : code;
+  return normalized ? normalized.split('\n').length : 1;
+}
+
+function MarkdownCodeBlock({
+  lang,
+  code,
+  collapsible,
+  onCopyCode,
+}: {
+  lang: string;
+  code: string;
+  collapsible: boolean;
+  onCopyCode?: (code: string) => void;
+}) {
+  const { t } = useI18n();
+  const codeId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  const pendingFocusRelayRef = useRef<'top' | 'foot' | null>(null);
+  const topToggleRef = useRef<HTMLButtonElement | null>(null);
+  const footToggleRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  }, []);
+
+  const lineCount = countCodeLines(code);
+  const isCollapsible = collapsible && lineCount > CODE_BLOCK_COLLAPSE_LINE_THRESHOLD;
+  const isCollapsed = isCollapsible && !expanded;
+  const isExpanded = isCollapsible && expanded;
+
+  useLayoutEffect(() => {
+    const targetRole = pendingFocusRelayRef.current;
+    if (!targetRole) return;
+    pendingFocusRelayRef.current = null;
+    const target = targetRole === 'top' ? topToggleRef.current : footToggleRef.current;
+    target?.focus({ preventScroll: true });
+  }, [expanded]);
+
+  const handleToggleExpanded = (event: MouseEvent<HTMLButtonElement>) => {
+    const nextExpanded = !expanded;
+    if (event.detail === 0) {
+      pendingFocusRelayRef.current = nextExpanded ? 'top' : 'foot';
+    }
+    setExpanded(nextExpanded);
+  };
+
+  const handleCopy = () => {
+    if (!onCopyCode) return;
+    const markCopied = () => {
+      setCopied(true);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, CODE_COPY_FEEDBACK_MS);
+    };
+    try {
+      const result: unknown = onCopyCode(code);
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(result).then(markCopied, () => {});
+      } else {
+        markCopied();
+      }
+    } catch {
+      // Keep the resting copy icon when the host copy handler throws synchronously.
+    }
+  };
+
+  const copyLabel = copied ? t('Copied') : t('Copy code');
+
+  return (
+    <div
+      className="om-sa-code-card"
+      data-collapsible={isCollapsible ? '' : undefined}
+      data-collapsed={isCollapsed ? '' : undefined}
+      data-expanded={isExpanded ? '' : undefined}
+    >
+      <div className="om-sa-code-head">
+        <div className="om-sa-code-card-meta">
+          <span className="om-sa-code-card-lang">{lang || 'text'}</span>
+          {isExpanded && (
+            <>
+              <span className="om-sa-code-card-sep" aria-hidden="true">·</span>
+              <span className="om-sa-code-card-count">{t('{count} lines', { count: lineCount })}</span>
+            </>
+          )}
+        </div>
+        {(isExpanded || onCopyCode) && (
+          <div className="om-sa-code-card-actions">
+            {isExpanded && (
+              <Button
+                ref={topToggleRef}
+                variant="plain"
+                type="button"
+                className="om-sa-code-card-toggle"
+                aria-expanded={true}
+                aria-controls={codeId}
+                onClick={handleToggleExpanded}
+              >
+                <span>{t('Collapse')}</span>
+                <span className="om-sa-code-card-chevron" data-open aria-hidden="true">
+                  <RemixIcon name="arrow-down-s-line" size={14} />
+                </span>
+              </Button>
+            )}
+            {onCopyCode && (
+              <IconButton
+                variant="plain"
+                size="sm"
+                type="button"
+                className="om-sa-code-card-copy"
+                data-copied={copied || undefined}
+                aria-label={copyLabel}
+                title={copyLabel}
+                onClick={handleCopy}
+                icon={<RemixIcon name={copied ? 'check-line' : 'file-copy-line'} size={14} />}
+              />
+            )}
+          </div>
+        )}
+      </div>
+      <div className="om-sa-code-card-body">
+        <pre
+          id={isCollapsible ? codeId : undefined}
+          className="om-sa-code-pre"
+          tabIndex={isExpanded ? 0 : undefined}
+        >
+          <code>{code}</code>
+        </pre>
+      </div>
+      {isCollapsed && (
+        <Button
+          ref={footToggleRef}
+          variant="plain"
+          type="button"
+          className="om-sa-code-card-foot"
+          aria-expanded={false}
+          aria-controls={codeId}
+          onClick={handleToggleExpanded}
+        >
+          <span className="om-sa-code-card-count">{t('{count} lines', { count: lineCount })}</span>
+          <span className="om-sa-code-card-cta">
+            <span>{t('Expand')}</span>
+            <span className="om-sa-code-card-chevron" aria-hidden="true">
+              <RemixIcon name="arrow-down-s-line" size={14} />
+            </span>
+          </span>
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function SimpleMarkdown({
   content,
   compact = false,
+  collapsibleCodeBlocks = false,
   onCopyCode,
   onOpenWebUrl,
   onOpenFilePath,
 }: {
   content: string;
   compact?: boolean;
+  collapsibleCodeBlocks?: boolean;
   onCopyCode?: (code: string) => void;
   onOpenWebUrl?: (url: string) => void;
   onOpenFilePath?: (filePath: string, label?: string) => void;
@@ -444,23 +602,13 @@ export function SimpleMarkdown({
       {blocks.map((block, index) => {
         if (block.type === 'code') {
           return (
-            <div key={index} className="om-sa-code-card">
-              <div className="om-sa-code-head">
-                <span>{block.lang || 'text'}</span>
-                {onCopyCode && (
-                  <IconButton
-                    variant="ghost"
-                    className="motion-icon-button"
-                    aria-label={t('Copy code')}
-                    onClick={() => onCopyCode(block.code)}
-                    icon={<RemixIcon name="file-copy-line" size={14} />}
-                  />
-                )}
-              </div>
-              <pre className="om-sa-code-pre">
-                <code>{block.code}</code>
-              </pre>
-            </div>
+            <MarkdownCodeBlock
+              key={index}
+              lang={block.lang}
+              code={block.code}
+              collapsible={collapsibleCodeBlocks}
+              onCopyCode={onCopyCode}
+            />
           );
         }
         if (block.type === 'hr') {

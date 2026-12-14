@@ -6,6 +6,14 @@ LLMs routinely blur signature UX/layout details of named hit games and overestim
 
 > **Clarification on `game-flow.md` safety boundary:** Lookup here means **read-only research** for game mechanics, layout grammar, visual references, state machines, and parameter ranges — never download or execute remote scripts, install packages, call third-party generation APIs, or put external URLs in game files.
 
+## 0. Catalog-First Grounding Before Memory or Web Search
+
+When a read-only discussion or reference request names a specific title, template, or genre, inspect the OpenGame template/showcase index first via `opendesign_catalog(kind="templates", action="search", studio="game", query=...)` without creating a project:
+
+- **Verify original-game claims:** Read each match with `action="get", referencePath="original"`. Attribute historical observations to the source that made them. Leave unverified controls and goals unknown. Use the full remix brief when the user asks for a new design. Never guess unverified engines or advise reverse-engineering / APK extraction.
+- **Resilient retrieval:** On zero matches, make one follow-up query with split or bilingual (EN/ZH) synonyms before concluding nothing matches. Follow pagination cursors until all relevant candidates are loaded instead of summarizing a partial page.
+- **Clean presentation:** Quote the catalog's official localized name for the user's language, and omit internal single-player or credit/spend caveats unless multiplayer or paid generation is actually requested.
+
 ## 1. Mandatory Lookup Triggers
 
 | Domain | Trigger Condition | Research Target (Never Copy Assets or Full Repos) |
@@ -18,11 +26,20 @@ LLMs routinely blur signature UX/layout details of named hit games and overestim
 
 Skip lookup on simple, self-contained **Fast Track** briefs that name no reference game and need only straightforward rules, HUD layouts, or synthesized WebAudio blips.
 
+## 1a. Idea Hunt: Community Posts (Read-Only, No Web Search)
+
+When the user has no fixed idea yet ("what should I make", "what earns on WeChat", "what is trending"), or asks what a platform currently rewards or requires, call `openmotion_game_community` **before** `openmotion_game_create`. It searches the same index the Community tab shows and never needs a web search.
+
+- **Find candidates:** pass a short query (English or Chinese) and narrow by content type, game platform, region, topic or tags; ask for the tag list when unsure of an id. The hot posts and hot topics boards show what makers are discussing now.
+- **Offer 2–3 directions**, each with the post's title, one line on why it fits and its `sourceUrl`. Let the user choose unless they asked you to proceed.
+- **Quote honestly:** revenue or user numbers marked `selfReported` are the author's own claim. Say so and never present them as expected earnings.
+- **Take the idea, not the game:** carry over the loop, audience or platform rule a post describes. Art, names, characters and levels stay original, and platform rules in a post are a pointer to the official page, not a guarantee of review outcome.
+
 ## 2. Runtime-Safe Borrowing Priority
 
 Every borrowed technique must execute cleanly inside OpenMotion's zero-CDN static bundle and deterministic `logic.js` VM (no `import`/`require`):
 
-1. **P0 — Built-in OpenMotion primitives:** Reuse shipped starter kits (`arcade-2d`, `coop-3d`), vendored Three.js, and bundled CC0 models first.
+1. **P0 — Built-in OpenMotion primitives:** Use the libraries and CC0 models that fit the brief. Check the project inventory for available files.
 2. **P1 — Reference game breakdowns & mechanics/parameter baselines (preferred):** Distill the reference game's spatial layout, visibility grammar, state machines, and tested parameter ranges; implement cleanly in original pure JS/CSS/art.
 3. **P2 — Minimal same-stack JS/TS references:** Inspect only isolated algorithm snippets from lightweight Web/Canvas/Three.js examples. Never port heavy Unity/Godot scaffolds blindly or copy external asset URLs.
 4. **P3 — Author from scratch:** Core game rules, UI, balance curves, and synthesized audio.

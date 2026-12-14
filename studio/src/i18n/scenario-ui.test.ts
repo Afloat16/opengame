@@ -5,7 +5,7 @@ import { scenarioCategories, scenarioDefinitions, socialPlatforms } from '../../
 import { isKnownMessage, languages, translate } from './messages';
 import scenarioUi from './scenario-ui.json';
 import studioNavigationUi from './studio-navigation-ui.json';
-import mcpUi from './mcp-ui.json';
+import mcpUi from './mcp-ui';
 
 const nonEnglishLocales = languages.map(language => language.locale).filter(locale => locale !== 'en');
 const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort();
@@ -260,7 +260,12 @@ describe('scenario workflow i18n resources', () => {
       'Switch to step by step',
       'Copies concise metadata, attached Assets, and this workflow’s Skills for your Agent.',
       '{steps} steps · {skills} skills',
-      '{count} steps · {skills} skills',
+      'Create a complete package from one brief.',
+      'Let viewers interact right in the browser.',
+      'Give your launch a consistent look.',
+      'Build a campaign around your offer.',
+      'Keep your character consistent throughout the episode.',
+      'Workflow outputs',
       '{count} versions',
       'Open {step} in step-by-step mode',
       'Hide parameters',
@@ -272,7 +277,6 @@ describe('scenario workflow i18n resources', () => {
       'Workflow actions',
       'More workflow actions',
       'Workflow categories',
-      'Pick a workflow to build step by step with shared Assets, or copy its Skills to your Agent.',
       'Start any workflow above to keep your ideas, visuals, and exports organized in one place.',
       'Loading workflow…',
       'Could not load workflow',

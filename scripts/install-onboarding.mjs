@@ -10,6 +10,8 @@ import { onboardingPresentationInstructions } from './inline-onboarding.mjs';
 import { prepareCodexHostHandoff } from './codex-host-handoff.mjs';
 import { onboardingTemplateIds, recommendationTemplateIds, selectOnboardingTemplateIds } from '../shared/onboarding-templates.ts';
 import { installationFallbackWelcome, isLanguage } from '../mcp-ui/template-recommendations/i18n.ts';
+import { RuntimeEnv, runtimeEnv } from '../shared/runtime-env.ts';
+import { isKernelLegacyExplicit } from '../shared/kernel-mode.ts';
 
 export async function installationInstructions(appRoot) {
   const guide = await readFile(path.join(appRoot, 'docs/install.md'), 'utf8');
@@ -21,7 +23,7 @@ export async function installationInstructions(appRoot) {
 
 export async function prepareInstallationOnboarding({ appRoot, dataDirectory, templateEnvironment, host = 'codex', onboardingOutput,
   templateIds = selectOnboardingTemplateIds(),
-  language = process.env.OPENMOTION_ONBOARDING_LANGUAGE || 'en' }) {
+  language = runtimeEnv.get('onboardingLanguage') || 'en' }) {
   // A missing canonical contract fails before host registration.
   const instructions = await installationInstructions(appRoot);
   const inline = (async () => {
@@ -41,7 +43,7 @@ export async function prepareInstallationOnboarding({ appRoot, dataDirectory, te
     catalog = JSON.parse(await runFile(process.execPath, ['--experimental-strip-types', path.join(appRoot, 'scripts/onboarding-catalog.ts'),
       ...(dataDirectory ? [dataDirectory] : []), '--template-ids', JSON.stringify(templateIds), '--language', language], {
       cwd: appRoot, timeout: 5_000, killSignal: 'SIGKILL',
-      env: { ...process.env, MOTION_TEMPLATE_ENV: templateEnvironment },
+      env: { ...process.env, ...RuntimeEnv.childEnv({ templateEnv: templateEnvironment }) },
     }));
     assert(Array.isArray(catalog.templates), 'Invalid onboarding catalog');
   } catch {
@@ -51,8 +53,9 @@ export async function prepareInstallationOnboarding({ appRoot, dataDirectory, te
   }
   const inlinePresentation = await inline;
   if (inlinePresentation && host !== 'codex') inlinePresentation.instructions = onboardingPresentationInstructions('host_cards');
+  const cardTool = isKernelLegacyExplicit() ? 'openmotion_show_template_recommendations' : 'opendesign_show_templates';
   return { host, hostSessionVerified: false, instructions, catalog,
-    cardPresentation: { tool: host === 'deepseek' ? 'propose_action' : 'openmotion_show_template_recommendations',
+    cardPresentation: { tool: host === 'deepseek' ? 'propose_action' : cardTool,
       ...(host === 'deepseek' ? { skill: 'openmotion-template-recommendations' } : {}),
       arguments: host === 'deepseek' ? {
         action: 'openmotion_template_recommendation', title: 'OpenMotion', brief: 'Choose a template to begin',
@@ -69,7 +72,7 @@ export async function prepareInstallationPreview({ appRoot, dataDirectory }) {
   try {
     const preview = JSON.parse(await runFile(process.execPath, ['--experimental-strip-types', path.join(appRoot, 'scripts/open-template-library.ts')], {
       cwd: appRoot, timeout: 30_000, killSignal: 'SIGKILL',
-      env: { ...process.env, ...(dataDirectory ? { MOTION_DATA_DIR: dataDirectory } : {}) },
+      env: { ...process.env, ...RuntimeEnv.childEnv({ dataDir: dataDirectory || undefined }) },
     }));
     assert.equal(preview.target, 'explore');
     assert.equal(preview.projectCreated, false);
@@ -77,9 +80,12 @@ export async function prepareInstallationPreview({ appRoot, dataDirectory }) {
     assert.equal(new URL(preview.previewUrl).searchParams.has('templates'), false);
     return { status: 'ready', ...preview };
   } catch (error) {
+    const retryHint = isKernelLegacyExplicit()
+      ? 'retry openmotion_open_preview with target=explore'
+      : 'retry opendesign_present with target=workspace_surface and surface=explore';
     return { status: 'unavailable', openedByHost: false, projectCreated: false,
       warning: 'Explore could not be prepared: ' + error.message,
-      nextAction: 'Installation succeeded; report the preview failure and retry openmotion_open_preview with target=explore after connecting MCP. Do not create a placeholder project.' };
+      nextAction: `Installation succeeded; report the preview failure and ${retryHint} after connecting MCP. Do not create a placeholder project.` };
   }
 }
 
@@ -91,8 +97,9 @@ export async function prepareInstallationFlow(options) {
     let configuration;
     try { configuration = JSON.parse(await readFile(path.join(options.appRoot, '.mcp.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const server = configuration?.mcpServers?.openmotion;
-    const declared = server?.env?.MOTION_DATA_DIR;
+    const server = configuration?.mcpServers?.opendesign ?? configuration?.mcpServers?.openmotion;
+    // Read the data directory an installed Agent host configuration declares.
+    const declared = new RuntimeEnv(server?.env ?? {}).raw('dataDir');
     if (declared !== undefined && declared !== '') {
       const expand = value => {
         assert(typeof value === 'string', 'Invalid installed connection environment value');
@@ -128,7 +135,7 @@ export async function prepareInstallationFlow(options) {
       codex: options.codex, request: options.hostRequest, templateIds: options.templateIds,
       language: onboarding.inlinePresentation?.language || options.language });
   }
-  const language = onboarding.inlinePresentation?.language || options.language || process.env.OPENMOTION_ONBOARDING_LANGUAGE || 'en';
+  const language = onboarding.inlinePresentation?.language || options.language || runtimeEnv.get('onboardingLanguage') || 'en';
   return { ...onboarding, installationStatus: 'installed', applicationRoot: options.appRoot,
     welcomeMarkdown: installationFallbackWelcome(isLanguage(language) ? language : 'en', options.host === 'deepseek' ? 'templates' : 'explore'),
     dataDirectory: options.dataDirectory, preview,
@@ -198,7 +205,8 @@ export function installationSummary(result) {
     lines.push('ONBOARDING_PENDING: ' + result.onboardingStatus
       + '. Installation is registered; presentation remains unverified. '
       + onboardingPresentationInstructions(result.host && result.host !== 'codex' ? 'host_cards' : inlinePresentation?.status));
-    if (result.host === 'deepseek') lines.push('DSH_NEXT_ACTION: Refresh the current DSH browser page once if the OpenMotion UI has not loaded; do not kill DSH or restart the conversation. Load cardPresentation.skill and call propose_action with cardPresentation.arguments in this turn. The card opens the template library beside the current chat. Never call an unavailable openmotion_show_template_recommendations tool or report onboarding complete from a prepared receipt or healthy MCP alone.');
+    const unavailableCardTool = isKernelLegacyExplicit() ? 'openmotion_show_template_recommendations' : 'opendesign_show_templates';
+    if (result.host === 'deepseek') lines.push(`DSH_NEXT_ACTION: Refresh the current DSH browser page once if the OpenMotion UI has not loaded; do not kill DSH or restart the conversation. Load cardPresentation.skill and call propose_action with cardPresentation.arguments in this turn. The card opens the template library beside the current chat. Never call an unavailable ${unavailableCardTool} tool or report onboarding complete from a prepared receipt or healthy MCP alone.`);
   }
   if (hostHandoff?.status === 'refresh_requested') lines.push('After this tool step, run recovery.command/recovery.args once to verify the queued refresh; do not reload or prepare again. This does not block the prepared HTML presentation.');
   if (preview?.status !== 'ready') lines.push('LIBRARY_UNAVAILABLE: ' + (preview?.warning || 'No prepared preview URL')
@@ -225,7 +233,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         { appRoot, welcomeDelivered: values['welcome-delivered'] });
     } else {
       const defaults = JSON.parse(await readFile(path.join(appRoot, 'shared/template-config.json'), 'utf8'));
-      const options = { appRoot, host: values.host || 'codex', dataDirectory: process.env.MOTION_DATA_DIR, templateEnvironment: process.env.MOTION_TEMPLATE_ENV || defaults.environment };
+      const options = { appRoot, host: values.host || 'codex', dataDirectory: runtimeEnv.get('dataDir'), templateEnvironment: runtimeEnv.get('templateEnv') || defaults.environment };
       result = await persistInstallationOnboarding(await prepareInstallationFlow(options), path.join(appRoot, '.artifacts/install'));
     }
     if (values.summary) {

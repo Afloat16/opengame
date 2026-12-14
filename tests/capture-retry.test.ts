@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { fixCaptureModule } from '../shared/hyperframes-capture-fix.mjs';
-import { browserAutomation } from '../browser.ts';
+import { browserAutomation } from '../shared/browser-executable.ts';
 import { HYPERFRAMES_VERSION, runHyperframes, runtimeEnv } from '../hyperframes.ts';
 
 const captureUrl = new URL('../node_modules/hyperframes/dist/chunk-IAZ2A7D6.js', import.meta.url);
@@ -127,6 +127,22 @@ test('a zero-progress buffer failure retries the same capture at half concurrenc
   assert.match(f.warnings[0].message, /Socket buffers unavailable/);
   assert.equal(f.warnings[0].detail.nextWorkers, 3);
   assert.ok(f.warnings.every(w => !w.message.includes('structurally broken')));
+});
+
+test('a first screenshot timeout retries at lower concurrency only while a smaller capture is possible', async () => {
+  const error = '[Parallel] Capture failed: Worker 0: Page.captureScreenshot timed out';
+  const timeout = { error, remaining: 300 };
+  const recovered = retryFixture([timeout, { remaining: 0 }], 4);
+  await recovered.run();
+  assert.deepEqual(recovered.workers, [4, 2]);
+  const persistent = retryFixture([timeout, timeout], 4);
+  await assert.rejects(persistent.run(), { message: error });
+  assert.deepEqual(persistent.workers, [4, 2]);
+  for (const [workers, enabled] of [[1, true], [4, false]] as const) {
+    const terminal = retryFixture([timeout], workers, enabled);
+    await assert.rejects(terminal.run(), { message: error });
+    assert.deepEqual(terminal.workers, [workers]);
+  }
 });
 
 test('persistent buffer failures stop after one retry even when both attempts make partial progress', async () => {
