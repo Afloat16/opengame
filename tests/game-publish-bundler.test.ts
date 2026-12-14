@@ -7,6 +7,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { buildPublishBundle, clearPublishBundleCache, MAX_PUBLISH_FILES, stagePublishFiles } from '../gateway/web-publish-bundle.ts';
+import { AssetLibrary } from '../gateway/asset-library.ts';
+import { WorkspaceStore } from '../workspace.ts';
 import { GameProjects } from '../game-projects.ts';
 import { readProjectZip } from '../shared/project-zip.ts';
 import { browserAutomation, browserExecutable } from '../browser.ts';
@@ -516,6 +518,310 @@ test('web publish bundles and offline game exports exclude wechat-minigame artif
       ![...fallbackFiles.keys()].some(name => name.startsWith('wechat-minigame/')),
       `wechat-minigame files must be excluded from fallback export ZIP: ${[...fallbackFiles.keys()].join(', ')}`,
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('2D game cloud bundle compresses transparent RGBA PNG sprites to WebP without cwebp, preserves alpha, and prunes oversized unused cover', async () => {
+  clearPublishBundleCache();
+  const sharpSpecifier = 'sharp';
+  const sharpMod = await import(sharpSpecifier).catch(() => null);
+  const sharp = (sharpMod as { default?: any } | null)?.default ?? sharpMod;
+  if (typeof sharp !== 'function') return;
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'om-bundler-rgba-webp-'));
+  const prevCwebp = process.env.CWEBP_PATH;
+  process.env.CWEBP_PATH = '/nonexistent-cwebp-binary';
+  try {
+    // Generate a 512x512 high-entropy RGBA PNG (>300 KB) with transparent corners and opaque center.
+    const w = 512;
+    const h = 512;
+    const rgba = Buffer.alloc(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const idx = (y * w + x) * 4;
+        const inside = Math.hypot(x - 256, y - 256) < 180;
+        rgba[idx] = (x * 7 + y * 3 + ((x * y) & 63)) & 255;
+        rgba[idx + 1] = ((x * 13) ^ (y * 11)) & 255;
+        rgba[idx + 2] = (x * 5 + y * 17) & 255;
+        rgba[idx + 3] = inside ? 255 : 0;
+      }
+    }
+    const largeRgbaPng: Buffer = await sharp(rgba, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+    assert.ok(largeRgbaPng.length > 260 * 1024, `expected >260 KB RGBA PNG fixture, got ${largeRgbaPng.length}`);
+
+    const dataDir = path.join(root, 'data');
+    const store = new WorkspaceStore(dataDir);
+    const spriteDiskPath = path.join(root, 'ai-cat-sprite.png');
+    await writeFile(spriteDiskPath, largeRgbaPng);
+    const asset = await new AssetLibrary(store).importFile(spriteDiskPath, {
+      requestId: 'req-rgba-sprite-1',
+      name: 'Cat Slack Sprite',
+    });
+    const mediaUrl = `/motion-api/assets/${asset.id}/versions/${asset.currentVersionId}/media`;
+
+    const gameDir = path.join(root, 'game');
+    await mkdir(path.join(gameDir, 'assets'), { recursive: true });
+    await writeFile(path.join(gameDir, 'assets', 'local-hero.png'), largeRgbaPng);
+    await writeFile(path.join(gameDir, 'assets', 'unquoted.png'), largeRgbaPng);
+    await writeFile(path.join(gameDir, 'assets', 'srcset-a.png'), largeRgbaPng);
+    await writeFile(path.join(gameDir, 'assets', 'srcset-b.png'), largeRgbaPng);
+    // Sibling `.png` + `.jpg` sharing the same `.webp` stem: must preserve a strict 1-to-1 mapping without overwriting.
+    const largeJpeg: Buffer = await sharp(rgba, { raw: { width: w, height: h, channels: 4 } }).jpeg({ quality: 100 }).toBuffer();
+    const paddedLargeJpeg = largeJpeg.length >= 260 * 1024 ? largeJpeg : Buffer.concat([largeJpeg, Buffer.alloc(260 * 1024 - largeJpeg.length)]);
+    await writeFile(path.join(gameDir, 'assets', 'dup.png'), largeRgbaPng);
+    await writeFile(path.join(gameDir, 'assets', 'dup.jpg'), paddedLargeJpeg);
+    await writeFile(path.join(gameDir, 'assets', 'bin-ref.png'), largeRgbaPng);
+    await writeFile(path.join(gameDir, 'assets', 'cover.png'), largeRgbaPng);
+    // >2 MiB script + .atlas text file sharing assets/local-hero.png with index.html, plus a binary file referencing assets/bin-ref.png.
+    const oversizedScript = `const HERO="assets/local-hero.png";const PAD="${'x'.repeat(2_150_000)}";console.log(HERO,PAD.length);\n`;
+    await writeFile(path.join(gameDir, 'game.min.js'), oversizedScript);
+    await writeFile(path.join(gameDir, 'assets', 'sprites.atlas'), 'assets/local-hero.png\nsize: 512,512\n');
+    await writeFile(path.join(gameDir, 'assets', 'meta.bin'), Buffer.concat([Buffer.from([0, 1, 2, 0]), Buffer.from('assets/bin-ref.png', 'utf8'), Buffer.from([0])]));
+    await writeFile(
+      path.join(gameDir, 'index.html'),
+      `<!doctype html><html><body><img src="${mediaUrl}"><img src="./assets/local-hero.png"><img src=assets/unquoted.png><img srcset="assets/srcset-a.png,assets/srcset-b.png 2x"><img src="assets/dup.png"><img src="assets/dup.jpg"><img src="assets/bin-ref.png"><script src="./game.min.js"></script><canvas></canvas></body></html>`,
+    );
+
+    const bundle = await buildPublishBundle({
+      dataDirectory: dataDir,
+      kind: 'game',
+      targetId: 'rgba-webp-game',
+      sourcePath: gameDir,
+      entryPath: 'index.html',
+    });
+
+    assert.ok((bundle.optimization?.optimizedMediaCount ?? 0) >= 5, `expected >= 5 compressed rasters, got ${JSON.stringify(bundle.optimization)}`);
+    assert.ok(bundle.totalBytes < oversizedScript.length + largeRgbaPng.length * 3, `expected compressed bundle (${bundle.totalBytes}) well below raw PNGs`);
+
+    const sharedWebp = bundle.files.find(f => f.file === `_shared-assets/${asset.id}-${asset.currentVersionId}.webp`);
+    assert.ok(sharedWebp, 'shared transparent PNG sprite must transcode to .webp without cwebp');
+    assert.equal(sharedWebp.data.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(sharedWebp.data.subarray(8, 12).toString('ascii'), 'WEBP');
+    assert.ok(sharedWebp.data.length < largeRgbaPng.length * 0.4);
+
+    // Decode compressed WebP back to raw RGBA and verify transparent corners & opaque center survived intact.
+    const decoded: Buffer = await sharp(sharedWebp.data).ensureAlpha().raw().toBuffer();
+    assert.equal(decoded[3], 0, 'transparent corner pixel must remain alpha=0');
+    assert.equal(decoded[(256 * w + 256) * 4 + 3], 255, 'opaque center pixel must remain alpha=255');
+
+    // Referenced local >256 KB PNGs (quoted, unquoted HTML `>`, and comma-separated `srcset`) must transcode and rewrite cleanly.
+    const fileSet = new Set(bundle.files.map(f => f.file));
+    for (const stem of ['local-hero', 'unquoted', 'srcset-a', 'srcset-b']) {
+      assert.ok(fileSet.has(`assets/${stem}.webp`), `expected assets/${stem}.webp in bundle`);
+      assert.ok(!fileSet.has(`assets/${stem}.png`), `expected assets/${stem}.png replaced`);
+    }
+    const html = bundle.files.find(f => f.file === 'index.html')!.data.toString('utf8');
+    assert.ok(html.includes('./assets/local-hero.webp'));
+    assert.ok(html.includes('src=assets/unquoted.webp'));
+    assert.ok(html.includes('assets/srcset-a.webp,assets/srcset-b.webp 2x'));
+    assert.ok(html.includes(`_shared-assets/${asset.id}-${asset.currentVersionId}.webp`));
+
+    // >2 MiB script and .atlas text files sharing assets/local-hero.png must also be rewritten cleanly.
+    const bundledScriptFile = bundle.files.find(f => f.file === 'game.min.js')!;
+    assert.ok(bundledScriptFile.data.length > 2 * 1024 * 1024, 'expected >2 MiB script fixture in final bundle');
+    const bundledScriptText = bundledScriptFile.data.toString('utf8');
+    assert.ok(bundledScriptText.includes('assets/local-hero.webp'));
+    assert.ok(!bundledScriptText.includes('assets/local-hero.png'));
+    const bundledAtlasText = bundle.files.find(f => f.file === 'assets/sprites.atlas')!.data.toString('utf8');
+    assert.ok(bundledAtlasText.includes('assets/local-hero.webp'));
+    assert.ok(!bundledAtlasText.includes('assets/local-hero.png'));
+
+    // Raster referenced by an unrewritable binary file must NOT be renamed so binary refs never 404.
+    assert.ok(fileSet.has('assets/bin-ref.png'), 'binary-referenced raster must remain .png');
+    assert.ok(!fileSet.has('assets/bin-ref.webp'), 'binary-referenced raster must not rename to .webp');
+    assert.ok(html.includes('assets/bin-ref.png'));
+
+    // Sibling collision (`dup.png` + `dup.jpg`): exactly one renames to `dup.webp`, the other stays intact with matching HTML ref.
+    assert.ok(fileSet.has('assets/dup.webp'), 'one sibling must transcode to assets/dup.webp');
+    const keptPng = fileSet.has('assets/dup.png');
+    const keptJpg = fileSet.has('assets/dup.jpg');
+    assert.notEqual(keptPng, keptJpg, 'exactly one of dup.png / dup.jpg must remain untouched to prevent overwrite');
+    assert.ok(html.includes('assets/dup.webp'));
+    assert.ok(html.includes(keptPng ? 'assets/dup.png' : 'assets/dup.jpg'));
+
+    // Oversized unreferenced Studio assets/cover.png must be pruned from cloud share bundle.
+    assert.ok(!fileSet.has('assets/cover.png') && !fileSet.has('assets/cover.webp'));
+  } finally {
+    if (prevCwebp === undefined) delete process.env.CWEBP_PATH;
+    else process.env.CWEBP_PATH = prevCwebp;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('game publish bundler es2017 mode bundles ESM/importmap to classic ES2017, externalizes inline scripts, injects polyfill, skips VFS and social meta, and isolates cache key', async () => {
+  clearPublishBundleCache();
+  const root = await mkdtemp(path.join(os.tmpdir(), 'om-bundler-es2017-'));
+  try {
+    const dataDir = path.join(root, 'data');
+    const gameDir = path.join(root, 'game');
+    await mkdir(path.join(gameDir, 'vendor'), { recursive: true });
+    await mkdir(path.join(gameDir, 'levels'), { recursive: true });
+
+    await writeFile(path.join(gameDir, 'vendor', 'engine.js'), 'export const greet = (cfg) => cfg?.label ?? "ok";\n');
+    await writeFile(
+      path.join(gameDir, 'main.js'),
+      [
+        'import { greet } from "engine";',
+        'const merged = { ...{ a: 1 }, label: greet({ label: "xhs" }) };',
+        'try { window.__xhsResult = merged.label; } catch { window.__xhsResult = "err"; }',
+      ].join('\n'),
+    );
+    await writeFile(
+      path.join(gameDir, 'extra.js'),
+      'window.__xhsExtra = (o) => o?.nested ?? 42;\n',
+    );
+    // Add 45 JSON files (> VFS threshold 40) to verify VFS stays disabled in es2017 mode.
+    for (let i = 1; i <= 45; i += 1) {
+      await writeFile(path.join(gameDir, 'levels', `l${i}.json`), JSON.stringify({ id: i }));
+    }
+    await writeFile(
+      path.join(gameDir, 'index.html'),
+      [
+        '<!doctype html>',
+        '<html><head><meta charset="utf-8">',
+        '<script type="importmap">{"imports":{"engine":"./vendor/engine.js"}}</script>',
+        '</head><body>',
+        '<script>window.__inlineVal = ({ a: 1 })?.a ?? 0;</script>',
+        '<script src="./extra.js"></script>',
+        '<script type="module" src="./main.js"></script>',
+        '</body></html>',
+      ].join('\n'),
+    );
+
+    const defaultBundle = await buildPublishBundle({
+      dataDirectory: dataDir,
+      kind: 'game',
+      targetId: 'xhs-es2017-game',
+      sourcePath: gameDir,
+      entryPath: 'index.html',
+    });
+    assert.ok(defaultBundle.files.some(f => f.file === '_om_packs/vfs.js'), 'default bundle should use VFS above 40 files');
+
+    const es2017Bundle = await buildPublishBundle({
+      dataDirectory: dataDir,
+      kind: 'game',
+      targetId: 'xhs-es2017-game',
+      sourcePath: gameDir,
+      entryPath: 'index.html',
+      bundleMode: 'es2017',
+    });
+
+    const fileMap = new Map(es2017Bundle.files.map(f => [f.file, f.data.toString('utf8')]));
+    assert.ok(!es2017Bundle.files.some(f => f.file.startsWith('_om_packs/') || f.file.endsWith('.ompack')), 'es2017 mode must disable VFS');
+    assert.ok(fileMap.has('_om_es2017_polyfill.js'), 'es2017 mode must inject polyfill');
+    assert.ok(fileMap.has('script-1.js'), 'es2017 mode must externalize classic inline script');
+
+    const html = fileMap.get('index.html')!;
+    assert.ok(html.includes('src="./_om_es2017_polyfill.js"'));
+    assert.ok(html.includes('src="./script-1.js"'));
+    assert.doesNotMatch(html, /type\s*=\s*["']module["']/i);
+    assert.doesNotMatch(html, /type\s*=\s*["']importmap["']/i);
+    assert.doesNotMatch(html, /property\s*=\s*["']og:image["']/i, 'es2017 mode must omit remote og:image meta');
+
+    const { parse } = await import('acorn');
+    for (const [file, code] of fileMap.entries()) {
+      if (!file.endsWith('.js')) continue;
+      assert.doesNotThrow(
+        () => parse(code, { ecmaVersion: 2017, sourceType: 'script' }),
+        `expected classic ES2017 script for ${file}`,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('game publish bundler es2017 mode preserves importmap when zero module scripts were converted', async () => {
+  clearPublishBundleCache();
+  const root = await mkdtemp(path.join(os.tmpdir(), 'om-bundler-es2017-keep-im-'));
+  try {
+    const dataDir = path.join(root, 'data');
+    const gameDir = path.join(root, 'game');
+    await mkdir(gameDir, { recursive: true });
+    await writeFile(
+      path.join(gameDir, 'index.html'),
+      [
+        '<!doctype html><html><head>',
+        '<script type="importmap">{"imports":{"unused":"./unused.js"}}</script>',
+        '</head><body><script src="./app.js"></script></body></html>',
+      ].join('\n'),
+    );
+    await writeFile(path.join(gameDir, 'app.js'), 'window.ready = true;\n');
+
+    const bundle = await buildPublishBundle({
+      dataDirectory: dataDir,
+      kind: 'game',
+      targetId: 'xhs-keep-importmap',
+      sourcePath: gameDir,
+      entryPath: 'index.html',
+      bundleMode: 'es2017',
+    });
+    const html = bundle.files.find(f => f.file === 'index.html')!.data.toString('utf8');
+    assert.match(html, /type\s*=\s*["']importmap["']/i, 'importmap must remain intact when no module script was converted');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('game publish bundler es2017 mode preserves non-local URLs in new URL(..., import.meta.url) without mangling while rewriting existing local assets', async () => {
+  clearPublishBundleCache();
+  const root = await mkdtemp(path.join(os.tmpdir(), 'om-bundler-es2017-import-meta-'));
+  try {
+    const dataDir = path.join(root, 'data');
+    const gameDir = path.join(root, 'game');
+    await mkdir(path.join(gameDir, 'src'), { recursive: true });
+
+    await writeFile(path.join(gameDir, 'src', 'sprite.png'), TINY_PNG_BYTES);
+    await writeFile(
+      path.join(gameDir, 'src', 'app.js'),
+      [
+        'window.__URLS = {',
+        '  local: new URL("./sprite.png?v=1", import.meta.url).href,',
+        '  https: new URL("https://cdn.example.com/x.png", import.meta.url).href,',
+        '  data: new URL("data:text/plain,hi", import.meta.url).href,',
+        '  protoRel: new URL("//cdn.example.com/x.png", import.meta.url).href,',
+        '};',
+      ].join('\n'),
+    );
+    await writeFile(
+      path.join(gameDir, 'index.html'),
+      '<!doctype html><html><head><meta charset="utf-8"></head><body><script type="module" src="./src/app.js"></script></body></html>',
+    );
+
+    const bundle = await buildPublishBundle({
+      dataDirectory: dataDir,
+      kind: 'game',
+      targetId: 'xhs-import-meta-urls',
+      sourcePath: gameDir,
+      entryPath: 'index.html',
+      bundleMode: 'es2017',
+    });
+
+    const appFile = bundle.files.find(f => f.file === 'src/app.js');
+    assert.ok(appFile, 'expected bundled src/app.js');
+    const code = appFile.data.toString('utf8');
+
+    // Non-local and special URLs must remain verbatim inside new URL(...), never mangled into ./src/https:/...
+    assert.ok(code.includes('"https://cdn.example.com/x.png"'), `expected verbatim https URL in ${code}`);
+    assert.ok(code.includes('"data:text/plain,hi"'), `expected verbatim data URL in ${code}`);
+    assert.ok(code.includes('"//cdn.example.com/x.png"'), `expected verbatim protocol-relative URL in ${code}`);
+    assert.doesNotMatch(code, /\.\/src\/(?:https?:|data:|cdn\.example\.com)/i, `must not mangle non-local URLs into local paths: ${code}`);
+    assert.doesNotMatch(code, /\bimport\.meta\b/, `must not leave raw import.meta in classic output: ${code}`);
+
+    // Existing local asset next to the module is still rewritten cleanly relative to the entry root.
+    assert.ok(code.includes('"./src/sprite.png?v=1"'), `expected local asset rewrite in ${code}`);
+
+    // Output must parse as valid ES2017 classic JS.
+    const { parse } = await import('acorn');
+    for (const file of bundle.files) {
+      if (!file.file.endsWith('.js')) continue;
+      assert.doesNotThrow(
+        () => parse(file.data.toString('utf8'), { ecmaVersion: 2017, sourceType: 'script' }),
+        `expected classic ES2017 script for ${file.file}`,
+      );
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
