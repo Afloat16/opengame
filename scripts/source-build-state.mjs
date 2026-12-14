@@ -6,8 +6,9 @@ import { lstat, mkdir, readFile, readdir, readlink, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const SOURCE_BUILD_INPUTS = ['package.json', 'package-lock.json', 'studio', 'shared', 'tracking', 'packages/design-system', 'packages/open-design-ui', 'mcp-ui', 'web',
-  'scripts/diagnostic-redaction.mjs',
+export const SOURCE_BUILD_INPUTS = ['package.json', 'package-lock.json', 'studio', 'shared', 'tracking', 'packages/design-system', 'packages/edit-core', 'packages/observability', 'mcp-ui', 'web',
+  'repository-media.json', 'scripts/studio-preview-assets.ts', 'scripts/diagnostic-redaction.mjs',
+  'scripts/build-browser-export.mjs', 'scripts/build-local-edit.mjs', 'scripts/prepare-local-edit.ts',
   'scripts/build-inline-ui.mjs', 'scripts/build-template-cards.mjs', 'scripts/build-template-guide.mjs', 'scripts/source-build-state.mjs'];
 export const SOURCE_BUILD_OUTPUTS = ['studio/build', 'mcp-ui/template-recommendations/build', 'web/inline-video.html'];
 const inputs = SOURCE_BUILD_INPUTS;
@@ -27,7 +28,7 @@ async function fingerprint(root, names, excludeBuild = false) {
     if (info.isDirectory()) {
       for (const child of (await readdir(filename)).sort()) {
         if (child === 'node_modules' || child === '.git' || excludeBuild && (child === 'build'
-          || (name === 'packages/open-design-ui' && child === 'dist')
+          || (name === 'packages/observability' && child === 'dist')
           || path.posix.join(name, child) === 'web/inline-video.html')) continue;
         await visit(path.posix.join(name, child));
       }
@@ -67,18 +68,26 @@ export async function recordDependencies(root) {
   await writeFile(path.join(root, dependenciesReceipt), digest(await readFile(path.join(root, 'package-lock.json'))));
 }
 
+export async function sourceBuildInputsFingerprint(root) {
+  return fingerprint(root, inputs, true);
+}
+
+export async function sourceBuildOutputsFingerprint(root) {
+  return fingerprint(root, outputs);
+}
+
 export async function sourceBuildCurrent(root) {
   const stored = await readOptional(path.join(root, receipt));
   if (!stored || !await readOptional(path.join(root, 'studio/build/index.html'))) return false;
   let saved;
   try { saved = JSON.parse(stored); } catch { return false; }
-  return saved.inputs === await fingerprint(root, inputs, true) && saved.outputs === await fingerprint(root, outputs);
+  return saved.inputs === await sourceBuildInputsFingerprint(root) && saved.outputs === await sourceBuildOutputsFingerprint(root);
 }
 
 export async function recordSourceBuild(root) {
   await mkdir(path.join(root, '.artifacts/install'), { recursive: true });
   await writeFile(path.join(root, receipt), JSON.stringify({
-    inputs: await fingerprint(root, inputs, true), outputs: await fingerprint(root, outputs),
+    inputs: await sourceBuildInputsFingerprint(root), outputs: await sourceBuildOutputsFingerprint(root),
   }) + '\n');
 }
 

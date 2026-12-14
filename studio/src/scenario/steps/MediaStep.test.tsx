@@ -394,10 +394,10 @@ describe('MediaStep', () => {
         }),
       );
 
-      // Browse full collection calls nav.openBlackFriday
-      const browseBtn = Array.from(mounted.container.querySelectorAll('button')).find(b => b.textContent?.includes('Browse full collection'))!;
+      // Browse template library calls nav.openTemplateLibrary
+      const browseBtn = Array.from(mounted.container.querySelectorAll('button')).find(b => b.textContent?.includes('Browse template library'))!;
       await act(async () => { browseBtn.click(); });
-      expect(mocks.nav.openBlackFriday).toHaveBeenCalled();
+      expect(mocks.nav.openTemplateLibrary).toHaveBeenCalled();
     } finally {
       await mounted.unmount();
     }
@@ -924,5 +924,63 @@ describe('MediaStep', () => {
     } finally {
       await mounted.unmount();
     }
+  });
+
+  it('includes live AMR-entitled Go models like account:magi-2 in selectScenarioModels while excluding un-entitled account models', async () => {
+    const { selectScenarioModels } = await import('./stepUtils');
+    const magi2: Model = {
+      id: 'account:magi-2',
+      provider: 'account',
+      modelId: 'magi-2',
+      label: 'Magi-2',
+      modality: 'video',
+      mode: 'text-to-video',
+      source: 'live',
+      maxInputImages: 1,
+    };
+    const lockedSeedance: Model = {
+      id: 'account:seedance-2.5',
+      provider: 'account',
+      modelId: 'seedance-2.5',
+      label: 'Seedance 2.5',
+      modality: 'video',
+      mode: 'text-to-video',
+      source: 'live',
+      maxInputImages: 1,
+    };
+    const lockedImage: Model = {
+      id: 'account:seedream-5.5',
+      provider: 'account',
+      modelId: 'seedream-5.5',
+      label: 'Seedream 5.5',
+      modality: 'image',
+      mode: 'text-to-image',
+      source: 'live',
+    };
+    const catalog = {
+      status: {
+        providers: [
+          {
+            id: 'account',
+            label: 'OpenDesign',
+            available: true,
+            enabled: true,
+            configured: true,
+            credentialSource: 'account' as const,
+            verification: 'unverified' as const,
+            plan: 'go',
+            mediaEntitlement: 'not-included' as const,
+            entitledModelIds: ['account:magi-2'],
+          },
+        ],
+        agents: [],
+        routes: {},
+        capabilities: [],
+      },
+      models: [magi2, lockedSeedance, lockedImage],
+    };
+
+    expect(selectScenarioModels(catalog as any, 'video').map(m => m.id)).toEqual(['account:magi-2']);
+    expect(selectScenarioModels(catalog as any, 'image')).toEqual([]);
   });
 });

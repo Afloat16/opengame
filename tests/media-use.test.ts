@@ -12,15 +12,15 @@ import { saveTrackingPreference } from '../shared/tracking.ts';
 import { uuid } from '../tracking/core.ts';
 
 async function withTelemetryEnvUnlocked<T>(fn: () => Promise<T>): Promise<T> {
-  const prevTelemetry = process.env.OPENMOTION_TELEMETRY;
+  const prevTelemetry = process.env.APP_TELEMETRY;
   const prevDnt = process.env.DO_NOT_TRACK;
-  delete process.env.OPENMOTION_TELEMETRY;
+  delete process.env.APP_TELEMETRY;
   delete process.env.DO_NOT_TRACK;
   try {
     return await fn();
   } finally {
-    if (prevTelemetry === undefined) delete process.env.OPENMOTION_TELEMETRY;
-    else process.env.OPENMOTION_TELEMETRY = prevTelemetry;
+    if (prevTelemetry === undefined) delete process.env.APP_TELEMETRY;
+    else process.env.APP_TELEMETRY = prevTelemetry;
     if (prevDnt === undefined) delete process.env.DO_NOT_TRACK;
     else process.env.DO_NOT_TRACK = prevDnt;
   }
@@ -59,9 +59,8 @@ for (const plan of ['free', 'go'] as const) {
     const checkAttribution = (url: string, entryId: string) => {
       const target = new URL(url);
       assert.equal(target.origin, 'https://open-design.ai');
-      assert.equal(target.pathname, '/cloud/dashboard');
+      assert.equal(target.pathname, '/pricing/');
       assert.equal(target.hash, '');
-      assert.equal(target.searchParams.get('billing'), 'plan');
       assert.equal(target.searchParams.get('od_origin'), PRODUCT_ID);
       assert.equal(target.searchParams.get('od_entry_id'), attributedEntryIdFor(PRODUCT_ID, entryId));
       assert.equal(target.searchParams.get('od_entry_source'), `agent_media_upgrade_${plan}`);
@@ -152,19 +151,19 @@ test('opted-out telemetry returns clean billing URLs without /t/ shortlinks or _
   await saveTrackingPreference(store.directory, false);
 
   const inspected = await mediaUse(store, { action: 'inspect' });
-  assert.equal(inspected.upgrade?.url, cleanBillingUrl('d'));
+  assert.equal(inspected.upgrade?.url, cleanBillingUrl('p'));
   assert.equal(Object.hasOwn(inspected, '_upgradeLinkResult'), false);
 
-  const prevEnv = process.env.OPENMOTION_TELEMETRY;
+  const prevEnv = process.env.APP_TELEMETRY;
   await saveTrackingPreference(store.directory, true);
-  process.env.OPENMOTION_TELEMETRY = '0';
+  process.env.APP_TELEMETRY = '0';
   try {
     const envOptedOut = await mediaUse(store, { action: 'inspect' });
-    assert.equal(envOptedOut.upgrade?.url, cleanBillingUrl('d'));
+    assert.equal(envOptedOut.upgrade?.url, cleanBillingUrl('p'));
     assert.equal(Object.hasOwn(envOptedOut, '_upgradeLinkResult'), false);
   } finally {
-    if (prevEnv === undefined) delete process.env.OPENMOTION_TELEMETRY;
-    else process.env.OPENMOTION_TELEMETRY = prevEnv;
+    if (prevEnv === undefined) delete process.env.APP_TELEMETRY;
+    else process.env.APP_TELEMETRY = prevEnv;
   }
 })));
 

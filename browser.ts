@@ -16,6 +16,7 @@ import {
   type BrowserScreenshotResult,
   type WebPageState,
 } from './shared/browser.ts';
+import { runtimeEnv } from './shared/runtime-env.ts';
 
 /** Plugins resolve browser dependencies from their managed runtime, not the read-only checkout. */
 export async function browserAutomation(runtimeRoot: string) {
@@ -24,14 +25,89 @@ export async function browserAutomation(runtimeRoot: string) {
   return (await import(pathToFileURL(require.resolve('puppeteer-core')).href)).default as typeof import('puppeteer-core').default;
 }
 
-export async function browserExecutable() {
-  const candidates = [process.env.MOTION_BROWSER_PATH, process.env.HYPERFRAMES_BROWSER_PATH,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-    process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'Google/Chrome/Application/chrome.exe'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google/Chrome/Application/chrome.exe')];
-  for (const candidate of candidates) if (candidate) { try { await access(candidate, constants.X_OK); return candidate; } catch {} }
-  throw new Error('未找到 Chrome / Chromium，请安装浏览器或配置 MOTION_BROWSER_PATH。');
+/** Check Chromium's own Linux sandbox status before opening project content. */
+export async function requireLinuxChromiumSandbox(browser: Browser): Promise<void> {
+  try {
+    const page = await browser.newPage();
+    await page.goto('chrome://sandbox/', { waitUntil: 'domcontentloaded', timeout: 5000 });
+    const status = await page.waitForFunction(() => {
+      const rows = new Map(Array.from(document.querySelectorAll<HTMLTableRowElement>('tr'), ({ cells }) => [
+        cells[0]?.textContent?.trim(), cells[1]?.textContent?.trim(),
+      ] as const));
+      const required = ['PID namespaces', 'Network namespaces', 'Seccomp-BPF sandbox'];
+      if (!required.every(name => rows.has(name))) return null;
+      return { active: required.every(name => rows.get(name) === 'Yes') };
+    }, { timeout: 5000 });
+    if (!(await status.jsonValue()).active) throw new Error('Chromium reported an inactive sandbox layer.');
+    await page.close();
+  } catch (cause) {
+    await browser.close().catch(() => {});
+    throw new Error('Could not verify active Chromium PID and network namespaces and Seccomp-BPF sandboxing.', { cause });
+  }
+}
+
+export type BrowserExecutableOptions = {
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  probe?: (candidate: string) => Promise<boolean>;
+};
+
+export function browserExecutableCandidates(
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const join = platform === 'win32' ? path.win32.join : path.join;
+  const winRoots = [
+    env.PROGRAMFILES ?? env.ProgramFiles,
+    env['PROGRAMFILES(X86)'] ?? env['ProgramFiles(x86)'],
+    env.LOCALAPPDATA ?? env.LocalAppData,
+  ].filter((root): root is string => Boolean(root));
+  const winCandidates = platform === 'win32' || winRoots.length > 0
+    ? [
+      ...winRoots.map(root => join(root, 'Google/Chrome/Application/chrome.exe')),
+      ...winRoots.map(root => join(root, 'Microsoft/Edge/Application/msedge.exe')),
+      ...winRoots.map(root => join(root, 'BraveSoftware/Brave-Browser/Application/brave.exe')),
+    ]
+    : [];
+  const platformCandidates = platform === 'darwin'
+    ? [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    ]
+    : platform === 'linux'
+      ? [
+        '/usr/bin/google-chrome',
+        '/usr/bin/google-chrome-stable',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        '/usr/bin/microsoft-edge',
+        '/usr/bin/microsoft-edge-stable',
+        '/snap/bin/chromium',
+      ]
+      : [];
+  const raw = [
+    runtimeEnv.with(env).get('browserPath'),
+    env.HYPERFRAMES_BROWSER_PATH,
+    ...platformCandidates,
+    ...winCandidates,
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return [...new Set(raw)];
+}
+
+export async function browserExecutable(options: BrowserExecutableOptions = {}) {
+  const candidates = browserExecutableCandidates(options.env, options.platform);
+  const probe = options.probe ?? (async (candidate: string) => {
+    try { await access(candidate, constants.X_OK); return true; } catch { return false; }
+  });
+  for (const candidate of candidates) {
+    if (await probe(candidate)) return candidate;
+  }
+  throw Object.assign(
+    new Error('GAME_BROWSER_UNAVAILABLE: Local Chrome, Chromium, or Microsoft Edge was not found. Install a Chromium-based browser or set APP_BROWSER_PATH.'),
+    { code: 'GAME_BROWSER_UNAVAILABLE', applied: false },
+  );
 }
 
 type TabViewport = { width: number; height: number; deviceScaleFactor: number };

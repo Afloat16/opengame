@@ -11,6 +11,7 @@ import {
   type DesktopMenuAction,
 } from '../../shared/platform-host.ts';
 import { createDesktopDiagnosticZip, DesktopLogger } from './logger.ts';
+import { openScopedPreview, trustedPreviewPage } from './local-preview.ts';
 import { buildDesktopMenuTemplate } from './menu.ts';
 import {
   buildMainWindowOptions,
@@ -18,6 +19,7 @@ import {
   normalizeDesktopPlatform,
   resolveDesktopChrome,
 } from './platform.ts';
+import { runtimeEnv } from '../../shared/runtime-env.ts';
 import { DesktopSidecarManager } from './sidecar.ts';
 import { SplashController } from './splash.ts';
 import { DesktopUpdaterController } from './updater.ts';
@@ -50,7 +52,7 @@ function resolveLogDir(): string {
 }
 
 function resolveDataDir(): string {
-  return process.env.MOTION_DATA_DIR?.trim() || path.join(app.getPath('userData'), 'workspace-data');
+  return runtimeEnv.get('dataDir') || path.join(app.getPath('userData'), 'workspace-data');
 }
 
 function resolveIconPath(): string | undefined {
@@ -79,7 +81,7 @@ if (!singleLock) {
 const appRoot = resolveAppRoot();
 const logDir = resolveLogDir();
 const dataDir = resolveDataDir();
-const linuxCustomTitleBar = process.env.MOTION_LINUX_NATIVE_FRAME !== '1';
+const linuxCustomTitleBar = !runtimeEnv.bool('linuxNativeFrame');
 const releaseChannel: DesktopAppInfo['releaseChannel'] =
   !app.isPackaged ? 'dev' : app.getVersion().includes('-') ? 'beta' : 'stable';
 
@@ -469,7 +471,7 @@ async function startBackendAndOpenWindow(): Promise<void> {
     const agentsCount = installedAgents.length;
     const account = fetchedAccount ?? { state: 'signed-out' };
 
-    const forceSignIn = process.env.MOTION_DESKTOP_FORCE_SIGNIN === '1';
+    const forceSignIn = runtimeEnv.bool('desktopForceSignin');
     const isSignedIn = account.state === 'signed-in' && !forceSignIn;
 
     if (isSignedIn) {
@@ -584,6 +586,16 @@ function registerIpc(): void {
   ipcMain.handle('openmotion:export-logs', () => exportLogsWithDialog());
   ipcMain.handle('openmotion:open-logs-folder', () => openLogsFolder());
   ipcMain.handle('openmotion:open-external', (_event, url: string) => openExternalSafe(url));
+  ipcMain.handle('openmotion:open-local-preview-file', async (event, file) => {
+    const frame = event.senderFrame;
+    const trusted = () => Boolean(mainWindow?.isFocused() && event.sender === mainWindow.webContents && frame
+      && frame === event.sender.mainFrame && trustedPreviewPage(frame.url, sidecar.appUrl));
+    if (!trusted()) throw new Error('A Studio window is required');
+    await openScopedPreview(dataDir, file, filename => {
+      if (!trusted()) throw new Error('The Studio window changed');
+      return shell.openPath(filename);
+    });
+  });
   ipcMain.handle('openmotion:splash-retry', () => {
     void startBackendAndOpenWindow();
   });
