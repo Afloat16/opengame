@@ -5,17 +5,26 @@ import { readFileSync, watch } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createTracker, slug, uuid } from '../tracking/core.ts';
 import type { Entry } from '../tracking/core.ts';
-import { createNodeTracking, loadIdentity, parsePosthogEndpoint, type PosthogEndpoint } from '../tracking/node.ts';
+import {
+  createNodeTracking,
+  DEFAULT_TRACERT_ENDPOINT,
+  loadIdentity,
+  parsePosthogEndpoint,
+  parseTracertEndpoint,
+  type PosthogEndpoint,
+  type TracertEndpoint,
+} from '../tracking/node.ts';
 import { loadDeviceIdentity } from '../tracking/device.ts';
 import { omEvents } from '../tracking/events.ts';
-import { VERSION } from '../preview.ts';
+import { VERSION } from './version.ts';
 import { APP_COMMIT } from './build-info.ts';
 import { resolveProviderSetupEntry } from './workspace-url.ts';
 import type { HostContext } from '../tracking/host.ts';
+import { runtimeEnv } from './runtime-env.ts';
 
 export type OmTracking = ReturnType<typeof createTracker<typeof omEvents>>;
 export function trackingLockReason() {
-  return ['0', 'false', 'off'].includes(process.env.OPENMOTION_TELEMETRY?.toLowerCase() ?? '') || process.env.DO_NOT_TRACK === '1'
+  return ['0', 'false', 'off'].includes(runtimeEnv.get('telemetry')?.toLowerCase() ?? '') || process.env.DO_NOT_TRACK === '1'
     ? 'environment' as const : null;
 }
 export function trackingLocked() { return trackingLockReason() !== null; }
@@ -55,19 +64,50 @@ export async function saveTrackingPreference(directory: string, enabled: boolean
 export function resolvePosthogConfig(envVars: NodeJS.ProcessEnv = process.env): PosthogEndpoint | null {
   try {
     const testing = Boolean(envVars.NODE_TEST_CONTEXT) || envVars.NODE_ENV === 'test';
-    const env = envVars.OPENMOTION_TRACKING_ENV ?? (testing ? 'test' : 'production');
-    const custom = envVars.OPENMOTION_POSTHOG_HOST !== undefined || envVars.OPENMOTION_POSTHOG_KEY !== undefined;
+    const vars = runtimeEnv.with(envVars);
+    const env = vars.raw('trackingEnv') ?? (testing ? 'test' : 'production');
+    const custom = vars.isSet('posthogHost') || vars.isSet('posthogKey');
+    if (!custom && (vars.raw('tracertEndpoint') || vars.raw('tracertSpmA'))) return null;
     // Public write-only configuration only; malformed/missing configuration disables telemetry, not the application.
     const config = custom
-      ? { host: envVars.OPENMOTION_POSTHOG_HOST, token: envVars.OPENMOTION_POSTHOG_KEY, geoip: envVars.OPENMOTION_GEOIP === '1' }
+      ? { host: vars.raw('posthogHost'), token: vars.raw('posthogKey'), geoip: vars.raw('geoip') === '1' }
       : JSON.parse(readFileSync(new URL('./tracking-config.json', import.meta.url), 'utf8')) as { host?: string; token?: string; geoip?: boolean };
     if (!config.host || !config.token) return null;
     return parsePosthogEndpoint({
       host: config.host,
       token: config.token,
       env,
-      testRunId: envVars.OPENMOTION_TRACKING_TEST_RUN_ID,
+      testRunId: vars.raw('trackingTestRunId'),
       geoip: config.geoip,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function resolveTracertConfig(envVars: NodeJS.ProcessEnv = process.env): TracertEndpoint | null {
+  try {
+    const testing = Boolean(envVars.NODE_TEST_CONTEXT) || envVars.NODE_ENV === 'test';
+    const vars = runtimeEnv.with(envVars);
+    const env = vars.raw('trackingEnv') ?? (testing ? 'test' : 'production');
+    const customPosthog = vars.raw('posthogHost') !== undefined || vars.raw('posthogKey') !== undefined;
+    const customTracert = vars.raw('tracertEndpoint') !== undefined || vars.raw('tracertSpmA') !== undefined;
+    if (customPosthog && !customTracert) return null;
+    // Public write-only configuration only; malformed/missing configuration disables this sink, not the application.
+    const config = customTracert
+      ? {
+          endpoint: vars.raw('tracertEndpoint') ?? DEFAULT_TRACERT_ENDPOINT,
+          spmA: vars.raw('tracertSpmA'),
+        }
+      : (JSON.parse(readFileSync(new URL('./tracking-config.json', import.meta.url), 'utf8')) as {
+          tracert?: { endpoint?: string; spmA?: string | number };
+        }).tracert;
+    if (!config?.endpoint || config.spmA === undefined || config.spmA === '') return null;
+    return parseTracertEndpoint({
+      endpoint: config.endpoint,
+      spmA: config.spmA,
+      env,
+      testRunId: vars.raw('trackingTestRunId'),
     });
   } catch {
     return null;
@@ -79,18 +119,21 @@ export async function createAppTracking(directory: string, entrypoint: Entry): P
   if (trackingLocked()) return disabled();
   try {
     const testing = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
-    if (testing && !process.env.OPENMOTION_TRACKING_TEST_RUN_ID) return disabled();
-    const endpoint = resolvePosthogConfig(process.env);
-    if (!endpoint) return disabled();
+    if (testing && !runtimeEnv.has('trackingTestRunId')) return disabled();
+    const posthog = resolvePosthogConfig(process.env);
+    const tracert = resolveTracertConfig(process.env);
+    if (!posthog && !tracert) return disabled();
+    const primary = posthog ?? tracert!;
     const tracking = createNodeTracking({ registry: omEvents, entrypoint, enabled: true,
       identity: await loadIdentity(path.join(directory, 'tracking')), appVersion: VERSION, appCommit: APP_COMMIT,
       source: () => {
         try { return JSON.parse(readFileSync(path.join(directory, 'tracking/identity.json'), 'utf8')).utm_source; }
         catch { return null; }
       }, device: loadDeviceIdentity,
-      host: endpoint.url.href, token: endpoint.token, geoip: endpoint.geoip,
+      ...(posthog ? { host: posthog.url.href, token: posthog.token, geoip: posthog.geoip } : {}),
+      ...(tracert ? { tracert: { endpoint: tracert.url.href, spmA: tracert.spmA } } : {}),
       isEnabled: () => !trackingLocked() && trackingPreference(directory),
-      env: endpoint.env, testRunId: endpoint.testRunId });
+      env: primary.env, testRunId: primary.testRunId });
     const changes = watch(path.join(directory, 'tracking'), { persistent: false }, () => { tracking.enabled(); });
     changes.on('error', () => tracking.setEnabled(false));
     const close = tracking.close;

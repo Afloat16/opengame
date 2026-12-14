@@ -1,10 +1,8 @@
 import {
   designRoutes,
-  type DesignComment, type DesignCommentAnchor, type DesignDeployMode,
-  type DesignDeploymentRecord, type DesignDeployStatusResponse, type DesignEditorApp,
-  type DesignExportFormat, type DesignProject, type DesignProjectDetail, type DesignScenarioId,
-  type DesignSkillSummary, type DesignSystemSummary, type DesignTemplateSummary,
-  type DesignVersion,
+  type DesignComment, type DesignCommentAnchor, type DesignEditorApp, type DesignExportFormat,
+  type DesignProject, type DesignProjectDetail, type DesignScenarioId, type DesignSkillSummary,
+  type DesignSystemSummary, type DesignTemplateSummary, type DesignVersion,
 } from '../../../shared/design-project';
 import { isClientCacheEnabled } from '../utils/clientCacheMode';
 
@@ -44,8 +42,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     try {
       const payload = await res.json();
       if (payload?.error?.code) code = String(payload.error.code);
+      else if (typeof payload?.code === 'string') code = payload.code;
       if (payload?.error?.message) message = String(payload.error.message);
       else if (typeof payload?.error === 'string') message = payload.error;
+      else if (typeof payload?.message === 'string') message = payload.message;
     } catch { /* non-JSON error body */ }
     throw new DesignApiError(code, message, res.status);
   }
@@ -264,8 +264,16 @@ export const designClient = {
       throw new DesignApiError(code, message, res.status);
     }
     const disposition = res.headers.get('content-disposition') ?? '';
-    const match = /filename="([^"]+)"/i.exec(disposition);
-    const filename = match?.[1] ?? `design.${input.format === 'open-design' ? 'zip' : input.format}`;
+    const utf8Match = /filename\*=UTF-8''([^;\s]+)/i.exec(disposition);
+    const plainMatch = /filename="([^"]+)"/i.exec(disposition);
+    let filename = plainMatch?.[1] ?? `design.${input.format === 'open-design' ? 'zip' : input.format}`;
+    if (utf8Match?.[1]) {
+      try {
+        filename = decodeURIComponent(utf8Match[1]);
+      } catch {
+        // Keep plain fallback filename when header encoding is malformed.
+      }
+    }
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -288,33 +296,4 @@ export const designClient = {
       method: 'POST',
       body: JSON.stringify({ editorId }),
     }),
-  getDeployment: (id: string, options?: { filePath?: string; refresh?: boolean }) => {
-    const query = new URLSearchParams();
-    if (options?.filePath) query.set('filePath', options.filePath);
-    if (options?.refresh) query.set('refresh', '1');
-    const suffix = query.toString();
-    return requestJson<DesignDeployStatusResponse>(
-      suffix ? `${designRoutes.deploy(id)}?${suffix}` : designRoutes.deploy(id),
-    );
-  },
-  deployProject: (
-    id: string,
-    payload: { filePath?: string; workspaceId?: string; deployMode?: DesignDeployMode; name?: string } = {},
-  ) =>
-    requestJson<{
-      deployment: DesignDeploymentRecord;
-      url: string | null;
-      updated: boolean;
-    }>(designRoutes.deploy(id), {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  unpublishProject: (id: string, payload: { filePath?: string } = {}) =>
-    requestJson<{ deployment: DesignDeploymentRecord }>(
-      designRoutes.deploy(id),
-      {
-        method: 'DELETE',
-        body: JSON.stringify(payload),
-      },
-    ),
 };

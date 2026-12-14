@@ -3,15 +3,21 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 import type { Modality } from '../shared/gateway.ts';
+import {
+  mediaGenerationInvalidParams,
+  mediaGenerationInvalidReasons,
+  type MediaGenerationInvalidParam,
+  type MediaGenerationInvalidReason,
+} from '../tracking/tool-field-enums.ts';
 
 export type ErrorSource = 'api' | 'storage' | 'download' | 'local';
-export type InvalidRequestReason = 'model_unavailable' | 'model_edits_unsupported';
+export type InvalidRequestReason = MediaGenerationInvalidReason;
 export class ProviderError extends Error {
   status?: number;
   upstreamCode?: string;
   errorSource?: ErrorSource;
   retryAfterMs?: number;
-  invalidParam?: string;
+  invalidParam?: MediaGenerationInvalidParam;
   invalidReason?: InvalidRequestReason;
   constructor(
     message: string,
@@ -29,7 +35,7 @@ export class ProviderError extends Error {
     if (retryAfterMs !== undefined) this.retryAfterMs = retryAfterMs;
     const boundedParam = boundedInvalidParam(invalidParam);
     if (boundedParam) this.invalidParam = boundedParam;
-    if (invalidReason === 'model_unavailable' || invalidReason === 'model_edits_unsupported') {
+    if (invalidReason && VALID_INVALID_REASONS.has(invalidReason)) {
       this.invalidReason = invalidReason;
     }
   }
@@ -45,24 +51,22 @@ export type ErrorTelemetryMeta = {
 };
 const upstreamCodePattern = /^[A-Za-z0-9_-]{1,64}$/;
 /** Fixed allowlist of media request parameter names that may be surfaced from upstream 400 validation issues. */
-const SAFE_INVALID_PARAMS = new Set([
-  'model', 'prompt', 'images', 'ratio', 'aspect_ratio', 'duration',
-  'resolution', 'generate_audio', 'size', 'output', 'quality',
-  'background', 'voice', 'music_length_ms', 'duration_seconds',
-  'loop', 'prompt_influence', 'text',
-]);
+const SAFE_INVALID_PARAMS: ReadonlySet<string> = new Set(mediaGenerationInvalidParams);
+const VALID_INVALID_REASONS: ReadonlySet<string> = new Set(mediaGenerationInvalidReasons);
 /** Validate a bounded structured upstream error code for telemetry attribution. */
 export function boundedUpstreamCode(raw: unknown): string | undefined {
   return typeof raw === 'string' && upstreamCodePattern.test(raw) ? raw : undefined;
 }
 /** Map an upstream validation issue path/param to an allowlisted parameter name without echoing raw provider text. */
-export function boundedInvalidParam(raw: unknown): string | undefined {
+export function boundedInvalidParam(raw: unknown): MediaGenerationInvalidParam | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return undefined;
-  if (SAFE_INVALID_PARAMS.has(trimmed)) return trimmed;
+  if (SAFE_INVALID_PARAMS.has(trimmed)) return trimmed as MediaGenerationInvalidParam;
   const firstSegment = trimmed.split('.')[0];
-  return firstSegment && SAFE_INVALID_PARAMS.has(firstSegment) ? firstSegment : undefined;
+  return firstSegment && SAFE_INVALID_PARAMS.has(firstSegment)
+    ? firstSegment as MediaGenerationInvalidParam
+    : undefined;
 }
 /** Classify known AMR `path=model` rejection causes internally without retaining or echoing raw upstream text. */
 export function classifyInvalidIssueReason(invalidParam: string | undefined, rawMessage: unknown): InvalidRequestReason | undefined {
@@ -136,11 +140,19 @@ export function withErrorMeta<T extends Error>(error: T, meta: ErrorTelemetryMet
 }
 export type Fetcher = typeof fetch;
 const TRANSIENT_NETWORK_CODE = /^(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_SSL_(?:BAD_RECORD_MAC|DECRYPTION_FAILED_OR_BAD_RECORD_MAC|UNEXPECTED_EOF_WHILE_READING)|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET|CLOSED|DESTROYED))/;
+const PRE_CONNECT_NETWORK_CODE = /^(?:UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)$/;
 const TRANSIENT_TLS_CODE = /^ERR_TLS_(?!CERT_)/;
 // Any non-transient TLS/SSL/cert/undici error code must NOT fall through to the generic `fetch failed`
 // message match (undici wraps every failed fetch as `TypeError('fetch failed', { cause })`).
 const PERMANENT_TRANSPORT_CODE = /^(?:CERT_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_TLS_|ERR_SSL_|UND_ERR_)/;
 const IN_PROGRESS_IDEMPOTENCY_CODES = new Set(['request_in_progress', 'output_recovery_pending']);
+const RETRYABLE_SUBMIT_BUSY_CODES = new Set([
+  'server_busy',
+  'provider_concurrency_exceeded',
+  'upstream_capacity_unavailable',
+  'upstream_rate_limited',
+  'service_unavailable',
+]);
 
 export function parseRetryAfterMs(headerValue: string | null | undefined, maxMs = 15_000): number | undefined {
   if (!headerValue) return undefined;
@@ -159,6 +171,80 @@ function isTerminatedStreamMessage(message: unknown): boolean {
   const trimmed = message.trim();
   return /^terminated$/i.test(trimmed) || /\b(?:stream|connection|socket)\s+terminated\b/i.test(trimmed);
 }
+
+export function isPreConnectNetworkError(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  if (status !== undefined) return false;
+  const cause = (error as { cause?: { code?: unknown; name?: unknown; message?: unknown; cause?: { code?: unknown; name?: unknown; message?: unknown } } })?.cause;
+  const codes = [
+    (error as { code?: unknown })?.code,
+    cause?.code,
+    cause?.cause?.code,
+  ];
+  if (codes.some(code => typeof code === 'string' && PRE_CONNECT_NETWORK_CODE.test(code))) return true;
+  const names = [
+    (error as { name?: unknown })?.name,
+    cause?.name,
+    cause?.cause?.name,
+  ];
+  if (names.some(name => name === 'ConnectTimeoutError')) return true;
+  const messages = [(error as Error)?.message, cause?.message, cause?.cause?.message];
+  return messages.some(message => typeof message === 'string' && /connect timeout/i.test(message));
+}
+
+type UndiciUploadTransport = {
+  fetch: (input: unknown, init?: Record<string, unknown>) => Promise<unknown>;
+  Agent: new (options: { connectTimeout: number; keepAliveTimeout: number }) => { close?: () => Promise<void> };
+  EnvHttpProxyAgent: new (options: { connectTimeout: number; keepAliveTimeout: number }) => { close?: () => Promise<void> };
+};
+const MEDIA_UPLOAD_CONNECT_TIMEOUT_MS = 30_000;
+const MEDIA_UPLOAD_KEEP_ALIVE_MS = 4_000;
+let undiciUploadTransportPromise: Promise<UndiciUploadTransport | null> | undefined;
+let cachedUploadDispatcherKey: string | undefined;
+let cachedUploadDispatcher: { close?: () => Promise<void> } | undefined;
+
+function loadUndiciUploadTransport(): Promise<UndiciUploadTransport | null> {
+  if (!undiciUploadTransportPromise) {
+    undiciUploadTransportPromise = import('undici')
+      .then(mod => (typeof mod.fetch === 'function' && typeof mod.Agent === 'function' && typeof mod.EnvHttpProxyAgent === 'function'
+        ? mod as unknown as UndiciUploadTransport
+        : null))
+      .catch(() => null);
+  }
+  return undiciUploadTransportPromise;
+}
+
+function uploadProxySignature(): string {
+  return [
+    process.env.HTTPS_PROXY ?? '',
+    process.env.https_proxy ?? '',
+    process.env.HTTP_PROXY ?? '',
+    process.env.http_proxy ?? '',
+    process.env.NO_PROXY ?? '',
+    process.env.no_proxy ?? '',
+  ].join('\0');
+}
+
+/**
+ * Proxy-aware fetch with a 30s TCP/TLS connect timeout (Node's built-in global `fetch`
+ * defaults to undici's 10s `connectTimeout`, which frequently trips on high-latency or
+ * proxied networks during reference uploads and media submissions). Falls back to global
+ * `fetch` if `undici` is unavailable in the runtime.
+ */
+export const mediaUploadFetch: Fetcher = async (input, init) => {
+  const undici = await loadUndiciUploadTransport();
+  if (!undici) return fetch(input, init);
+  const sig = uploadProxySignature();
+  if (!cachedUploadDispatcher || cachedUploadDispatcherKey !== sig) {
+    const prev = cachedUploadDispatcher;
+    const hasProxy = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy);
+    const options = { connectTimeout: MEDIA_UPLOAD_CONNECT_TIMEOUT_MS, keepAliveTimeout: MEDIA_UPLOAD_KEEP_ALIVE_MS };
+    cachedUploadDispatcher = hasProxy ? new undici.EnvHttpProxyAgent(options) : new undici.Agent(options);
+    cachedUploadDispatcherKey = sig;
+    void prev?.close?.().catch(() => {});
+  }
+  return await undici.fetch(input, { ...(init ?? {}), dispatcher: cachedUploadDispatcher }) as Response;
+};
 
 export function isTransientNetworkError(error: unknown): boolean {
   const status = (error as { status?: number })?.status;
@@ -191,7 +277,7 @@ export async function retryRead<T>(
       const status = (error as { status?: number }).status;
       const transient = status === undefined
         ? isTransientNetworkError(error)
-        : status === 429 || status >= 500;
+        : status === 408 || status === 429 || (status >= 500 && status <= 599);
       if (signal.aborted || !transient || attempt >= attempts) throw error;
       await reconnecting?.();
       signal.throwIfAborted();
@@ -209,7 +295,9 @@ export async function retryRead<T>(
  * - If AMR replies HTTP 409 `request_in_progress` / `output_recovery_pending` (because the prior attempt
  *   is still finishing on the server), waits per `Retry-After` and retries with the SAME `Idempotency-Key`
  *   until AMR replays the original `202 { task_id }` (up to `maxInProgressRetries`, default 6).
- * - Never retries HTTP 4xx/5xx errors or non-official custom origins (`enabled: false`).
+ * - When `maxBusyRetries > 0` is explicitly set (e.g. spatial submissions), also performs bounded retries on
+ *   HTTP 429/503 responses with retryable busy codes (`server_busy`, `upstream_capacity_unavailable`, etc.).
+ * - Otherwise never retries HTTP 4xx/5xx errors or non-official custom origins (`enabled: false`).
  */
 export async function retryIdempotentSubmit<T>(
   submit: (attempt: number) => Promise<T>,
@@ -218,15 +306,18 @@ export async function retryIdempotentSubmit<T>(
     enabled: boolean;
     maxNetworkRetries?: number;
     maxInProgressRetries?: number;
+    maxBusyRetries?: number;
     baseDelayMs?: number;
     onRetry?: () => Promise<void>;
   },
 ): Promise<T> {
   const maxNetworkRetries = options.enabled ? (options.maxNetworkRetries ?? 3) : 0;
   const maxInProgressRetries = options.enabled ? (options.maxInProgressRetries ?? 6) : 0;
+  const maxBusyRetries = options.enabled ? (options.maxBusyRetries ?? 0) : 0;
   const baseDelayMs = options.baseDelayMs ?? 2000;
   let networkRetries = 0;
   let inProgressRetries = 0;
+  let busyRetries = 0;
   for (let attempt = 1; ; attempt++) {
     try {
       return await submit(attempt);
@@ -242,6 +333,12 @@ export async function retryIdempotentSubmit<T>(
         waitMs = options.baseDelayMs !== undefined
           ? options.baseDelayMs
           : (retryAfterMs !== undefined ? Math.min(retryAfterMs, 15_000) : Math.min(3000 * inProgressRetries, 10_000));
+      } else if ((status === 429 || status === 503) && upstreamCode && RETRYABLE_SUBMIT_BUSY_CODES.has(upstreamCode)) {
+        if (busyRetries >= maxBusyRetries) throw error;
+        busyRetries++;
+        waitMs = options.baseDelayMs !== undefined
+          ? options.baseDelayMs
+          : (retryAfterMs !== undefined ? Math.min(retryAfterMs, 15_000) : Math.min(3000 * busyRetries, 15_000));
       } else if (status === undefined && isTransientNetworkError(error)) {
         if (networkRetries >= maxNetworkRetries) throw error;
         networkRetries++;
@@ -420,7 +517,13 @@ export async function resolvePublicAddresses(
   return addresses;
 }
 
-export async function publicProviderFetch(raw: Parameters<Fetcher>[0], init: RequestInit = {}, idleTimeoutMs = 60_000, maxBytes = MAX_MEDIA_BYTES): Promise<Response> {
+export async function publicProviderFetch(
+  raw: Parameters<Fetcher>[0],
+  init: RequestInit = {},
+  idleTimeoutMs = 60_000,
+  maxBytes = MAX_MEDIA_BYTES,
+  onResponseHeaders?: (status: number) => void,
+): Promise<Response> {
   const url = new URL(String(raw)); providerOrigin(url.origin);
   const lookupSignal = init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
   const addresses = await resolvePublicAddresses(url.hostname.replace(/^\[|\]$/g, ''), lookupSignal, 'Provider points to a non-public address');
@@ -430,6 +533,7 @@ export async function publicProviderFetch(raw: Parameters<Fetcher>[0], init: Req
         if ((options as { all?: boolean }).all) (done as Function)(null, addresses);
         else done(null, addresses[0].address, addresses[0].family);
       } }, res => {
+      onResponseHeaders?.(res.statusCode ?? 502);
       const chunks: Buffer[] = []; let size = 0;
       res.on('data', (chunk: Buffer) => { size += chunk.length; if (size > maxBytes) res.destroy(new Error(`Provider response exceeds ${maxBytes / 1024 / 1024} MB`)); else chunks.push(chunk); });
       res.on('error', reject);
@@ -444,13 +548,38 @@ export async function publicProviderFetch(raw: Parameters<Fetcher>[0], init: Req
   });
 }
 export const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
+/** Parse and validate a redirect Location against a base URL, enforcing clean public HTTPS without credentials. */
+export function resolveSafeMediaRedirectUrl(location: string, base: URL, label = 'Generated media'): string {
+  const rawLocation = location.trim();
+  if (!rawLocation) throw new Error(`${label} redirect Location URL is empty`);
+  let parsed: URL;
+  try {
+    parsed = new URL(rawLocation, base);
+  } catch {
+    throw new Error(`${label} redirect Location URL is invalid`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || (parsed.port && parsed.port !== '443')) {
+    throw new Error(`${label} redirect URL must use clean public HTTPS without credentials`);
+  }
+  return parsed.href;
+}
 /** Streaming, credential-free transport for resumable media. Validate and pin every redirect's DNS. */
-export async function streamMedia(raw: string, init: RequestInit, redirects = 0): Promise<Response> {
+export async function streamMedia(
+  raw: string,
+  init: RequestInit,
+  redirects = 0,
+  dependencies: {
+    resolveAddresses?: typeof resolvePublicAddresses;
+    requestGet?: typeof https.get;
+  } = {},
+): Promise<Response> {
   const url = new URL(raw); providerOrigin(url.origin);
   const lookupSignal = init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
-  const addresses = await resolvePublicAddresses(url.hostname.replace(/^\[|\]$/g, ''), lookupSignal, 'Generated media points to a non-public address');
+  const resolveAddresses = dependencies.resolveAddresses ?? resolvePublicAddresses;
+  const requestGet = dependencies.requestGet ?? https.get;
+  const addresses = await resolveAddresses(url.hostname.replace(/^\[|\]$/g, ''), lookupSignal, 'Generated media points to a non-public address');
   return new Promise<Response>((resolve, reject) => {
-    const req = https.get(url, { headers: Object.fromEntries(new Headers(init.headers)), signal: init.signal ?? undefined,
+    const req = requestGet(url, { headers: Object.fromEntries(new Headers(init.headers)), signal: init.signal ?? undefined,
       lookup: (_host, options, done) => {
         if ((options as { all?: boolean }).all) (done as Function)(null, addresses);
         else done(null, addresses[0].address, addresses[0].family);
@@ -459,7 +588,14 @@ export async function streamMedia(raw: string, init: RequestInit, redirects = 0)
       if (status >= 300 && status < 400 && res.headers.location) {
         res.resume();
         if (redirects >= 3) { reject(new Error('Too many media redirects')); return; }
-        streamMedia(new URL(res.headers.location, url).href, init, redirects + 1).then(resolve, reject); return;
+        let nextUrl: string;
+        try {
+          nextUrl = resolveSafeMediaRedirectUrl(String(res.headers.location), url, 'Generated media');
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Generated media redirect Location URL is invalid'));
+          return;
+        }
+        streamMedia(nextUrl, init, redirects + 1, dependencies).then(resolve, reject); return;
       }
       resolve(new Response([204, 205, 304].includes(status) ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>, { status,
         headers: Object.fromEntries(Object.entries(res.headers).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) }));
@@ -489,7 +625,14 @@ export async function downloadMedia(raw: string, signal: AbortSignal, redirects 
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         if (redirects >= 3) { reject(new Error('Too many media redirects')); return; }
-        downloadMedia(new URL(res.headers.location, url).href, signal, redirects + 1).then(resolve, reject); return;
+        let nextUrl: string;
+        try {
+          nextUrl = resolveSafeMediaRedirectUrl(String(res.headers.location), url, 'Generated media');
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Generated media redirect Location URL is invalid'));
+          return;
+        }
+        downloadMedia(nextUrl, signal, redirects + 1).then(resolve, reject); return;
       }
       // Status is kept for retry decisions; this is not a provider credential rejection.
       if (res.statusCode !== 200) { res.resume(); reject(withErrorMeta(new Error(`Media download HTTP ${res.statusCode}`), { status: res.statusCode, errorSource: 'download' })); return; }
