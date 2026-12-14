@@ -7,13 +7,16 @@ import { promisify } from 'node:util';
 import { assertSafeRelativeCover, editedBundle, isLocalCoverPath } from './game-template-edits.ts';
 import { isMain } from '../shared/entry.ts';
 import { isListedGameTemplate } from '../shared/game-contract.ts';
-import { gameBundlePrefix, gameBundleUrl, maxGameBundleBytes, type GameBundle, type GameDownloadIndex } from '../shared/hosted-game-templates.ts';
+import { gameBundlePrefix, gameBundleUrl, isHostedHtmlBundleUrl, maxGameBundleBytes, resolveGameBundleUrl, type GameBundle, type GameDownloadIndex } from '../shared/hosted-game-templates.ts';
 import { readProjectZip } from '../shared/project-zip.ts';
 import { boundedMediaBody, downloadVerifiedBytes, mediaDigest } from '../shared/repository-media.ts';
 import { writeAtomic, writeJSON } from './runtime-assets.mjs';
 import { zip } from './zip.mjs';
 
 export const offlineGame = 'tidebreaker';
+export function includedGameBundlePath(relative: string): boolean {
+  return !relative.split('/').some(part => part.startsWith('.')) && !/^(?:publish|trailer)(?:\/|$)/i.test(relative);
+}
 const run = promisify(execFile);
 const lfsHeader = 'version https://git-lfs.github.com/spec/v1';
 
@@ -38,7 +41,14 @@ export async function readGameDownloadIndex(indexPath: string): Promise<Record<s
     assert(id !== offlineGame, `Offline starter game must stay in-repo and out of game-downloads.json: ${id}`);
     assert(lock && typeof lock === 'object' && typeof lock.sha256 === 'string' && /^[a-f0-9]{64}$/.test(lock.sha256), `Invalid sha256 for hosted game: ${id}`);
     assert(Number.isSafeInteger(lock.bytes) && lock.bytes > 0 && lock.bytes <= maxGameBundleBytes, `Invalid byte length for hosted game: ${id}`);
-    games[id] = { sha256: lock.sha256, bytes: lock.bytes };
+    if (lock.format === 'html') {
+      assert(isHostedHtmlBundleUrl(lock.url, lock.sha256), `Invalid hosted HTML URL for hosted game: ${id}`);
+      games[id] = { sha256: lock.sha256, bytes: lock.bytes, format: 'html', url: lock.url };
+    } else {
+      assert(lock.format === undefined || lock.format === 'zip', `Invalid bundle format for hosted game: ${id}`);
+      assert(lock.url === undefined, `Unexpected custom URL for zip game bundle: ${id}`);
+      games[id] = { sha256: lock.sha256, bytes: lock.bytes };
+    }
   }
   return games;
 }
@@ -147,8 +157,9 @@ export async function buildGameTemplateBundles(
     async function collect(prefix: string) {
       for (const name of (await readdir(path.join(dir, prefix))).sort()) {
         // Hidden paths and local publish records do not belong in a downloadable game.
-        if (name.startsWith('.') || (!prefix && /^(publish|trailer)$/i.test(name))) continue;
-        const relative = prefix + name, filename = path.join(dir, relative), stat = await lstat(filename);
+        const relative = prefix + name;
+        if (!includedGameBundlePath(relative)) continue;
+        const filename = path.join(dir, relative), stat = await lstat(filename);
         if (stat.isDirectory()) { await collect(relative + '/'); continue; }
         total += stat.size;
         assert(stat.isFile() && total <= maxGameBundleBytes && fileEntries.length < 5000, `Invalid game template source: ${id}/${relative}`);
@@ -175,11 +186,29 @@ export async function buildGameTemplateBundles(
     const edited = options.publishHostedEdits ? await editedBundle(root, id) : undefined;
     if (edited) verifiedHostedGame(id, lock, edited);
     if (options.reconcileHostedCards && isListedGameTemplate(id)) {
-      const bytes = edited ?? await downloadVerifiedBytes(gameBundleUrl(lock.sha256), lock);
-      const files = verifiedHostedGame(id, lock, bytes);
       const dir = path.join(root, id);
       const metadata = await readFile(path.join(dir, 'game.json'));
       const { cover } = JSON.parse(metadata.toString());
+      if (lock.format === 'html') {
+        const htmlBytes = await downloadVerifiedBytes(resolveGameBundleUrl(lock), { ...lock, credentials: 'omit' });
+        const fileList: { name: string; data: Buffer }[] = [
+          { name: 'game.json', data: metadata },
+          { name: 'index.html', data: htmlBytes },
+        ];
+        if (isLocalCoverPath(cover)) {
+          assertSafeRelativeCover(cover);
+          fileList.push({ name: cover, data: await readFile(path.join(dir, cover)) });
+        }
+        fileList.sort((a, b) => a.name.localeCompare(b.name));
+        const packed = zip(fileList, { deflate: true });
+        const candidate = { sha256: mediaDigest(packed), bytes: packed.length };
+        verifiedHostedGame(id, candidate, packed);
+        games[id] = candidate;
+        await publish?.(candidate, packed);
+        return;
+      }
+      const bytes = edited ?? await downloadVerifiedBytes(gameBundleUrl(lock.sha256), lock);
+      const files = verifiedHostedGame(id, lock, bytes);
       const replacements = new Map([['game.json', metadata]]);
       if (isLocalCoverPath(cover)) {
         assertSafeRelativeCover(cover);
@@ -246,7 +275,7 @@ export async function stageOptimizedGameBundles(
   const objects = path.join(output, 'objects');
   await mkdir(objects, { recursive: true });
   let updated = 0, savedBytes = 0;
-  await mapConcurrent(Object.entries(original).filter(([id]) => isListedGameTemplate(id)), 4, async ([id, lock]) => {
+  await mapConcurrent(Object.entries(original).filter(([id, lock]) => isListedGameTemplate(id) && lock.format !== 'html'), 4, async ([id, lock]) => {
     const files = verifiedHostedGame(id, lock, await readArchive(id, lock));
     const packed = zip(Array.from(files, ([name, data]) => ({ name, data })), { deflate: true });
     if (packed.length >= lock.bytes) return;
@@ -283,7 +312,7 @@ async function publishStagedGameBundles(indexPath: string, directory: string) {
 }
 
 /** Upload immutable objects only. Each npm package carries its own small download index. */
-async function publish(lock: GameBundle, bytes: Buffer) {
+export async function publish(lock: GameBundle, bytes: Buffer) {
   const url = gameBundleUrl(lock.sha256);
   const response = await fetch(url, { method: 'HEAD', redirect: 'error', signal: AbortSignal.timeout(30000) });
   if (response.status === 404) {
@@ -301,15 +330,15 @@ async function publish(lock: GameBundle, bytes: Buffer) {
   await verifyPublicGame(lock);
 }
 
-async function verifyPublicGame(lock: GameBundle) {
-  const url = gameBundleUrl(lock.sha256);
+export async function verifyPublicGame(lock: GameBundle) {
+  const url = resolveGameBundleUrl(lock);
   assert(Number.isSafeInteger(lock.bytes) && lock.bytes > 0 && lock.bytes <= maxGameBundleBytes);
   const stored = await boundedMediaBody(await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(120000) }), lock.bytes);
   assert.equal(mediaDigest(stored), lock.sha256, `Public game bundle verification failed: ${url}`);
 }
 
-async function verifyPublicGameHead(lock: GameBundle) {
-  const url = gameBundleUrl(lock.sha256);
+export async function verifyPublicGameHead(lock: GameBundle) {
+  const url = resolveGameBundleUrl(lock);
   assert(Number.isSafeInteger(lock.bytes) && lock.bytes > 0 && lock.bytes <= maxGameBundleBytes);
   const response = await fetch(url, { method: 'HEAD', redirect: 'error', signal: AbortSignal.timeout(30000) });
   assert.equal(response.status, 200, `Public game bundle missing: ${url}`);
