@@ -4,12 +4,12 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from 'open-design-ui/button';
 import { RemixIcon } from '../icons/RemixIcons';
 import { useI18n } from '../i18n/I18n';
-import { claimAgentEdit, clearAgentEdit, finishAgentEdit, startAgentEdit, useRemixState } from '../motion/game/gameSkins';
+import { claimAgentEdit, clearAgentEdit, finishAgentEdit, persistAgentHero, startAgentEdit, useRemixState } from '../motion/game/gameSkins';
 import { reportGameRemixClick } from '../motion/game/gameTracking';
 import { AGENT_EDIT_MINUTES, clock, remixSuggestions } from './GameRemixPanel';
 import './gameRemixPanel.css';
 
-export function GameRemixChatNote({ gameId, chatId, busy, failed, wasSent, wasQueued, onSend, onSendBindsChat, onShare, onReplay }: {
+export function GameRemixChatNote({ gameId, chatId, busy, failed, wasSent, wasQueued, onSend, onSendBindsChat, onShare, onReplay, onNotify }: {
   /** This conversation. A hand-off is settled only by the conversation that holds its request. */
   chatId?: string;
   /** Whether the conversation holds this request, sent at or after `since`. A queued request that was removed never ran. */
@@ -27,6 +27,7 @@ export function GameRemixChatNote({ gameId, chatId, busy, failed, wasSent, wasQu
   onSendBindsChat?: boolean;
   onShare?: () => void;
   onReplay?: () => void;
+  onNotify?: (message: string, tone?: 'info' | 'error') => void;
 }) {
   const { t } = useI18n();
   const remix = useRemixState();
@@ -64,7 +65,16 @@ export function GameRemixChatNote({ gameId, chatId, busy, failed, wasSent, wasQu
     if (queuedNow) return;
     // A turn that failed, was stopped, or never ran (a queued request that was removed) changed nothing:
     // give the panel back instead of a result card. Only a sent turn that did not fail is finished.
-    const settle = () => { if (failed || !sent) clearAgentEdit(gameId); else finishAgentEdit(gameId); };
+    const settle = () => {
+      if (failed || !sent) {
+        clearAgentEdit(gameId);
+        return;
+      }
+      finishAgentEdit(gameId);
+      if (edit.kind === 'swap') {
+        void persistAgentHero(gameId).catch(error => onNotify?.(error.message, 'error'));
+      }
+    };
     if (sawBusyRef.current) { settle(); return; }
     // Not seen running here (a reload, another conversation, or a very short turn). Right after a hand-off the
     // request may not have reached the conversation yet, so wait out a short grace period before settling.
@@ -97,10 +107,10 @@ export function GameRemixChatNote({ gameId, chatId, busy, failed, wasSent, wasQu
         <dd>{clock((edit.finishedAt ?? now) - edit.startedAt)}</dd>
       </dl>
       <div className="om-remix-row">
-        <Button variant="ghost" className="om-button h-auto" data-primary onClick={() => { reportGameRemixClick('play_new_version'); onReplay?.(); }}>
+        <Button variant="ghost" className="om-button h-auto" data-primary onClick={() => { reportGameRemixClick('play_new_version', gameId); onReplay?.(); }}>
           <RemixIcon name="play-fill" size={14} /><span>{t('Play the new version')}</span>
         </Button>
-        <Button variant="ghost" className="om-button h-auto" onClick={() => { reportGameRemixClick('share_copy', null, 'result'); onShare?.(); }}>
+        <Button variant="ghost" className="om-button h-auto" onClick={() => { reportGameRemixClick('share_copy', gameId, 'result'); onShare?.(); }}>
           <RemixIcon name="share-forward-line" size={14} /><span>{t('Send to a friend')}</span>
         </Button>
       </div>
@@ -114,7 +124,7 @@ export function GameRemixChatNote({ gameId, chatId, busy, failed, wasSent, wasQu
             className="om-remix-suggestion"
             data-testid="remix-again"
             onClick={() => {
-              reportGameRemixClick('remix_again', null, undefined, index + 1);
+              reportGameRemixClick('remix_again', gameId, undefined, index + 1);
               startAgentEdit(gameId, { prompt: t(item), kind: 'gameplay' });
               if (chatId && !onSendBindsChat) claimAgentEdit(gameId, chatId);
               void Promise.resolve(onSend(t(item))).then(sent => { if (sent === false) clearAgentEdit(gameId); }, () => clearAgentEdit(gameId));
