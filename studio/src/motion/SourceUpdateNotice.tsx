@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
 import { Tooltip } from '../components/ui/Tooltip';
@@ -106,11 +107,13 @@ function copyTextFallback(text: string): boolean {
 }
 
 export function SourceUpdateNotice({
+  anchor,
+  hidden,
   onNotify,
-  layout = 'header',
 }: {
+  anchor?: HTMLElement | null;
+  hidden?: boolean;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
-  layout?: 'header' | 'sidebar';
 }) {
   const { t } = useI18n();
   const desktopApp = isDesktopApp();
@@ -272,7 +275,6 @@ export function SourceUpdateNotice({
       const outcome = await gatewayRequest<SourceUpdateApplyResponse>('update/apply', 'POST');
       if (outcome?.updated || outcome?.status === 'up_to_date') {
         setPhase('applied');
-        onNotify?.(t('Updated to the latest version. Restart the local server to finish.'), 'info');
         return;
       }
       if (outcome?.status === 'deferred_busy') {
@@ -324,7 +326,7 @@ export function SourceUpdateNotice({
     onNotify?.(t('Copied update command: {command}', { command: SOURCE_UPDATE_COMMAND }), 'info');
   }, [onNotify, t]);
 
-  if (desktopApp || !hasPendingSourceUpdate(status)) return null;
+  if (hidden || desktopApp || !hasPendingSourceUpdate(status)) return null;
 
   const updateToken = status.restartRequired
     ? `restart:${status.currentCommit || 'applied'}`
@@ -334,18 +336,17 @@ export function SourceUpdateNotice({
   const fromHash = shortCommit(status.restartRequired ? status.runningCommit : status.currentCommit);
   const toHash = shortCommit(status.restartRequired ? status.currentCommit : status.remoteCommit);
   const versionDetail = fromHash && toHash ? `${fromHash} → ${toHash}` : toHash || undefined;
+  const statusText = phase === 'applied' ? t('Restart to apply') : t('Update available');
 
   const labelNode = (
-    <Tooltip label={versionDetail ? `${t('Update available')} (${versionDetail})` : t('Update available')} side={layout === 'sidebar' ? 'top' : 'bottom'}>
+    <Tooltip label={versionDetail ? `${statusText} (${versionDetail})` : statusText} side="bottom">
       <span className="om-header-update-label">
         <RemixIcon
           name={phase === 'applied' ? 'check-line' : 'arrow-up-line'}
           size={14}
           className="om-header-update-icon"
         />
-        <span className="om-header-update-text">
-          {phase === 'applied' ? t('Restart to apply') : t('Update available')}
-        </span>
+        <span className="om-header-update-text">{statusText}</span>
       </span>
     </Tooltip>
   );
@@ -365,7 +366,7 @@ export function SourceUpdateNotice({
   ) : null;
 
   const copyButton = (
-    <Tooltip label={`${t('Copy update command')} (${SOURCE_UPDATE_COMMAND})`} side={layout === 'sidebar' ? 'top' : 'bottom'}>
+    <Tooltip label={`${t('Copy update command')} (${SOURCE_UPDATE_COMMAND})`} side="bottom">
       <IconButton
         variant="plain"
         type="button"
@@ -392,41 +393,13 @@ export function SourceUpdateNotice({
     />
   );
 
-  if (layout === 'sidebar') {
-    return (
-      <div
-        className="om-header-update-notice"
-        role="status"
-        aria-live="polite"
-        aria-label={t('Local update notice')}
-        data-phase={phase}
-        data-layout="sidebar"
-      >
-        <div className="om-sidebar-update-head">
-          {labelNode}
-          <div className="om-sidebar-update-head-actions">
-            {phase === 'applied' && copyButton}
-            {dismissButton}
-          </div>
-        </div>
-        {phase !== 'applied' && (
-          <div className="om-sidebar-update-actions">
-            {actionButton}
-            {copyButton}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  return (
+  const notice = (
     <div
       className="om-header-update-notice"
       role="status"
       aria-live="polite"
       aria-label={t('Local update notice')}
       data-phase={phase}
-      data-layout="header"
     >
       {labelNode}
       {actionButton}
@@ -434,4 +407,5 @@ export function SourceUpdateNotice({
       {dismissButton}
     </div>
   );
+  return anchor ? createPortal(notice, anchor) : notice;
 }
