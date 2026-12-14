@@ -73,6 +73,7 @@ export interface GameTuningDiffEntry {
 }
 
 export interface GameTuningState {
+  shelfRevision?: string;
   gameId: string;
   available: boolean;
   readOnly: boolean;
@@ -93,6 +94,7 @@ export interface GameTuningState {
 }
 
 export interface SuperAgentTuningCard {
+  shelfRevision?: string;
   id: string;
   gameId: string;
   artifactId: string;
@@ -195,7 +197,10 @@ export function parseTuningDocument(raw: unknown): { ok: true; doc: GameTuningDo
     return { ok: false, error: `Unsupported tuning.json schemaVersion: ${String(data.schemaVersion)}` };
   }
   if (!Array.isArray(data.values) || data.values.length === 0) {
-    return { ok: false, error: 'tuning.json must contain a non-empty "values" array' };
+    return {
+      ok: false,
+      error: 'tuning.json must contain a non-empty "values" array (expected shape: { "schemaVersion": 1, "values": [{ "id": "speed", "label": "Speed", "type": "number", "value": 300, "min": 100, "max": 600, "step": 10 }] })',
+    };
   }
   if (data.values.length > GAME_TUNING_MAX_PARAMS) {
     return { ok: false, error: `tuning.json cannot define more than ${GAME_TUNING_MAX_PARAMS} parameters` };

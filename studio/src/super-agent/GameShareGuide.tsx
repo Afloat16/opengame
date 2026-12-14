@@ -4,10 +4,12 @@ import { IconButton } from 'open-design-ui/icon-button';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { GameCard } from '../../../shared/game-contract';
+import { sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import guideHandUrl from '../motion/game/art/guide-hand.webp';
 import { reportGameClick } from '../motion/game/gameTracking';
+import { isTrackingV2Protocol, trackV2ElementClicked, trackV2ElementViewed } from '../motion/trackingV2';
 import './gameShareGuide.css';
 
 /** The tip leaves by itself after this long, so it never lingers over the toolbar. */
@@ -21,6 +23,18 @@ const MAX_REMEMBERED = 200;
 export const SHARE_GUIDE_ROTATE_MS = 4000;
 
 let memorySeen: string[] | null = null;
+const forwardedShareClicks = new WeakSet<HTMLButtonElement>();
+
+/** Opens the share control from a remix action that already reported its click. */
+export function openGameShareFromRemix(trigger: HTMLButtonElement | null | undefined) {
+  if (!trigger) return;
+  forwardedShareClicks.add(trigger);
+  try {
+    trigger.click();
+  } finally {
+    forwardedShareClicks.delete(trigger);
+  }
+}
 
 function readSeen(): string[] {
   if (memorySeen) return memorySeen;
@@ -59,6 +73,11 @@ export interface ShareGuideCandidate {
   source: GameCard['source'] | null | undefined;
   status: GameCard['status'] | null | undefined;
   createdAt: string | null | undefined;
+  /**
+   * When the game last changed. A 1-click remix copy arrives playable with updatedAt equal to createdAt, and a
+   * chat turn that only answers a question leaves it there, so the tip waits until the game was actually made.
+   */
+  updatedAt: string | null | undefined;
   /** The chat is still working on the game (building or optimizing). */
   chatRunning: boolean;
   /** The game already has a live share link. */
@@ -68,12 +87,14 @@ export interface ShareGuideCandidate {
   now?: number;
 }
 
-/** Whether a game qualifies for the tip: the player's own game, just finished building, never shared. */
+/** Whether a game qualifies for the tip: the player's own game, changed since it was created, never shared. */
 export function shouldOfferShareGuide(input: ShareGuideCandidate): boolean {
   if (!input.gameId || input.source !== 'mine' || input.status !== 'ready') return false;
   if (input.chatRunning || input.alreadyShared || !input.shareAvailable) return false;
   const created = input.createdAt ? Date.parse(input.createdAt) : Number.NaN;
   if (!Number.isFinite(created) || (input.now ?? Date.now()) - created > SHARE_GUIDE_RECENT_MS) return false;
+  const updated = input.updatedAt ? Date.parse(input.updatedAt) : Number.NaN;
+  if (!Number.isFinite(updated) || updated <= created) return false;
   return !hasSeenShareGuide(input.gameId);
 }
 
@@ -104,6 +125,16 @@ export function GameShareGuide({ gameId, eligible, children }: {
       shownRef.current = gameId;
       markShareGuideSeen(gameId);
       setActiveId(gameId);
+      const workId = sanitizeV2EntityId(gameId);
+      trackV2ElementViewed(
+        {
+          page: 'studio',
+          area: 'game_share_guide',
+          element: 'guide',
+          ...(workId ? { work_id: workId } : {}),
+        },
+        { studio: 'game', workType: 'game' },
+      );
       return true;
     };
     if (tryShow()) return;
@@ -134,9 +165,24 @@ export function GameShareGuide({ gameId, eligible, children }: {
   const handleShareClick = useCallback((event: ReactMouseEvent<HTMLSpanElement>) => {
     // The share panel renders through a portal, so its clicks also reach this handler; count only the button.
     if (!active || !(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
-    reportGameClick('game_share_guide', 'share_from_guide');
+    if (!(event.target instanceof HTMLButtonElement && forwardedShareClicks.has(event.target))) {
+      if (isTrackingV2Protocol()) {
+        const workId = sanitizeV2EntityId(gameId);
+        trackV2ElementClicked(
+          {
+            page: 'studio',
+            area: 'game_share_guide',
+            element: 'share_from_guide',
+            ...(workId ? { work_id: workId } : {}),
+          },
+          { studio: 'game', workType: 'game' },
+        );
+      } else {
+        reportGameClick('game_share_guide', 'share_from_guide');
+      }
+    }
     setActiveId(null);
-  }, [active]);
+  }, [active, gameId]);
 
   // Both lines share one grid cell, so the bubble keeps the longer line's width and never jumps between them.
   // The emoji stay out of the translations so every locale shows the same one; screen readers skip them.
@@ -200,7 +246,20 @@ export function GameShareGuide({ gameId, eligible, children }: {
               className="om-sa-share-guide-close"
               aria-label={t('Dismiss share tip')}
               onClick={() => {
-                reportGameClick('game_share_guide', 'dismiss_share_guide');
+                if (isTrackingV2Protocol()) {
+                  const workId = sanitizeV2EntityId(gameId);
+                  trackV2ElementClicked(
+                    {
+                      page: 'studio',
+                      area: 'game_share_guide',
+                      element: 'dismiss_share_guide',
+                      ...(workId ? { work_id: workId } : {}),
+                    },
+                    { studio: 'game', workType: 'game' },
+                  );
+                } else {
+                  reportGameClick('game_share_guide', 'dismiss_share_guide');
+                }
                 setActiveId(null);
               }}
               icon={<RemixIcon name="close-line" size={12} />}

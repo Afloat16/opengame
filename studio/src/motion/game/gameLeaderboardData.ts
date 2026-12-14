@@ -85,6 +85,9 @@ export interface GameRankingsResponse {
 }
 
 export const LEADERBOARD_SIZE = 10;
+export const H5_LEADERBOARD_SIZE = 24;
+/** Minimum number of verified external H5 games required to keep `h5_playable` as a standalone sub-tab. */
+export const MIN_STANDALONE_H5_BOARD_SIZE = 8;
 
 /**
  * Games whose name, characters or art imitate a commercial game or film stay in the template grid but are kept off every
@@ -111,8 +114,12 @@ function hashed(id: string, salt: string) {
 }
 const sampleOrder = (games: GameCard[], salt: string) => [...games].sort((a, b) => hashed(a.id, salt) - hashed(b.id, salt));
 
-const ranked = (games: GameCard[], metric: (game: GameCard, index: number) => LeaderboardEntry['metric']): LeaderboardEntry[] =>
-  games.slice(0, LEADERBOARD_SIZE).map((game, index) => ({ rank: index + 1, prevRank: null, game, metric: metric(game, index) }));
+const ranked = (
+  games: GameCard[],
+  metric: (game: GameCard, index: number) => LeaderboardEntry['metric'],
+  limit = LEADERBOARD_SIZE,
+): LeaderboardEntry[] =>
+  games.slice(0, limit).map((game, index) => ({ rank: index + 1, prevRank: null, game, metric: metric(game, index) }));
 
 /**
  * Build the desensitized Regional Gameplay Trends board: ranks OpenGame's own IP-clean playable templates
@@ -307,7 +314,7 @@ export function buildGameLeaderboards(
       entries: ranked(h5Playable, game => ({
         value: game.genre,
         unit: 'h5_source',
-      })),
+      }), H5_LEADERBOARD_SIZE),
     },
     { id: 'market_trends', data: 'live', entries: marketTrends },
     { id: 'monetize', data: 'curated', entries: ranked(monetize, game => ({ value: game.genre, unit: 'genre' })) },
@@ -320,13 +327,44 @@ export function buildGameLeaderboards(
 }
 
 /**
- * MOCK: built-in templates carry no creator yet, so the preview shows sample UGC handles. These are not real users.
- * TODO(backend): replace with `author{id, handle, claimed}` from GET /motion-api/game-rankings.
+ * When strict external H5 quality gating leaves fewer than `MIN_STANDALONE_H5_BOARD_SIZE` verified games,
+ * fold them into the `social` board instead of showing a sparse standalone H5 sub-tab.
+ * Automatically restores the standalone `h5_playable` sub-tab once external H5 supply reaches the threshold.
  */
-const sampleCreators = ['@小鹿做游戏', '@pixel_lin', '@橘子汽水工作室', '@moonbyte', '@阿杰的游戏铺', '@nightowl_dev', '@一只咸鱼不想写码', '@tofu_games', '@星野Hoshino', '@jiayi.makes'];
+export function resolvePlayableBoardsForDisplay(
+  boardsById: ReadonlyMap<GameLeaderboard['id'], GameLeaderboard>,
+): {
+  boardsById: Map<GameLeaderboard['id'], GameLeaderboard>;
+  h5MergedIntoSocial: boolean;
+} {
+  const next = new Map(boardsById);
+  const h5 = next.get('h5_playable');
+  if (!h5 || h5.entries.length === 0 || h5.entries.length >= MIN_STANDALONE_H5_BOARD_SIZE) {
+    return { boardsById: next, h5MergedIntoSocial: false };
+  }
+  const social = next.get('social');
+  const existingIds = new Set((social?.entries ?? []).map(entry => entry.game.id));
+  const mergedEntries: LeaderboardEntry[] = [
+    ...(social?.entries ?? []),
+    ...h5.entries.filter(entry => !existingIds.has(entry.game.id)),
+  ].map((entry, index) => ({ ...entry, rank: index + 1 }));
+  next.set('social', {
+    id: 'social',
+    data: social?.data ?? 'live',
+    entries: mergedEntries,
+  });
+  next.set('h5_playable', {
+    ...h5,
+    entries: [],
+  });
+  return { boardsById: next, h5MergedIntoSocial: true };
+}
+
+/**
+ * Attribution for a leaderboard entry: community and external games display their verified creator/provider,
+ * while official built-in templates display `OpenGame` instead of fabricated placeholder handles.
+ */
 export function leaderboardAuthor(game: GameCard): { handle: string; mock: boolean } {
   if (game.external?.author) return { handle: game.external.author, mock: false };
-  let h = 0;
-  for (const char of game.id) h = (Math.imul(h, 31) + char.charCodeAt(0)) >>> 0;
-  return { handle: sampleCreators[h % sampleCreators.length], mock: true };
+  return { handle: 'OpenGame', mock: false };
 }
