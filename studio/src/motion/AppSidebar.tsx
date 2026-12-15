@@ -49,6 +49,7 @@ import { trackV2ElementClicked } from './trackingV2';
 import { mapCreativePageToV2Page } from '../router/routeRegistry';
 import { useV2RouteContext } from '../router/V2RouteContext';
 import { sanitizeSnakeEnum, sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
+import { FeedbackPopover } from './FeedbackPopover';
 import { GitHubLink } from './GitHubLink';
 import { McpClientAvatar } from './McpClientAvatar';
 import { mcpClients, supportsLocalConnection, type McpClient } from './mcpClients';
@@ -1878,6 +1879,7 @@ export function AppSidebar({
           />
         </div>
         <div className="om-app-sidebar-links">
+          <FeedbackPopover tooltipSide="top" triggerVariant="icon" />
           <CommunityLink />
           <GitHubLink />
         </div>
@@ -2041,6 +2043,7 @@ export function AppCollapsedTopBar({
           <div className={isOverlay ? 'om-app-overlay-cluster' : 'om-app-collapsed-actions'}>
             {sidebarCollapsed && (
               <div className="om-app-header-links">
+                <FeedbackPopover />
                 <CommunityLink />
                 <PricingEntry trackingPage={trackingPage} layout="header" />
                 <GitHubLink />
