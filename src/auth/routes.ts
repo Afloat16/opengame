@@ -113,6 +113,8 @@ const UPGRADE_ATTRIBUTION_QUERY_KEYS = [
   'od_placement_id',
   'game_id',
   'template_id',
+  // The plan a Studio gate recommends on Pricing; only known plan tiers pass sanitizeUpgradeAttributionValue.
+  'plan',
   ...LANDING_ATTRIBUTION_KEYS,
 ] as const;
 
@@ -276,7 +278,10 @@ function resolveGuestPricingRedirectUrl(targetPath: string, config: AppConfig): 
   }
 }
 
+const RECOMMENDED_PLAN_VALUES = new Set(['plus', 'pro', 'max']);
+
 function sanitizeUpgradeAttributionValue(key: string, value: string | null): string | undefined {
+  if (key === 'plan') return value && RECOMMENDED_PLAN_VALUES.has(value.trim()) ? value.trim() : undefined;
   const landingKey = LANDING_ATTRIBUTION_KEYS.find(candidate => candidate === key);
   return landingKey ? sanitizeLandingAttributionValue(landingKey, value) : sanitizeOptionalShortString(value, 256);
 }
@@ -2033,7 +2038,7 @@ function renderAuthPopupCallbackResponse(options: {
           retryUrl.searchParams.set('expectedAppUserId', effectiveExpected);
         }
         const workspaceExpectation = expectedWorkspaceParam || externalWorkspaceId;
-        if (consoleTarget && workspaceExpectation) {
+        if (workspaceExpectation) {
           retryUrl.searchParams.set('expectedExternalWorkspaceId', workspaceExpectation);
         }
         if (options?.unavailable) {
@@ -2242,10 +2247,10 @@ function renderAuthPopupCallbackResponse(options: {
         return unavailableResponse(appUserId);
       }
 
+      // Pricing checkouts bill a workspace too, so console and pricing targets share the stale-workspace guard.
       if (
-        consoleTarget &&
-        ((expectedWorkspaceParam && externalWorkspaceId !== expectedWorkspaceParam) ||
-          (sessionExternalWorkspaceId && externalWorkspaceId !== sessionExternalWorkspaceId))
+        (expectedWorkspaceParam && externalWorkspaceId !== expectedWorkspaceParam) ||
+        (sessionExternalWorkspaceId && externalWorkspaceId !== sessionExternalWorkspaceId)
       ) {
         const message = 'Your active workspace changed before opening billing. Please reopen subscription management from the intended workspace.';
         return prefersHtml
@@ -2287,10 +2292,12 @@ function renderAuthPopupCallbackResponse(options: {
         return unavailableResponse(appUserId);
       }
 
-      // AMR Dashboard selects workspaces by its own ID, not our local UUID.
-      // Only the verified session may supply that ID; client query parameters
-      // are an expectation for detecting a changed workspace, never authority.
-      if (consoleTarget && externalWorkspaceId) {
+      // AMR Dashboard and the Pricing page select workspaces by AMR's own ID, not
+      // our local UUID; without it Pricing checks out against the AMR session's
+      // current workspace. Only the verified session may supply that ID; client
+      // query parameters are an expectation for detecting a changed workspace,
+      // never authority. Signed-out guests never reach this branch.
+      if (externalWorkspaceId) {
         ticketTarget.searchParams.set('workspaceId', externalWorkspaceId);
       }
       const billingReturnTo = externalWorkspaceId && ['/dashboard', '/wallet', '/subscription'].includes(ticketTarget.pathname)

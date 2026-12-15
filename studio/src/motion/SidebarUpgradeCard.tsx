@@ -108,6 +108,7 @@ export function SidebarUpgradeCard({
     : campaignPricingUrl(locale, source, entryId, {
         studioId: 'sidebar',
         modality: 'all',
+        account,
       });
 
   // Annual-first strategy:
@@ -250,6 +251,7 @@ export function SidebarUpgradeCard({
       : campaignPricingUrl(locale, source, clickedEntryId, {
           studioId: 'sidebar',
           modality: 'all',
+          account,
           ...(cloudWeb ? { persistAuthContext: true } : {}),
         });
     const report = (destination: UpgradeDestination) =>
