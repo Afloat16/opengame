@@ -653,11 +653,13 @@ it('opens Motion Studio directly in Super Agent motion mode and returns to the r
   expect(button('Open project list')).toBeUndefined();
   expect(container.querySelector('.om-sa-mode-hero-copy h2')?.textContent).toBe('Direct an editable Motion film');
   expect(container.querySelectorAll('.om-sa-motion-deck button')).toHaveLength(6);
+  expect(container.querySelector('.om-app-shell')?.getAttribute('data-agent-landing')).toBe('motion');
   expect(container.querySelector('.om-sa-motion-landing-actions')?.textContent).toBe('Continue editing “First project”');
   // Unified top nav stays persistently visible alongside the docked workspace rail in studios.
   expect(container.querySelector('.om-app-sidebar')).not.toBeNull();
   expect(container.querySelector('.om-home-topnav')).not.toBeNull();
   await click('Continue editing “First project”');
+  expect(container.querySelector('.om-app-shell')?.hasAttribute('data-agent-landing')).toBe(false);
   expect(container.querySelector<HTMLElement>('.motion-workspace-content')?.hidden).toBe(false);
   expect(container.querySelector('#om-project-navigation')?.getAttribute('aria-hidden')).toBe('true');
   expect(container.querySelector('[aria-label="Editor draft"]')).toBe(draft);
@@ -2682,6 +2684,33 @@ it('returns home from a local audio mode without adding a history entry', async 
   expect(workspaceHistoryIndex()).toBe(index);
 });
 
+it('keeps the collapsed workspace toggle in the Motion conversation header without a second title bar', async () => {
+  const chat = {
+    id: 'motion-chat', title: 'Launch film', intent: 'video', projectKind: 'motion', engine: 'codex',
+    state: 'idle', createdAt: 1000, updatedAt: 2000, artifacts: [], approvals: [],
+    messages: [{ id: 'u1', role: 'user', text: 'Make a film', createdAt: 1000 }],
+  };
+  const baseFetcher = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input: string, init?: RequestInit) => {
+    const { pathname } = new URL(input, location.origin);
+    if (pathname.endsWith('/super-agent/chats/motion-chat')) return Response.json({ conversation: chat });
+    if (pathname.endsWith('/super-agent/chats')) return Response.json({ conversations: [chat] });
+    return baseFetcher(input, init);
+  });
+  history.replaceState(null, '', '/agent/motion-chat');
+  localStorage.setItem('openmotion.app-sidebar.open', '0');
+  await mount();
+  const toggle = () => container.querySelector('.om-sa-stream-head-left button[aria-label="Open sidebar"]');
+  await waitForMount(toggle, 'inline sidebar toggle');
+  expect(container.querySelector('.om-app-collapsed-bar')).toBeNull();
+  await click('Open sidebar');
+  expect(toggle()).toBeNull();
+  expect(container.querySelector('.om-app-sidebar-slot')?.hasAttribute('inert')).toBe(false);
+  await click('Collapse sidebar');
+  expect(toggle()).not.toBeNull();
+  expect(container.querySelector('.om-app-collapsed-bar')).toBeNull();
+});
+
 it('returns from a refreshed Motion landing through the sidebar without a breadcrumb', async () => {
   history.replaceState(null, '', '/agent?mode=motion');
   localStorage.setItem('openmotion.app-sidebar.open', '0');
@@ -2690,6 +2719,8 @@ it('returns from a refreshed Motion landing through the sidebar without a breadc
   await mount(1);
   expect(container.querySelector('.om-sa-stream[data-mode="motion"]')).not.toBeNull();
   expect(creationBreadcrumb()).toBeNull();
+  expect(container.querySelector('.om-app-collapsed-bar')).toBeNull();
+  expect(container.querySelector('.om-sa-stream > .om-sa-sidebar-trigger-host button')).not.toBeNull();
   await click('Open sidebar');
   await click('New task');
   expect(location.pathname + location.search).toBe('/agent');
