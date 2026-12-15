@@ -545,6 +545,37 @@ export class QueueService {
     return (await job.waitUntilFinished(this.mediaIngestEvents.events, ttlMs)) as T;
   }
 
+  async shelfIndexPayload(jobId: string): Promise<MediaIngestPayloadMap['shelf_index'] | undefined> {
+    const job = await this.mediaIngest.getJob(jobId);
+    if (job?.name !== 'shelf_index') return undefined;
+    const parsed = mediaIngestJobSchemas.shelf_index.safeParse(extractTraceCarrier(job.data).payload);
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  /** Inspect a retained index job without waiting, clearing it, or exposing worker errors. */
+  async shelfIndexState(jobId: string): Promise<
+    | 'pending' | 'worker_failed' | 'not_media' | 'deleted' | 'version_unavailable' | undefined
+    | { assetId: string; versionId: string }
+  > {
+    const job = await this.mediaIngest.getJob(jobId);
+    if (!job || job.name !== 'shelf_index') return undefined;
+    const state = await job.getState();
+    if (state === 'failed') return 'worker_failed';
+    const result = job.returnvalue;
+    if (state !== 'completed' || !result) return 'pending';
+    if (result.status === 'skipped') {
+      const reason = result.reason;
+      if (reason === 'superseded' || reason === 'same_content') return 'version_unavailable';
+      if (reason === 'not_media' || reason === 'deleted') return reason;
+    }
+    // Expose only the version written or reused at this path. Availability still requires a library lookup.
+    if ((result.status === 'indexed' || (result.status === 'skipped' && result.reason === 'unchanged'))
+      && typeof result.assetId === 'string' && typeof result.versionId === 'string') {
+      return { assetId: result.assetId, versionId: result.versionId };
+    }
+    return 'pending';
+  }
+
   /** Removes a finished media-ingest job so the next enqueue with its jobId runs again. */
   async removeFinishedMediaIngestJob(jobId: string): Promise<void> {
     const job = await this.mediaIngest.getJob(jobId);
