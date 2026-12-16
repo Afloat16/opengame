@@ -1,3 +1,5 @@
+import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
+import { useCloudDisklessMode, useIsKnownCloudGuest } from '../utils/cloudRuntime';
 import { Button } from 'open-design-ui/button';
 import { HorizontalRail } from './HorizontalRail';
 import { collectionFacet, industryCollection } from './templateCollections';
@@ -5,44 +7,122 @@ import { TemplateIndustryMenu } from './TemplateIndustryMenu';
 import { SkillSubmissionLink } from './SkillSubmissionLink';
 import { templateContributionUrl } from './templateContribution';
 import { MotionIcon } from './icons';
-import { memo, useCallback, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { exploreCommunities, findMediaStudio, findTechniqueStudio, type CreativeStudio, type ExploreCommunity, type MediaStudio } from '../../../shared/studio-catalog';
 import type { GalleryTemplate, TemplatePage } from '../../../shared/catalog';
 import type { ExploreFilters, TemplateCollection } from './workspacePageRouting';
-import { languages, useI18n, type Locale } from '../i18n/I18n';
-import { Select } from '../components/ui/Select';
+import { ensureActiveLocaleNamespaces, useI18n } from '../i18n/I18n';
 import { CoverPlaceholder } from '../components/ui/CoverPlaceholder';
+import { Tab, TabPanel, Tabs, TabsList } from '../components/ui/Tabs';
 import { ExploreCoverImage } from './ExploreCoverImage';
+import { ExploreGridPreview } from './ExploreGridPreview';
 import { RemixIcon } from '../icons/RemixIcons';
-import { discord, feishu } from './CommunityLink';
-import { GITHUB_REPOSITORY } from './githubRepository';
-import { clickOption, trackStudioClick } from './editorTracking';
-import { creativeStudios, mediaEditorDestination, mediaLabels, motionStudio, scenesForStudio, studioScenes, type StudioDestination, type StudioScene } from './creativeStudios';
+import { creativeStudios, mediaEditorDestination, mediaLabels, motionStudio, scenesForStudio, studioScenes, type StudioDestination } from './creativeStudios';
 import { sceneExamples, type SceneExample } from './sceneShowcase';
-import { AssetHoverVideo } from './AssetHoverVideo';
-import { EXPLORE_TEMPLATE_PLAYERS, useTemplatePlaybackActive, useTemplatePlaybackStore, type TemplatePlaybackStore } from './useTemplatePlayback';
 import { editingPresets, motionSkills, skillCategories, type SkillCategory, type MotionSkill } from './skillCatalog';
 import { useWorkspaceChrome } from './WorkspaceChromeContext';
 import { ExploreActionLabel, ExploreTemplateCard, TemplatePromptAction, useExploreTemplates, useExploreTemplateShelf, type ExploreTemplateFilter } from './ExploreTemplates';
-import { ClaudeStories, ExploreHighlights, GameStories, ModelCollection } from './ExploreStories';
+import { ExploreFableGames, ExploreGameTemplates, ExploreSeedanceBanner, ModelCollection } from './ExploreStories';
+import { StoryCard } from './ModelStoryGallery';
 import { gptImageStory, seedanceStory } from './exploreModelStories';
 import { ExploreSpotlight, featuredSceneIds } from './ExploreSpotlight';
-import { ExploreBlackFridayHero } from './ExploreBlackFridayHero';
+import { ExploreYearEndArcadeHero } from './ExploreYearEndArcadeHero';
+import { MotionTemplateShelf } from './MotionTemplateShelf';
+import { HomeGameShelf } from './HomeGameShelf';
+import { HOME_COMMUNITY_I18N_NAMESPACES, HOME_COMMUNITY_PATH } from './homeRoutes';
+import { lazyWithChunkReload } from '../utils/chunkReload';
+import { useInRouterContext, useLocation } from 'react-router';
 import { ExploreBlackFridaySpotlight } from './ExploreBlackFridaySpotlight';
 import type { ExploreCampaign } from './campaignAttribution';
 import { SkillMedia } from './SkillMedia';
 import { ExploreShelf } from './ExploreShelf';
-import { TemplateGalleryCard, TemplatePoster, TopBrandsLabel } from './TemplateGalleryCard';
-import { MediaModelChoices } from './MediaModelChoices';
+import { TemplateCoverArrow, TemplateGalleryCard, TemplatePoster, TopBrandsLabel } from './TemplateGalleryCard';
 import { useMediaCatalog } from './useMediaCatalog';
 import { destinationTarget, reportCreativeClick, type CreativeTarget } from './exploreTracking';
 import { skillCategoryId } from './pageTracking';
 import { optionId, send, slugField } from './reporting';
-import { ExploreDesignSection } from '../design/scenes/ExploreDesignSection';
+import { trackV2ElementClicked } from './trackingV2';
+import { sanitizeSnakeEnum, sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
+import { queueSuperAgentHandoff } from './superAgentHandoff';
 import type { DesignTabId } from '../design/scenes/DesignSceneTabs';
-import { scenarioDefinitions, type ScenarioId } from '../../../shared/scenarios';
-import { ScenarioHighlights } from './ScenarioHighlights';
+import type { ScenarioId } from '../../../shared/scenarios';
+import { communityGames, coverUrl, genreLabels } from './game/gameCatalog';
+import { localizedGameTitle } from './game/gameSuperAgent';
+import { SiteFooter } from './SiteFooter';
+import '../../../packages/design-system/studio/discovery.css';
 import './sceneDiscovery.css';
+
+// Home-only blocks load with the page that shows them, keeping model-hub catalogs and the game feed out of Explore's static graph.
+const HomeLanding = lazyWithChunkReload(() => import('./HomeLanding').then(m => ({ default: m.HomeLanding })));
+const HomeCommunity = lazyWithChunkReload(async () => {
+  const [page] = await Promise.all([
+    import('./HomeCommunity'),
+    ensureActiveLocaleNamespaces(HOME_COMMUNITY_I18N_NAMESPACES).catch(() => {}),
+  ]);
+  return { default: page.HomeCommunity };
+});
+// Below-the-fold and tab-specific Explore sections load lazily so designClient and gameCommunityText stay out of Explore's initial bundle.
+const HomeDesignShelf = lazyWithChunkReload(() => import('../design/scenes/HomeDesignShelf').then(m => ({ default: m.HomeDesignShelf })));
+const ExploreDesignSection = lazyWithChunkReload(() => import('../design/scenes/ExploreDesignSection').then(m => ({ default: m.ExploreDesignSection })));
+const GameCommunityExploreSection = lazyWithChunkReload(() => import('./game/GameCommunityExploreSection').then(m => ({ default: m.GameCommunityExploreSection })));
+const NewsColumn = lazyWithChunkReload(() => import('./HomeNews').then(m => ({ default: m.NewsColumn })));
+
+/** Defer fetching the ~880 KB community news chunk until the bottom section approaches the viewport. */
+function DeferredNewsColumn({ onOpen }: { onOpen: () => void }) {
+  const placeholderRef = useRef<HTMLElement | null>(null);
+  const [shouldLoad, setShouldLoad] = useState(() => typeof IntersectionObserver === 'undefined');
+
+  useEffect(() => {
+    if (shouldLoad) return;
+    const node = placeholderRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setShouldLoad(true);
+      return;
+    }
+    const rect = node.getBoundingClientRect();
+    const viewportHeight = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
+    // In headless DOM environments without layout (happy-dom/jsdom) rects are 0x0 and IO never fires.
+    if ((rect.width === 0 && rect.height === 0) || rect.top <= viewportHeight + 600) {
+      setShouldLoad(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setShouldLoad(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '600px 0px' },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [shouldLoad]);
+
+  if (!shouldLoad) {
+    return (
+      <section
+        ref={placeholderRef}
+        className="om-home-card om-home-news"
+        aria-labelledby="om-home-news-title"
+        style={{ minHeight: 220 }}
+      />
+    );
+  }
+  return (
+    <Suspense
+      fallback={
+        <section
+          className="om-home-card om-home-news"
+          aria-labelledby="om-home-news-title"
+          style={{ minHeight: 220 }}
+        />
+      }
+    >
+      <NewsColumn onOpen={onOpen} />
+    </Suspense>
+  );
+}
 
 type ExploreArea = Parameters<typeof reportCreativeClick>[1];
 const track = (area: ExploreArea, element: Parameters<typeof reportCreativeClick>[2], target: CreativeTarget = {}) => reportCreativeClick('explore', area, element, target);
@@ -59,12 +139,28 @@ function templateShelfTarget(value: ExploreTemplateFilter | null) {
 }
 
 const templateVideoDestination = mediaEditorDestination('text-to-video');
-const discoveryStudios = [motionStudio, ...creativeStudios.filter(studio => studio.surface !== 'editor')];
+const discoveryStudios = [motionStudio, ...creativeStudios.filter(studio => studio.surface !== 'editor' && studio.id !== 'game')];
 const mediaCollections = {
   image: { title: 'Image creation', description: 'Create an image from a description or edit a reference image.' },
   video: { title: 'Cinematic shots', description: 'Create a video shot from text or bring a still frame to life.' },
   audio: { title: 'Music and voiceover', description: 'Set a mood with music or turn a script into voiceover.' },
 } as const;
+const featuredStudios = [
+  ['game', findTechniqueStudio('game')!],
+  ['motion', motionStudio],
+  ['cinema', findMediaStudio('cinema')!],
+] as const;
+const featuredGames = [
+  'community-brushwild', 'community-crosstown', 'community-cloud-stunt-3d',
+  'community-voidlight-depths', 'community-er-6-terrain-explorer', 'community-cinderwatch',
+]
+  .flatMap(id => communityGames.filter(game => game.id === id));
+const featuredMotion = [
+  'openmotion-isometric-card-flight', 'openmotion-nova-intro', 'openmotion-cinematic-logo',
+  'openmotion-surreal-3d-poster', 'openmotion-bubble-field', 'openmotion-storybook-myth',
+]
+  .flatMap(id => motionSkills.filter(skill => skill.id === id));
+const featuredCinema = ['text-to-video', 'video-camera-control', 'video-multi-shot', 'image-to-video'] as const;
 
 const templatePreviewLimit = 8;
 const skillFilters = [['all', 'All'], ...skillCategories.map(category => [category, category] as const)] as const;
@@ -85,33 +181,36 @@ type ExploreProps = {
   onModelHub: (id: string) => void;
   onCreators: (trigger: HTMLElement) => void;
   onOpenBlackFriday: (trigger: HTMLButtonElement) => void;
-  onBrandKit: () => void;
-  onMcp: (client?: 'claude', example?: string) => void;
+  onBrandKit?: () => void;
+  onMcp?: (client?: 'claude', example?: string) => void;
   onSelectDesignScene?: (scene: DesignTabId) => void;
   onOpenDesignProject?: (projectId: string) => void;
   onStartScenario?: (id: ScenarioId) => void;
   onOpenScenarioHub?: () => void;
-  onOpenGameStudio?: (gameId?: string) => void;
-  onBuildGameInSuperAgent?: () => void;
+  onOpenGameStudio?: (gameId?: string, view?: 'templates' | 'news') => void;
+  onBuildGameInSuperAgent?: (prompt?: string) => void;
+  /** Opens a new Super Agent chat in its default mode. */
+  onOpenAgent?: () => void;
+  /** Owner-provided checkout-return marker so the hero stays covered while Explore is inside `<Activity>`. */
+  onMarkHeroCheckoutReturn?: (entryId: string) => void;
+  /** Same as onMarkHeroCheckoutReturn, for the Black Friday card beside the home model grid. */
+  onMarkGridCheckoutReturn?: (entryId: string) => void;
   active: boolean;
   filters: ExploreFilters;
 };
 
-const FeedCard = memo(function FeedCard({ title, action, badge, studioLabel, description, poster, posterPosition, credit, onClick, sceneId, children, playbackId, onPriority }: {
+const FeedCard = memo(function FeedCard({ title, action, badge, studioLabel, description, poster, posterPosition, credit, onClick, sceneId, skillId, coverArrow, children }: {
   title: string; action?: 'Use this prompt' | 'Use Skill'; badge?: string; studioLabel?: string; description: string; poster?: string; posterPosition?: string; credit?: string; onClick: () => void; sceneId?: string;
-  children?: ReactNode; playbackId?: string; onPriority?: (id: string | null) => void;
+  children?: ReactNode; skillId?: string; coverArrow?: boolean;
 }) {
   const summary = <span className="om-feed-card-description">{description}</span>;
-  const enterPriority = useCallback(() => { if (playbackId) onPriority?.(playbackId); }, [onPriority, playbackId]);
-  const leavePriority = useCallback(() => { if (playbackId) onPriority?.(null); }, [onPriority, playbackId]);
-  return <Button variant="plain" className="om-scene-tile" data-scene={sceneId} data-playback-id={playbackId} onClick={onClick}
-    onMouseEnter={playbackId ? enterPriority : undefined} onMouseLeave={playbackId ? leavePriority : undefined}
-    onFocus={playbackId ? enterPriority : undefined} onBlur={playbackId ? leavePriority : undefined}>
+  return <Button variant="plain" className="om-scene-tile" data-scene={sceneId} data-skill-id={skillId} onClick={onClick}>
     <span className="om-scene-tile-art">
       {sceneId && <ExploreCoverImage src={poster} position={posterPosition} />}{children}
-      {credit && <small className="om-scene-credit">{credit}</small>}
+      {coverArrow && <span className="om-gallery-card-bottom om-feed-cover-arrow"><TemplateCoverArrow /></span>}
     </span>
     <span className="om-feed-template-copy">
+      {credit && <small className="om-explore-credit">{credit}</small>}
       <span className="om-feed-card-title">
         <strong>{title}</strong>
         {badge && <span className="om-feed-skill-badge">{badge}</span>}
@@ -122,14 +221,11 @@ const FeedCard = memo(function FeedCard({ title, action, badge, studioLabel, des
   </Button>;
 });
 
-type FeedPlayback = { playback: TemplatePlaybackStore };
-const SceneFeedCard = memo(function SceneFeedCard({ target, example, section, onNavigate, playback, community }: FeedPlayback & {
-  target: StudioDestination; example: SceneExample; section: string; onNavigate: ExploreProps['onNavigate']; community?: string;
+const SceneFeedCard = memo(function SceneFeedCard({ target, example, section, onNavigate, community, compact }: {
+  target: StudioDestination; example: SceneExample; section: string; onNavigate: ExploreProps['onNavigate']; community?: string; compact?: boolean;
 }) {
   const { t } = useI18n();
   const { scene, studio } = target;
-  const id = example.clip ? [section, scene.id, example.title].join('/') : undefined;
-  const isPlaying = useTemplatePlaybackActive(playback, id);
   const handleClick = useCallback(() => {
     const { area, collection } = cardArea(section);
     track(area, 'open_scene', { ...destinationTarget(target), collection, community });
@@ -137,12 +233,10 @@ const SceneFeedCard = memo(function SceneFeedCard({ target, example, section, on
   }, [community, example.prompt, onNavigate, section, t, target]);
   // Name the top tab the card opens, matching the navigation it highlights.
   const destinationLabel = target.landing || target.mediaTab ? t(mediaLabels[studio.surface === 'media' ? studio.primaryModality : scene.modality]) : t(studio.title);
-  return <FeedCard sceneId={scene.id} action="Use this prompt" title={t(example.title)}
+  return <FeedCard sceneId={scene.id} action={compact ? undefined : 'Use this prompt'} title={t(example.title)} coverArrow={compact && section === 'feed'}
     studioLabel={['cinema', 'design', 'feed'].includes(section) ? undefined : destinationLabel + ' · ' + t(scene.label)}
     description={t(scene.hint)} poster={example.poster} posterPosition={example.posterPosition} credit={example.credit}
-    playbackId={id} onPriority={playback.setPriority} onClick={handleClick}>
-    {example.clip && id && isPlaying && <AssetHoverVideo src={example.clip} />}
-  </FeedCard>;
+    onClick={handleClick} />;
 });
 
 const threeDCardDescriptions: Partial<Record<string, string>> = {
@@ -154,12 +248,10 @@ const threeDCardDescriptions: Partial<Record<string, string>> = {
   'openmotion-surreal-3d-poster': 'Reveal a product among drifting clay shapes with oversized type behind it.',
 };
 
-const SkillFeedCard = memo(function SkillFeedCard({ skill, section, onSkill, playback, community }: FeedPlayback & {
+const SkillFeedCard = memo(function SkillFeedCard({ skill, section, onSkill, community }: {
   skill: MotionSkill; section: string; onSkill: ExploreProps['onSkill']; community?: string;
 }) {
   const { t } = useI18n();
-  const id = section + '/' + skill.id;
-  const isPlaying = useTemplatePlaybackActive(playback, id);
   const onSkillsShelf = section === 'skills';
   const description = section === '3d' ? threeDCardDescriptions[skill.id] ?? skill.tagline : skill.tagline;
   const handleClick = useCallback(() => {
@@ -168,25 +260,22 @@ const SkillFeedCard = memo(function SkillFeedCard({ skill, section, onSkill, pla
     onSkill(skill.id);
   }, [community, onSkill, section, skill.id]);
   return <FeedCard title={t(skill.title)} badge={onSkillsShelf ? undefined : 'Skill'} action={section === 'feed' ? 'Use Skill' : undefined} description={t(description)}
-    playbackId={id} onPriority={playback.setPriority} onClick={handleClick}>
-    <SkillMedia skill={skill} playing={isPlaying} brandedFallback />
+    skillId={skill.id} onClick={handleClick}>
+    <SkillMedia skill={skill} brandedFallback />
   </FeedCard>;
 });
 
 const ShelfTemplateCard = memo(function ShelfTemplateCard({
   template,
-  playback,
   brandCredit,
   onSelect,
 }: {
   template: GalleryTemplate;
-  playback: TemplatePlaybackStore;
   brandCredit: boolean;
   onSelect: (template: GalleryTemplate, trigger: HTMLButtonElement) => void;
 }) {
-  const isPlaying = useTemplatePlaybackActive(playback, template.id);
-  return <TemplateGalleryCard template={template} active={isPlaying} onPriority={playback.setPriority} brandedFallback
-    brandCredit={brandCredit} onSelect={onSelect} />;
+  return <TemplateGalleryCard template={template} brandedFallback
+    brandCredit={brandCredit} creditAboveTitle onSelect={onSelect} />;
 });
 
 function CommunitySpotlight({ community, skill, onChooseStudio }: {
@@ -204,18 +293,19 @@ function CommunitySpotlight({ community, skill, onChooseStudio }: {
 
 const TemplateSpotlight = memo(function TemplateSpotlight({ item, onTry }: { item: GalleryTemplate; onTry: (prompt: string) => void }) {
   const { t } = useI18n(), { openLibrary } = useWorkspaceChrome();
+  const credit = item.authorName || item.author || item.brand;
   return <article className="om-featured-template"><Button variant="plain" className="om-featured-open" aria-label={t('Preview template {title}', { title: item.title })}
     onClick={event => { track('explore_featured', 'open_template', { template: item.id }); openLibrary(event.currentTarget, item); }}>
     <div className="om-featured-cover"><TemplatePoster key={item.id} template={item} eager brandedFallback /></div>
     <div className="om-featured-caption"><span className="om-feed-card-label">{t('Community template')}</span>
+      {credit && <small className="om-explore-credit">{credit}</small>}
       <strong>{item.title}<RemixIcon name="arrow-right-up-line" size={22} /></strong>
-      <small>{item.authorName || item.author || item.brand}</small>
     </div>
   </Button><TemplatePromptAction item={item} onTry={prompt => { track('explore_featured', 'try_prompt', { template: item.id }); onTry(prompt); }} /></article>;
 });
 
-const StudioCollection = memo(function StudioCollection({ active, studio, medium, onChooseStudio, onSkill, onNavigate, onSelectDesignScene, onOpenDesignProject, playback }: FeedPlayback & {
-  active: boolean; studio: CreativeStudio; medium: ExploreFilters['medium'];
+const StudioCollection = memo(function StudioCollection({ active, studio, medium, homePreview, onChooseStudio, onSkill, onNavigate, onSelectDesignScene, onOpenDesignProject }: {
+  active: boolean; studio: CreativeStudio; medium: ExploreFilters['medium']; homePreview: boolean;
 } & Pick<ExploreProps, 'onChooseStudio' | 'onSkill' | 'onNavigate' | 'onSelectDesignScene' | 'onOpenDesignProject'>) {
   const { t } = useI18n();
   const community = exploreCommunities.find(item => item.studios[0] === studio.id);
@@ -230,7 +320,7 @@ const StudioCollection = memo(function StudioCollection({ active, studio, medium
       const target = mediaEditorDestination(scene);
       const examples = studio.id === 'design' ? sceneExamples[scene.id] : sceneExamples[scene.id].slice(0, 1);
       return examples.map(example => <SceneFeedCard key={scene.id + '/' + example.title} section={studio.id}
-        target={target} example={example} onNavigate={onNavigate} playback={playback} />);
+        target={target} example={example} onNavigate={onNavigate} compact={homePreview} />);
     });
   } else {
     if (medium && medium !== 'video') return null;
@@ -239,7 +329,7 @@ const StudioCollection = memo(function StudioCollection({ active, studio, medium
     const techniques = studio.surface === 'techniques' ? studio.techniques : community?.source === 'templates' ? community.skills : [];
     cards = techniques.slice(0, templatePreviewLimit).flatMap(id => {
       const skill = motionSkills.find(item => item.id === id);
-      return skill ? [<SkillFeedCard key={id} section={studio.id} skill={skill} onSkill={onSkill} playback={playback} />] : [];
+      return skill ? [<SkillFeedCard key={id} section={studio.id} skill={skill} onSkill={onSkill} />] : [];
     });
   }
   if (!cards.length) return null;
@@ -256,9 +346,10 @@ const StudioCollection = memo(function StudioCollection({ active, studio, medium
   };
   const collection = <section className="om-studio-collection" aria-label={t(title)} data-studio={imageEditor ? 'image' : studio.id}>
     <header className="om-discovery-heading"><div><h2>{t(title)}</h2><p className="om-muted">{t(description)}</p></div>
-      <Button variant="ghost" className="om-button h-auto" onClick={openCollection}>{t(imageEditor ? mediaLabels.image : studio.title)}<RemixIcon name="arrow-right-line" size={16} /></Button>
+      {!homePreview && <Button variant="ghost" className="om-button h-auto" onClick={openCollection}>{t(imageEditor ? mediaLabels.image : studio.title)}<RemixIcon name="arrow-right-line" size={16} /></Button>}
     </header>
-    <HorizontalRail label={title} viewportClassName="om-studio-collection-cards">{cards}</HorizontalRail>
+    {homePreview ? <ExploreGridPreview cards={cards} sectionLabel={title} onViewAll={openCollection} />
+      : <HorizontalRail label={title} viewportClassName={imageEditor ? 'om-image-creation-cards' : 'om-studio-collection-cards'}>{cards}</HorizontalRail>}
   </section>;
   if (!imageEditor || !onSelectDesignScene || !onOpenDesignProject) return collection;
   return <>{collection}
@@ -266,156 +357,75 @@ const StudioCollection = memo(function StudioCollection({ active, studio, medium
       <header className="om-discovery-heading"><div><h2>{t(studio.title)}</h2></div>
         <Button variant="ghost" className="om-button h-auto" onClick={() => { track('explore_collection', 'open_studio', { studio: studio.id, collection: studio.id }); onChooseStudio(studio); }}>{t(studio.title)}<RemixIcon name="arrow-right-line" size={16} /></Button>
       </header>
-      <ExploreDesignSection active={active} onSelectDesignScene={onSelectDesignScene} onOpenProject={onOpenDesignProject} />
+      <Suspense fallback={null}>
+        <ExploreDesignSection active={active} onSelectDesignScene={onSelectDesignScene} onOpenProject={onOpenDesignProject} />
+      </Suspense>
     </section>
   </>;
 });
 
-const OPEN_DESIGN_SITE = 'https://open-design.ai';
-const footerSocialLinks = [
-  { label: 'X / Twitter', href: 'https://x.com/OpenDesignHQ' },
-  { label: 'YouTube', href: 'https://www.youtube.com/@Open-Design-ai' },
-  { label: 'GitHub', href: GITHUB_REPOSITORY },
-  { label: discord.platform, href: discord.href },
-] as const;
-const footerLegalLinks = [
-  { label: 'About', href: `${OPEN_DESIGN_SITE}/about` },
-  { label: 'Documentation', href: `${GITHUB_REPOSITORY}/tree/main/docs` },
-  { label: 'Privacy Policy', href: `${OPEN_DESIGN_SITE}/privacy` },
-  { label: 'Terms of Service', href: `${OPEN_DESIGN_SITE}/terms` },
-  { label: 'Refund Policy', href: `${OPEN_DESIGN_SITE}/refund` },
-  { label: 'Report an issue', href: `${GITHUB_REPOSITORY}/issues/new/choose` },
-] as const;
-
-const CapabilityIndex = memo(function CapabilityIndex({ active, onModel, onNavigate, onChooseStudio, onBrandKit, onMcp, onSkill, onStartScenario, onOpenScenarioHub }: Pick<ExploreProps, 'active' | 'onModel' | 'onNavigate' | 'onChooseStudio' | 'onBrandKit' | 'onMcp' | 'onSkill' | 'onStartScenario' | 'onOpenScenarioHub'>) {
-  const { t, locale, setLocale } = useI18n(), { openAssets, openModelSettings, openLibrary, openSkills } = useWorkspaceChrome();
-  const [skillCategory, setSkillCategory] = useState<SkillCategory | null>(null);
-  const [modelsFor, setModelsFor] = useState<StudioScene['modality'] | null>(null);
-  const gateway = useMediaCatalog(active && modelsFor !== null);
-  const mediaStudios = creativeStudios.filter((studio): studio is MediaStudio => studio.surface === 'media');
-  const primaryMediaStudios = mediaStudios.filter(studio => studio.primaryModality !== 'audio');
-  const audioStudio = mediaStudios.find(studio => studio.primaryModality === 'audio');
-  const renderMediaColumn = (studio: MediaStudio) => {
-    const kind = studio.primaryModality;
-    return <div key={kind}><h3>{t(mediaLabels[kind])}</h3>
-      {scenesForStudio(studio).map(scene => <Button variant="plain" className="om-nav-item" key={scene.id} onClick={() => {
-        const target = mediaEditorDestination(scene);
-        track('capability_index', 'select_scene', destinationTarget(target));
-        onNavigate(target);
-      }}>{t(scene.label)}</Button>)}
-      <Button variant="plain" className="om-nav-item" aria-expanded={modelsFor === kind} aria-controls={modelsFor === kind ? 'om-explore-models' : undefined}
-        aria-label={t(mediaLabels[kind]) + ' · ' + t('Models')} onClick={() => { track('capability_index', 'models_toggle', { medium: kind, expanded: modelsFor !== kind }); setModelsFor(modelsFor === kind ? null : kind); }}>
-        {t('Models')}<RemixIcon name="arrow-down-s-line" size={14} />
-      </Button>
-      {modelsFor === kind && <div className="om-index-models" id="om-explore-models">
-        <MediaModelChoices {...gateway} kind={kind} onModel={model => { track('capability_index', 'select_model', { medium: kind, model }); onModel(model); }}
-          onNavigate={target => { track('capability_index', 'select_model', { medium: kind, ...destinationTarget(target) }); onNavigate(target); }}
-          openProviders={() => { track('capability_index', 'open_providers', { medium: kind }); openModelSettings(); }} />
-      </div>}
-    </div>;
-  };
-  return <footer className="om-capability-index" aria-label={t('Capability index')}><div className="om-capability-inner">
-    <div className="om-capability-brand">
-      <h2 lang="en">Open Design</h2>
-      <p className="om-capability-definition" lang="en">The open source AI-NATIVE creative SUITE</p>
-    </div>
-    <div className="om-capability-body">
-    <div className="om-capability-columns">
-      {onStartScenario && <div>
-        <h3>{t('Workflows')}</h3>
-        {scenarioDefinitions.map(scenario => <Button variant="plain" className="om-nav-item" key={scenario.id} onClick={() => {
-          track('capability_index', 'select_scene', { navTarget: 'workflows', studio: scenario.id });
-          onStartScenario(scenario.id);
-        }}>{t(scenario.title)}</Button>)}
-        {onOpenScenarioHub && <Button variant="plain" className="om-nav-item" onClick={() => {
-          track('capability_index', 'open_studio', { navTarget: 'workflows' });
-          onOpenScenarioHub();
-        }}>{t('All workflows')}</Button>}
-      </div>}
-      {primaryMediaStudios.map(renderMediaColumn)}
-      <div><h3>{t('Studios')}</h3>{creativeStudios.map(studio => <Button variant="plain" className="om-nav-item" key={studio.id} onClick={() => { track('capability_index', 'open_studio', { studio: studio.id }); onChooseStudio(studio); }}>{t(studio.title)}</Button>)}</div>
-      <div className="om-capability-column-stack">
-        {audioStudio && renderMediaColumn(audioStudio)}
-        <div><h3>{t('Workspace')}</h3>
-          <Button variant="plain" className="om-nav-item" onClick={event => { track('capability_index', 'template_library'); openLibrary(event.currentTarget); }}>{t('Template library')}</Button>
-          <Button variant="plain" className="om-nav-item" onClick={() => { track('capability_index', 'open_brand_kit'); onBrandKit(); }}>{t('Brand Kit')}</Button>
-          <Button variant="plain" className="om-nav-item" onClick={() => { track('capability_index', 'open_assets'); openAssets(); }}>{t('Workspace assets')}</Button>
-          <Button variant="plain" className="om-nav-item" onClick={() => { track('capability_index', 'open_providers'); openModelSettings(); }}>{t('Model providers')}</Button>
-          <Button variant="plain" className="om-nav-item" onClick={() => { track('capability_index', 'open_mcp'); onMcp(); }}>{t('MCP · Connect Agent')}</Button>
-        </div>
-      </div>
-    </div>
-    <div className="om-index-skills">
-      <h3 className="om-subtitle"><Button variant="plain" className="om-nav-item" onClick={event => {
-        track('capability_index', 'open_skills');
-        openSkills(null, event.currentTarget);
-      }}>{t('Skills')}<RemixIcon name="arrow-right-line" size={16} /></Button></h3>
-      <div className="om-index-skill-categories" role="group" aria-label={t('Skill category')}>{skillCategories.map(category =>
-        <Button variant="plain" className="om-nav-item" key={category} aria-expanded={skillCategory === category} onClick={() => {
-          send('ui_click', { page_name: 'explore', area: 'capability_index', element: 'skill_category', skill_category: skillCategoryId(category), expanded: category !== skillCategory });
-          setSkillCategory(category === skillCategory ? null : category);
-        }}>
-          {t(category)}<RemixIcon name="arrow-down-s-line" size={14} />
-        </Button>)}</div>
-      {skillCategory && <div className="om-index-skill-links" aria-label={t(skillCategory)}>{motionSkills.filter(skill => skill.category === skillCategory).map(skill =>
-        <Button variant="plain" className="om-nav-item om-creative-option" key={skill.id} onClick={() => { track('capability_index', 'select_skill', { skill: skill.id }); onSkill(skill.id); }}>
-          <span><strong>{t(skill.title)}</strong><small className="om-muted">{t(skill.tagline)}</small></span>
-        </Button>)}</div>}
-    </div>
-    </div>
-  </div>
-  <div className="om-capability-meta">
-    <p className="om-capability-meta-copy" lang="en">
-      <a href={OPEN_DESIGN_SITE} target="_blank" rel="noopener noreferrer">open-design.ai</a>
-      <span aria-hidden="true"> · </span>
-      <span>OpenDesign &amp; OpenMotion</span>
-    </p>
-    <nav className="om-capability-social" aria-label={t('Social channels')}>
-      {footerSocialLinks.map(link => (
-        <a key={link.label} href={link.href} target="_blank" rel="noopener noreferrer" lang="en">{link.label}</a>
-      ))}
-      {locale === 'zh-CN' && (
-        <a href={feishu.href} target="_blank" rel="noopener noreferrer">{t('Feishu group')}</a>
-      )}
-    </nav>
-  </div>
-  <div className="om-capability-legal">
-    <div className="om-capability-legal-inner">
-      <p className="om-capability-copyright" lang="en">
-        <span>© 2026 Powerformer, Inc.</span>
-        <span aria-hidden="true"> · </span>
-        <a href={`${GITHUB_REPOSITORY}/blob/main/LICENSE`} target="_blank" rel="noopener noreferrer">Apache-2.0</a>
-      </p>
-      <div className="om-capability-legal-actions">
-        <div className="om-capability-locale">
-          <Select
-            label={t('Language')}
-            value={locale}
-            className="om-capability-locale-trigger"
-            onCommit={value => {
-              if (value !== locale) trackStudioClick('settings', 'language_change', undefined, undefined, clickOption(value));
-              setLocale(value as Locale);
-            }}
-            options={languages.map(item => ({
-              value: item.locale,
-              label: item.label,
-              icon: <RemixIcon name="global-line" size={14} />,
-            }))}
-          />
-        </div>
-        <nav className="om-capability-legal-links" aria-label={t('Legal and policy links')}>
-          {footerLegalLinks.map(link => (
-            <a key={link.label} href={link.href} target="_blank" rel="noopener noreferrer">{t(link.label)}</a>
-          ))}
-        </nav>
-      </div>
-    </div>
-  </div>
-  </footer>;
-});
-
-function ExploreCollection({ community, root, firstPages, blackFridayHero, ...props }: ExploreProps & { firstPages: Map<string, TemplatePage>; community?: ExploreCommunity; root: RefObject<HTMLElement | null>; blackFridayHero: boolean }) {
+function FeaturedStudios({ onOpenGame, onSkill, onNavigate, onChooseStudio }: {
+  onOpenGame: (id: string) => void;
+} & Pick<ExploreProps, 'onSkill' | 'onNavigate' | 'onChooseStudio'>) {
   const { t, locale } = useI18n();
+  const gamesEnabled = useCloudFeatureEnabled('gameStudio');
+  const studios = featuredStudios.filter(([id]) => gamesEnabled || id !== 'game');
+  const cards = {
+    game: featuredGames.map((game, index) => <StoryCard key={game.id}
+      title={localizedGameTitle(game, locale)} poster={coverUrl(game) ?? ''} labels={[t(genreLabels[game.genre], undefined, 'game genre')]} coverCaption tryGame
+      onClick={() => {
+        trackV2ElementClicked(
+          {
+            page: 'explore',
+            area: 'explore_collection',
+            element: 'open',
+            work_id: sanitizeV2EntityId(game.id),
+            position: index + 1,
+            option_value: 'featured_studios',
+          },
+          { studio: 'game', workType: 'game' },
+        );
+        onOpenGame(game.id);
+      }} />),
+    motion: featuredMotion.map(skill => <StoryCard key={skill.id}
+      title={skill.title} poster={skill.cover?.poster ?? ''} labels={[t(skill.category)]} coverCaption onClick={() => {
+        track('explore_collection', 'open_skill', { skill: skill.id, collection: 'featured_studios' });
+        onSkill(skill.id);
+      }} />),
+    cinema: featuredCinema.map(scene => {
+      const target = mediaEditorDestination(scene);
+      const example = sceneExamples[scene][0];
+      return <StoryCard key={scene} title={example.title} poster={example.poster} position={example.posterPosition}
+        credit={example.credit} creditUrl={example.creditUrl} labels={[t(target.scene.label)]} coverCaption onClick={() => {
+          track('explore_collection', 'open_scene', { ...destinationTarget(target), collection: 'featured_studios' });
+          onNavigate(target, t(example.prompt));
+        }} />;
+    }),
+  };
+
+  return <section aria-labelledby="explore-featured-studios">
+    <Tabs defaultValue={gamesEnabled ? 'game' : 'motion'} className="om-explore-shelf">
+      <header className="om-discovery-heading"><h2 id="explore-featured-studios">{t('Featured studios')}</h2></header>
+      <HorizontalRail label="Featured studios" className="om-category-strip" viewportClassName="om-category-strip-viewport" plainArrows>
+        <TabsList className="om-category-strip-track bg-transparent" aria-labelledby="explore-featured-studios">
+          {studios.map(([id, studio]) => <Tab key={id} value={id} className="om-button om-filter-pill h-ctl font-medium">{t(studio.title)}</Tab>)}
+        </TabsList>
+      </HorizontalRail>
+      {studios.map(([id, studio]) => <TabPanel key={id} value={id} className="om-route-surface">
+        <ExploreGridPreview cards={cards[id]} sectionLabel={studio.title} className="om-explore-cover-preview om-explore-studio-preview" onViewAll={() => {
+          track('explore_collection', 'open_studio', { studio: studio.id, collection: 'featured_studios' });
+          onChooseStudio(studio);
+        }} />
+      </TabPanel>)}
+    </Tabs>
+  </section>;
+}
+
+function ExploreCollection({ community, firstPages, blackFridayHero, ...props }: ExploreProps & { firstPages: Map<string, TemplatePage>; community?: ExploreCommunity; blackFridayHero: boolean }) {
+  const { t, locale } = useI18n();
+  const gamesEnabled = useCloudFeatureEnabled('gameStudio');
+  const workflowsEnabled = useCloudFeatureEnabled('workflows');
+  const openAdsEnabled = useCloudFeatureEnabled('openAds');
   const { active, onNavigate, onChooseStudio, onSkill, filters, onOpenGameStudio, onBuildGameInSuperAgent } = props;
   const { openLibrary, openSkills } = useWorkspaceChrome();
   const [templateFilter, setTemplateFilter] = useState<ExploreTemplateFilter>(props.initialTemplateCollection ?? 'all');
@@ -426,25 +436,29 @@ function ExploreCollection({ community, root, firstPages, blackFridayHero, ...pr
   const skills = skillIds ? skillIds.flatMap(id => motionSkills.filter(skill => skill.id === id)) : editingPresets;
   const medium = community ? null : filters.medium;
   const home = !community && !medium;
+  const showTemplateSpotlight = Boolean(community) && !blackFridayHero;
   const showModelStories = !community && medium !== 'audio';
   const gateway = useMediaCatalog(active && showModelStories);
   const scenes = studioScenes.filter(scene => (!medium || scene.modality === medium) && (!community ||
     (community.source === 'templates' && community.scenes.some(id => id === scene.id))));
   const showMotion = !medium || medium === 'video';
   const showTemplates = showMotion && !specialty;
-  const templates = useExploreTemplates(community?.source === 'techniques' ? undefined : community?.category ?? 'all', locale, '', community ? templatePreviewLimit : templatePreviewLimit + 2, firstPages);
+  const shelfPreviewLimit = home ? 12 : templatePreviewLimit;
+  const firstPageLimit = home ? shelfPreviewLimit : community ? templatePreviewLimit : templatePreviewLimit + 2;
+  const templates = useExploreTemplates(community?.source === 'techniques' ? undefined : community?.category ?? 'all', locale, { limit: firstPageLimit, firstPages });
   const showShelves = !community && showMotion;
-  const shelf = useExploreTemplateShelf(templateFilter, locale, showShelves, active, templates, templatePreviewLimit);
+  const shelf = useExploreTemplateShelf(templateFilter, locale, showShelves, active, templates, shelfPreviewLimit);
   const shelfItems = shelf.items;
   const facet = collectionFacet(shelf.collection);
   const firstTemplatePage = templates.pages[0];
   const firstPage = firstTemplatePage?.items ?? [];
   const featuredTemplate = medium ? undefined : firstPage[0];
-  const communityPicks = home ? firstPage.slice(1, 5) : [];
   const initialTemplateError = templates.error && !firstTemplatePage;
-  const catalogKey = [medium, skillFilter, templateFilter, ...shelfItems.map(item => item.id), firstPage.map(item => item.id).join(',')].join('|');
-  const playback = useTemplatePlaybackStore(root, catalogKey, active && showMotion, true, false, EXPLORE_TEMPLATE_PLAYERS);
   const communityId = community?.id;
+  const viewCommunityTemplates = (trigger: HTMLButtonElement) => {
+    track('explore_feed', 'view_all_templates', { community: communityId });
+    openLibrary(trigger);
+  };
   const tryVideoPrompt = useCallback((prompt: string) => onNavigate(templateVideoDestination, prompt), [onNavigate]);
   const handleCommunityTemplateOpen = useCallback((item: GalleryTemplate) => {
     track('explore_feed', 'open_template', { template: item.id, community: communityId });
@@ -455,18 +469,28 @@ function ExploreCollection({ community, root, firstPages, blackFridayHero, ...pr
   }, [communityId, tryVideoPrompt]);
   const shelfCollection = shelf.collection;
   const handleSelectShelfTemplate = useCallback((template: GalleryTemplate, trigger: HTMLButtonElement) => {
+    trackV2ElementClicked(
+      {
+        page: 'explore',
+        area: 'explore_feed',
+        element: 'open_template',
+        template_id: sanitizeV2EntityId(template.id),
+        option_value: sanitizeSnakeEnum(shelfCollection ?? undefined),
+      },
+      { studio: 'motion', workType: 'motion' },
+    );
     send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'open_template', ...slugField('template_id', template.id), ...(shelfCollection ? templateShelfTarget(shelfCollection) : {}) });
     openLibrary(trigger, template);
   }, [openLibrary, shelfCollection]);
   const sceneCards = scenes.filter(scene => community || medium || !featuredSceneIds.includes(scene.id)).map(scene => {
     return <SceneFeedCard key={scene.id} section="feed" target={mediaEditorDestination(scene)} example={sceneExamples[scene.id][0]}
-      onNavigate={onNavigate} playback={playback} community={communityId} />;
+      onNavigate={onNavigate} community={communityId} compact={home} />;
   });
-  const skillCards = showMotion ? (community ? skills : skills.slice(0, 3)).map(skill => <SkillFeedCard key={skill.id} section="feed" skill={skill}
-    onSkill={onSkill} playback={playback} community={communityId} />) : [];
-  const templateCard = (item: GalleryTemplate) => <ExploreTemplateCard key={item.id} item={item} playback={playback}
-    onOpen={handleCommunityTemplateOpen} onTry={handleCommunityTemplateTry} />;
-  const feedStart = medium ? 0 : communityPicks.length + 1;
+  const skillCards = community && showMotion ? skills.map(skill => <SkillFeedCard key={skill.id} section="feed" skill={skill}
+    onSkill={onSkill} community={communityId} />) : [];
+  const templateCard = (item: GalleryTemplate) => <ExploreTemplateCard key={item.id} item={item}
+    onOpen={handleCommunityTemplateOpen} onTry={home ? undefined : handleCommunityTemplateTry} />;
+  const feedStart = showTemplateSpotlight && featuredTemplate ? 1 : 0;
   const firstTemplates = showTemplates ? firstPage.slice(feedStart).map(templateCard) : [];
 
   // Reserve the template slots so the scene and Skill beside each one stay in place on first load.
@@ -477,12 +501,30 @@ function ExploreCollection({ community, root, firstPages, blackFridayHero, ...pr
   }
   const firstGroup: ReactNode[] = [];
   for (let i = 0; i < Math.max(sceneCards.length, firstTemplates.length, skillCards.length); i++) {
-    firstGroup.push(firstTemplates[i], sceneCards[i], skillCards[i]);
+    firstGroup.push(...[firstTemplates[i], sceneCards[i], skillCards[i]].filter(Boolean));
   }
-  const openGameStudio = useCallback((gameId?: string) => {
+  const openGameStudio = useCallback((gameId?: string, view?: 'templates' | 'news') => {
     track('explore_featured', 'open_studio', { studio: 'game' });
     if (onOpenGameStudio) {
-      onOpenGameStudio(gameId);
+      onOpenGameStudio(gameId, view);
+      return;
+    }
+    const studio = findTechniqueStudio('game');
+    if (studio) onChooseStudio(studio);
+  }, [onChooseStudio, onOpenGameStudio]);
+  const openGameCommunity = useCallback(() => {
+    trackV2ElementClicked(
+      {
+        page: 'explore',
+        area: 'explore_featured',
+        element: 'open',
+        option_value: 'game_community',
+        nav_target: 'studio',
+      },
+      { studio: 'game', workType: 'game' },
+    );
+    if (onOpenGameStudio) {
+      onOpenGameStudio(undefined, 'news');
       return;
     }
     const studio = findTechniqueStudio('game');
@@ -495,56 +537,50 @@ function ExploreCollection({ community, root, firstPages, blackFridayHero, ...pr
       }
     : undefined, [onBuildGameInSuperAgent]);
   const studioSection = (studio: CreativeStudio) => <StudioCollection key={studio.id} active={active} studio={studio} medium={medium}
-    onSelectDesignScene={props.onSelectDesignScene} onOpenDesignProject={props.onOpenDesignProject}
-    onNavigate={onNavigate} onChooseStudio={onChooseStudio} onSkill={onSkill} playback={playback} />;
+    homePreview={home}
+    onSelectDesignScene={home ? undefined : props.onSelectDesignScene} onOpenDesignProject={home ? undefined : props.onOpenDesignProject}
+    onNavigate={onNavigate} onChooseStudio={onChooseStudio} onSkill={onSkill} />;
   const initialLoading = templates.loading && !firstTemplatePage;
-  const showCommunityPicks = home && (initialLoading || communityPicks.length > 0);
   const feedLoading = templates.loading && (medium || firstTemplatePage);
-  const feedError = templates.error && (medium || !initialTemplateError);
+  const feedError = templates.error && (!showTemplateSpotlight || !initialTemplateError);
   const feedEmpty = !templates.error && !templates.loading && !firstPage.length;
   const templateError = <div className="om-discovery-empty"><span>{t('Templates could not be loaded.')}</span><Button variant="ghost" className="om-button h-auto" onClick={templates.retry}>{t('Retry')}</Button></div>;
-  const showFeatureSplit = !blackFridayHero && Boolean(featuredTemplate || initialTemplateError || initialLoading);
+  const showFeatureSplit = showTemplateSpotlight && Boolean(featuredTemplate || initialTemplateError || initialLoading);
   return <>
     {!medium && <div className="om-explore-features" data-split={showFeatureSplit}>
       {community ? <CommunitySpotlight community={community} skill={skills[0]} onChooseStudio={onChooseStudio} /> :
         blackFridayHero ? <ExploreBlackFridaySpotlight active={active} onOpenBlackFriday={props.onOpenBlackFriday} onNavigate={onNavigate}
-          onOpenMotionEditor={props.onOpenMotionEditor} motionEditorDisabled={props.motionEditorDisabled} onModelHub={props.onModelHub} /> :
+          onOpenMotionEditor={props.onOpenMotionEditor} motionEditorDisabled={props.motionEditorDisabled} onModelHub={props.onModelHub} onOpenGame={openGameStudio} /> :
         <ExploreSpotlight active={active} onOpenBlackFriday={props.onOpenBlackFriday} onNavigate={onNavigate}
           onOpenMotionEditor={props.onOpenMotionEditor} motionEditorDisabled={props.motionEditorDisabled} onModelHub={props.onModelHub} onStartScenario={props.onStartScenario}
           onOpenGameStudio={openGameStudio} onBuildGameInSuperAgent={openGameInSuperAgent} />}
-      {!blackFridayHero && featuredTemplate && <TemplateSpotlight item={featuredTemplate} onTry={tryVideoPrompt} />}
-      {!blackFridayHero && initialTemplateError && templateError}
-      {!blackFridayHero && initialLoading && <CoverPlaceholder className="om-featured-template-skeleton" />}
+      {showTemplateSpotlight && featuredTemplate && <TemplateSpotlight item={featuredTemplate} onTry={tryVideoPrompt} />}
+      {showTemplateSpotlight && initialTemplateError && templateError}
+      {showTemplateSpotlight && initialLoading && <CoverPlaceholder className="om-featured-template-skeleton" />}
     </div>}
     {home && <>
-      {props.onStartScenario && props.onOpenScenarioHub && (
-        <ScenarioHighlights onStartScenario={props.onStartScenario} onOpenHub={props.onOpenScenarioHub} />
-      )}
-      <ExploreHighlights onChooseStudio={onChooseStudio} onOpenBlackFriday={props.onOpenBlackFriday} />
-      <GameStories onOpenGameStudio={openGameStudio} onBuildGameInSuperAgent={openGameInSuperAgent} />
-      <ClaudeStories onClaude={example => props.onMcp('claude', example)} />
+      {gamesEnabled && <>
+      <ExploreGameTemplates onOpenGame={openGameStudio} />
+      <Suspense fallback={null}><GameCommunityExploreSection onOpen={openGameCommunity} /></Suspense>
+      <ExploreFableGames onOpenGame={openGameStudio} onOpenCollection={props.onModelHub} />
+      </>}
     </>}
-    {showCommunityPicks && <section aria-labelledby="explore-community">
-      <header className="om-discovery-heading"><h2 id="explore-community">{t('Community showcase')}</h2>
-        <Button type="button" variant="secondary" className="om-button" onClick={event => { track('explore_feed', 'creators'); props.onCreators(event.currentTarget); }}>{t('Creators')}<RemixIcon name="arrow-right-line" size={16} /></Button>
-      </header>
-      {initialLoading && <div className="om-community-picks" role="status" aria-label={t('Loading templates…')}>{[0, 1, 2, 3].map(n => <CoverPlaceholder key={n} />)}</div>}
-      {communityPicks.length > 0 && <div className="om-community-picks">{communityPicks.map(templateCard)}</div>}
-    </section>}
     {showModelStories && medium !== 'image' && <ModelCollection story={seedanceStory} gateway={gateway} onNavigate={onNavigate} onModel={props.onModel} />}
     {home && studioSection(findMediaStudio('design')!)}
     {showModelStories && medium !== 'video' && <ModelCollection story={gptImageStory} gateway={gateway} onNavigate={onNavigate} onModel={props.onModel} />}
+    {home && <FeaturedStudios onOpenGame={openGameStudio} onSkill={onSkill} onNavigate={onNavigate} onChooseStudio={onChooseStudio} />}
     <section className="om-explore-feed" aria-labelledby="om-feed-heading">
       <header className="om-discovery-heading">
         <div><h2 id="om-feed-heading">{t(community?.id === '3d-motion' ? '3D techniques' : 'Communities')}</h2>
           {specialty && <p className="om-muted">{t(specialty.briefHint)}</p>}
         </div>
-        {showTemplates && <div className="om-control-row">
-          <Button type="button" variant="secondary" className="om-button" onClick={event => { track('explore_feed', 'view_all_templates', { community: communityId }); openLibrary(event.currentTarget); }}>{t('View all templates')}<RemixIcon name="arrow-right-line" size={16} /></Button>
-          {!showCommunityPicks && <Button type="button" variant="secondary" className="om-button" onClick={event => { track('explore_feed', 'creators', { community: communityId }); props.onCreators(event.currentTarget); }}>{t('Creators')}<RemixIcon name="arrow-right-line" size={16} /></Button>}
+        {!home && showTemplates && <div className="om-control-row">
+          <Button type="button" variant="secondary" className="om-button" onClick={event => viewCommunityTemplates(event.currentTarget)}>{t('View all templates')}<RemixIcon name="arrow-right-line" size={16} /></Button>
+          <Button type="button" variant="secondary" className="om-button" onClick={event => { track('explore_feed', 'creators', { community: communityId }); props.onCreators(event.currentTarget); }}>{t('Creators')}<RemixIcon name="arrow-right-line" size={16} /></Button>
         </div>}
       </header>
-      <div className="om-feed-group">{firstGroup}</div>
+      {home ? <ExploreGridPreview cards={firstGroup} sectionLabel="Communities" fullRows={2} onViewAll={viewCommunityTemplates} />
+        : <div className="om-feed-group">{firstGroup}</div>}
       {showTemplates && (feedLoading || feedError || feedEmpty) && <div className="om-feed-status">
         {feedLoading && <div className="om-feed-loading" aria-label={t('Loading templates…')} role="status">{[0, 1, 2].map(n => <CoverPlaceholder key={n} />)}</div>}
         {feedError && templateError}
@@ -552,81 +588,221 @@ function ExploreCollection({ community, root, firstPages, blackFridayHero, ...pr
       </div>}
     </section>
     {showShelves && <>
-      <ExploreShelf title="Templates" categoriesLabel="Template categories" categories={shelf.categories} selected={templateFilter} plainCategoryArrows
-        filters={<TemplateIndustryMenu industries={shelf.industries} selected={facet?.key === 'industries' ? [facet.value] : undefined}
+      <ExploreShelf title="Templates" categoriesLabel="Template categories" categories={shelf.categories} selected={templateFilter} plainCategoryArrows animateSelection={home}
+        filters={(!home || facet?.key === 'industries') && <TemplateIndustryMenu portal industries={shelf.industries} selected={facet?.key === 'industries' ? [facet.value] : undefined}
           onSelect={value => {
             const next = value ? industryCollection(value) : 'all';
+            trackV2ElementClicked(
+              {
+                page: 'explore',
+                area: 'explore_feed',
+                element: 'filter',
+                option_value: sanitizeSnakeEnum(value ?? 'all'),
+              },
+              { studio: 'motion', workType: 'motion' },
+            );
             send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'category_select', filter_group: 'industries', ...(value ? optionId(value) : { filter_value: 'all' }), ...slugField('collection_id', next) });
             setTemplateFilter(next);
           }} />}
         renderCategory={id => id === 'top-100-brands' ? <TopBrandsLabel /> : undefined}
         onCategory={next => {
+          trackV2ElementClicked(
+            {
+              page: 'explore',
+              area: 'explore_feed',
+              element: 'category_select',
+              option_value: sanitizeSnakeEnum(next),
+            },
+            { studio: 'motion', workType: 'motion' },
+          );
           send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'category_select', ...templateShelfTarget(next) });
           setTemplateFilter(next);
         }}
-        action={shelf.collection ? 'View collection' : 'View all templates'}
-        onOpen={trigger => {
-          send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'view_all_templates', ...templateShelfTarget(shelf.collection) });
-          openLibrary(trigger, undefined, shelf.collection ?? undefined);
-        }}
-        extraAction={<a className="om-button" data-primary data-borderless href={templateContributionUrl} target="_blank" rel="noopener noreferrer"
+        extraAction={!home && <a className="om-button" data-primary data-borderless href={templateContributionUrl} target="_blank" rel="noopener noreferrer"
           onClick={() => track('explore_feed', 'submit_video')}>{t('Submit template')}<MotionIcon name="arrow-up-right" size={15} /></a>}>
-        {shelf.error ? <div className="om-discovery-empty" role="alert"><span>{t('Templates could not be loaded.')}</span><Button type="button" variant="secondary" className="om-button" onClick={shelf.retry}>{t('Retry')}</Button></div>
-          : !shelf.loading && !shelfItems.length ? <p className="om-muted">{t('No templates available. Open the library or try again later.')}</p>
-          : <div className="om-studio-template-grid om-explore-preview-grid" aria-busy={shelf.loading} aria-label={shelf.loading ? t('Loading templates…') : undefined}>
-            {shelf.loading ? Array.from({ length: templatePreviewLimit }, (_, n) => <CoverPlaceholder key={n} />) : shelfItems.map(item =>
-              <ShelfTemplateCard key={item.id} template={item} playback={playback}
-                brandCredit={shelf.collection === 'top-100-brands' || facet?.key === 'industries'}
-                onSelect={handleSelectShelfTemplate} />)}
-          </div>}
+        {shelf.error && <div className="om-discovery-empty" role="alert"><span>{t('Templates could not be loaded.')}</span><Button type="button" variant="secondary" className="om-button" onClick={shelf.retry}>{t('Retry')}</Button></div>}
+        {!shelf.error && !shelf.loading && !shelfItems.length && <p className="om-muted">{t('No templates available. Open the library or try again later.')}</p>}
+        <div aria-busy={shelf.loading} aria-label={shelf.loading ? t('Loading templates…') : undefined}>
+          <ExploreGridPreview sectionLabel="Templates" fullRows={home ? 2 : 1} onViewAll={trigger => {
+            trackV2ElementClicked(
+              {
+                page: 'explore',
+                area: 'explore_feed',
+                element: 'view_all',
+                option_value: sanitizeSnakeEnum(shelf.collection ?? 'all'),
+              },
+              { studio: 'motion', workType: 'motion' },
+            );
+            send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'view_all_templates', ...templateShelfTarget(shelf.collection) });
+            openLibrary(trigger, undefined, shelf.collection ?? undefined);
+          }} cards={shelf.loading ? Array.from({ length: shelfPreviewLimit }, (_, n) => <CoverPlaceholder key={n} className="om-feed-template-placeholder" />)
+            : shelfItems.map(item => <ShelfTemplateCard key={item.id} template={item}
+              brandCredit={shelf.collection === 'top-100-brands' || facet?.key === 'industries'} onSelect={handleSelectShelfTemplate} />)} />
+        </div>
       </ExploreShelf>
-      <ExploreShelf title="Skills" categoriesLabel="Skill category" categories={skillFilters} selected={skillFilter}
+      <ExploreShelf title="Skills" categoriesLabel="Skill category" categories={skillFilters} selected={skillFilter} plainCategoryArrows animateSelection={home}
         onCategory={next => {
+          trackV2ElementClicked(
+            {
+              page: 'explore',
+              area: 'explore_feed',
+              element: 'category_select',
+              option_value: next === 'all' ? 'all' : skillCategoryId(next),
+            },
+            { studio: 'motion', workType: 'motion' },
+          );
           send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'skill_category', ...(next === 'all' ? {} : { skill_category: skillCategoryId(next) }) });
           setSkillFilter(next);
         }}
-        action="View all"
-        onOpen={trigger => {
+        extraAction={<SkillSubmissionLink explore />}>
+        <ExploreGridPreview sectionLabel="Skills" onViewAll={trigger => {
+          trackV2ElementClicked(
+            {
+              page: 'explore',
+              area: 'explore_feed',
+              element: 'view_all',
+              option_value: skillFilter === 'all' ? 'skills' : skillCategoryId(skillFilter),
+            },
+            { studio: 'motion', workType: 'motion' },
+          );
           send('ui_click', { page_name: 'explore', area: 'explore_feed', element: 'open_skills', ...(skillFilter === 'all' ? {} : { skill_category: skillCategoryId(skillFilter) }) });
           openSkills(skillFilter === 'all' ? null : skillFilter, trigger);
-        }}
-        extraAction={<SkillSubmissionLink explore />}>
-        <div className="om-explore-preview-grid">{shelfSkills.map(skill => <SkillFeedCard key={skill.id} skill={skill} section="skills"
-          onSkill={onSkill} playback={playback} />)}</div>
+        }} cards={shelfSkills.map(skill => <SkillFeedCard key={skill.id} skill={skill} section="skills" onSkill={onSkill} />)} />
       </ExploreShelf>
     </>}
-    {!community && discoveryStudios.filter(studio => !home || studio.id !== 'design').map(studioSection)}
+    {!community && !home && discoveryStudios.filter(studio => openAdsEnabled || studio.id !== 'ads').map(studioSection)}
   </>;
 }
 
+/** Explore reads the route to tell home from its Community page; it also renders outside a router (embeds, tests). */
 export function ExploreStudios(props: ExploreProps) {
+  return useInRouterContext() ? <RoutedExploreStudios {...props} /> : <ExploreStudiosView {...props} pathname={window.location.pathname} />;
+}
+
+function RoutedExploreStudios(props: ExploreProps) {
+  const { pathname } = useLocation();
+  // While Explore sits hidden behind another page, keep the route it was showing, so returning to the
+  // community feed finds its open post and filters instead of a freshly mounted home.
+  const shown = useRef(pathname);
+  // Only Explore's own paths count: on the way out the location changes before `active` turns off.
+  if (props.active && (pathname === '/' || pathname === '/explore' || pathname.startsWith('/explore/'))) shown.current = pathname;
+  return <ExploreStudiosView {...props} pathname={shown.current} />;
+}
+
+function ExploreStudiosView({ pathname, ...props }: ExploreProps & { pathname: string }) {
   const { t, locale } = useI18n();
   const { openLibrary, openSkills } = useWorkspaceChrome();
-  const root = useRef<HTMLElement>(null);
   const [firstPages] = useState(() => new Map<string, TemplatePage>());
-  const { showHero: showBlackFridayHero, expire: expireHeroCampaign } = props.campaign;
+  const { showHero: showBlackFridayHero, showYearEndHero, expire: expireHeroCampaign } = props.campaign;
   const community = exploreCommunities.find(item => item.id === props.filters.community);
+  const gamesEnabled = useCloudFeatureEnabled('gameStudio');
+  const knownCloudGuest = useIsKnownCloudGuest();
   const isExploreHome = !community && !props.filters.medium;
-  return <main ref={root} className="om-explore">
-    {showBlackFridayHero && <ExploreBlackFridayHero active={props.active} onExpire={expireHeroCampaign} />}
-    <div className="om-discovery-page">
-      <header className={showBlackFridayHero ? 'om-discovery-heading om-discovery-heading-compact' : 'om-discovery-heading'}>
-        {!showBlackFridayHero && <h1 className="om-explore-title">{t(!community && props.filters.medium ? mediaLabels[props.filters.medium] : 'Explore')}</h1>}
+  const showArcadeYearEndHero = showYearEndHero && gamesEnabled;
+  const openGame = (gameId?: string, view?: 'templates' | 'news') => {
+    if (props.onOpenGameStudio) props.onOpenGameStudio(gameId, view);
+    else { const studio = findTechniqueStudio('game'); if (studio) props.onChooseStudio(studio); }
+  };
+  const homeTemplatesRoot = useRef<HTMLDivElement>(null);
+  const footer = (
+    <SiteFooter
+      active={props.active}
+      onNavigate={props.onNavigate}
+      onChooseStudio={props.onChooseStudio}
+      onModelHub={props.onModelHub}
+      onOpenAgent={props.onOpenAgent}
+      onBrandKit={props.onBrandKit}
+      onMcp={props.onMcp}
+      onStartScenario={props.onStartScenario}
+      onOpenScenarioHub={props.onOpenScenarioHub}
+    />
+  );
+  if (gamesEnabled && isExploreHome && pathname.replace(/\/$/, '') === HOME_COMMUNITY_PATH) {
+    return <main className="om-explore" data-home-community>
+      <Suspense fallback={null}><HomeCommunity footer={footer} onOpenGame={id => openGame(id)} onOpenAgent={() => props.onBuildGameInSuperAgent ? props.onBuildGameInSuperAgent() : openGame()} /></Suspense>
+    </main>;
+  }
+  return <main className="om-explore" data-home-landing={isExploreHome || undefined}>
+    {showArcadeYearEndHero && (
+      <ExploreYearEndArcadeHero
+        active={props.active}
+        onExpire={expireHeroCampaign}
+        onMarkCheckoutReturn={props.onMarkHeroCheckoutReturn}
+        onStartGame={props.onBuildGameInSuperAgent}
+        onSubmitCloudBrief={handoff => {
+          trackV2ElementClicked(
+            {
+              page: 'explore',
+              area: 'composer',
+              element: 'try_prompt',
+              option_value: sanitizeSnakeEnum(handoff.mode ?? 'agent'),
+              nav_target: 'home',
+            },
+            { studio: 'super_agent' },
+          );
+          send('ui_click', {
+            page_name: 'explore',
+            area: 'explore_featured',
+            element: 'open_studio',
+            ...slugField('studio_id', handoff.mode ?? 'agent'),
+            nav_target: 'super-agent',
+          });
+          queueSuperAgentHandoff(handoff);
+          if (props.onOpenAgent) props.onOpenAgent();
+          else props.onBuildGameInSuperAgent?.();
+        }}
+        onOpenGameStudio={() => openGame()}
+      />
+    )}
+    {isExploreHome && <Suspense fallback={<div data-home-landing-placeholder="true" style={{ minHeight: '960px' }} aria-hidden="true" />}><HomeLanding showCampaignHero={showBlackFridayHero} heroRenderedExternally={showArcadeYearEndHero} active={props.active} onExpireCampaign={expireHeroCampaign}
+      onMarkHeroCheckoutReturn={props.onMarkHeroCheckoutReturn} onMarkGridCheckoutReturn={props.onMarkGridCheckoutReturn}
+      onOpenModelHub={props.onModelHub} onOpenModel={target => props.onNavigate(target)}
+      afterModelsSlot={showArcadeYearEndHero ? (
+        <div className="om-discovery-page om-home-editorial-band">
+          <header className="om-discovery-heading om-discovery-heading-compact">
+            <h2 className="om-editorial-picks-heading">{t('Play Hot Games, Remix in 1 Click')}</h2>
+          </header>
+          <ExploreBlackFridaySpotlight
+            active={props.active}
+            onOpenBlackFriday={props.onOpenBlackFriday}
+            onNavigate={props.onNavigate}
+            onOpenMotionEditor={props.onOpenMotionEditor}
+            motionEditorDisabled={props.motionEditorDisabled}
+            onModelHub={props.onModelHub}
+            onOpenGame={openGame}
+          />
+        </div>
+      ) : undefined}
+      onOpenAgent={() => props.onOpenAgent ? props.onOpenAgent() : props.onBuildGameInSuperAgent?.()} /></Suspense>}
+    {isExploreHome ? <div className="om-discovery-page om-home-templates" ref={homeTemplatesRoot}>
+      {gamesEnabled && <ExploreFableGames onOpenGame={id => openGame(id)} onOpenCollection={props.onModelHub} />}
+      {gamesEnabled && <HomeGameShelf active={props.active} onOpenGame={id => openGame(id)} onOpenAll={() => openGame(undefined, 'templates')} />}
+      <ExploreSeedanceBanner onNavigate={props.onNavigate} onOpenCollection={props.onModelHub} />
+      <MotionTemplateShelf root={homeTemplatesRoot} active={props.active} maxItems={8} onOpenSkill={props.onSkill} tracking={{ page: 'explore', area: 'explore_feed' }} />
+      {!knownCloudGuest && props.onSelectDesignScene && props.onOpenDesignProject && (
+        <Suspense fallback={null}>
+          <HomeDesignShelf active={props.active} onSelectDesignScene={props.onSelectDesignScene} onOpenProject={props.onOpenDesignProject} />
+        </Suspense>
+      )}
+      {gamesEnabled && <DeferredNewsColumn onOpen={() => openGame(undefined, 'news')} />}
+    </div> :     <div className="om-discovery-page">
+      <header className={showBlackFridayHero || isExploreHome ? 'om-discovery-heading om-discovery-heading-compact' : 'om-discovery-heading'}>
+        {!showBlackFridayHero && !isExploreHome && <h1 className="om-explore-title">{t(!community && props.filters.medium ? mediaLabels[props.filters.medium] : 'Explore')}</h1>}
         {isExploreHome && <nav className="om-explore-nav om-choice-tabs" aria-label={t('Explore')}>
-          <Button type="button" variant="ghost" className="om-nav-item" icon={<RemixIcon name="apps-2-line" size={16} />} onClick={event => {
+          <Button type="button" variant="ghost" className="om-nav-item" icon={<RemixIcon className="om-explore-nav-icon" name="apps-2-line" size={16} />} onClick={event => {
             track('explore_tabs', 'template_library');
             openLibrary(event.currentTarget);
           }}>{t('Templates')}</Button>
-          <Button type="button" variant="ghost" className="om-nav-item" icon={<RemixIcon name="puzzle-line" size={16} />} onClick={event => {
+          <Button type="button" variant="ghost" className="om-nav-item" icon={<RemixIcon className="om-explore-nav-icon" name="puzzle-line" size={16} />} onClick={event => {
             track('explore_tabs', 'open_skills');
             openSkills(null, event.currentTarget);
           }}>{t('Skills')}</Button>
         </nav>}
       </header>
       <div className="om-explore-sections" data-explore-home={isExploreHome}>
-        <ExploreCollection key={locale + '/' + (community?.id ?? '')} firstPages={firstPages} community={community} root={root} blackFridayHero={showBlackFridayHero} {...props} />
+        <ExploreCollection key={locale + '/' + (community?.id ?? '')} firstPages={firstPages} community={community} blackFridayHero={showBlackFridayHero} {...props} />
       </div>
-    </div>
-    <CapabilityIndex {...props} />
+    </div>}
+    {footer}
   </main>;
 }

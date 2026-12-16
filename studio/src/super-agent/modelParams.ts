@@ -1,4 +1,5 @@
-import { modelReferenceLimit, type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
+import { isModelRunnableOnProvider, modelReferenceLimit, type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
+import { findPreferredTemplateModel } from '../motion/creationModels';
 import { providerRank } from '../motion/imageMenuModels';
 import {
   classifyParameterTier,
@@ -38,16 +39,12 @@ export type MediaParamSummaryEntry = {
 
 export type ModelFilter = (model: Model) => boolean;
 
-function isProviderReady(
+function isModelReady(
   providers: readonly GatewayStatus['providers'][number][] | undefined,
-  providerId: string,
+  model: Model,
 ): boolean {
   if (!providers?.length) return true;
-  return providers.some(provider =>
-    provider.id === providerId
-    && provider.available
-    && provider.mediaEntitlement !== 'not-included',
-  );
+  return isModelRunnableOnProvider(model, providers);
 }
 
 export function preferredAudioModelFilters(audioType: 'music' | 'voiceover' | 'sfx'): readonly ModelFilter[] {
@@ -128,11 +125,11 @@ export function resolveEffectiveMediaModel(
   const candidates = models.filter(item => item.modality === modality);
   if (!candidates.length) return undefined;
   if (selectedId && selectedId !== 'auto') {
-    const explicit = candidates.find(item => item.id === selectedId);
+    const explicit = findPreferredTemplateModel(candidates, selectedId, undefined, providers);
     if (explicit) return explicit;
   }
   const readyCandidates = providers?.length
-    ? candidates.filter(item => isProviderReady(providers, item.provider))
+    ? candidates.filter(item => isModelReady(providers, item))
     : candidates;
   const unsortedPool = readyCandidates.length ? readyCandidates : candidates;
   const pool = [...unsortedPool].sort(
@@ -359,6 +356,7 @@ export function migrateModelParameters(
   modality: Modality,
   hasInputImage = false,
   audioType?: 'music' | 'voiceover' | 'sfx',
+  onTransfer?: (from: string, to: string, value: unknown) => void,
 ): Record<string, unknown> {
   const entries = Object.entries(prevValues).filter(([, value]) => value !== undefined && value !== '');
   if (!entries.length) return {};
@@ -374,9 +372,18 @@ export function migrateModelParameters(
       ?? (stdKey ? nextSchema.fields.find(f => f.standardKey === stdKey) : undefined)
       ?? (prevField?.presentation === 'ratio' ? nextSchema.fields.find(f => f.presentation === 'ratio') : undefined);
     if (!targetField) continue;
-    const coerced = coerceValueForField(targetField, rawValue, prevField);
+    let candidateValue = rawValue;
+    if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+      if (wireKey === 'duration' && targetField.key === 'music_length_ms') {
+        candidateValue = Math.round(rawValue * 1000);
+      } else if (wireKey === 'music_length_ms' && targetField.key === 'duration') {
+        candidateValue = Math.round(rawValue / 1000);
+      }
+    }
+    const coerced = coerceValueForField(targetField, candidateValue, prevField);
     if (coerced === undefined) continue;
     migrated[targetField.key] = coerced;
+    onTransfer?.(wireKey, targetField.key, coerced);
     const chosen = targetField.choices?.find(choice => choice.value === coerced);
     if (chosen?.requires) {
       Object.assign(migrated, chosen.requires);
@@ -423,6 +430,9 @@ export function formatParamDisplayValue(
   if (value === undefined || value === '') return t('Auto');
   if (typeof value === 'boolean') return t(value ? 'On' : 'Off');
   if (typeof value === 'object') return t('Custom');
+  if (field.key === 'music_length_ms' && typeof value === 'number') {
+    return `${Math.round(value / 1000)}s`;
+  }
   if ((field.standardKey === 'duration' || field.key === 'duration' || field.key === 'duration_seconds') && typeof value === 'number') {
     return value === -1 ? t('Auto') : `${value}s`;
   }
@@ -538,9 +548,8 @@ export function buildMediaHiddenDirective({
   sceneNote?: string;
   styleNotes?: string[];
 }): string {
-  const modelId = selectedModelId !== 'auto'
-    ? selectedModelId
-    : effectiveModel?.id;
+  const modelId = effectiveModel?.id
+    ?? (selectedModelId === 'auto' || selectedModelId.startsWith('hub:') ? undefined : selectedModelId);
   const isPromptDelivery = effectiveModel?.generationOptions?.delivery === 'prompt'
     || effectiveModel?.provider === 'codex';
   const refLimit = effectiveModel ? modelReferenceLimit(effectiveModel) : (modality === 'video' ? 1 : undefined);
@@ -554,7 +563,6 @@ export function buildMediaHiddenDirective({
       : null;
 
   const toolArgs: string[] = [
-    'action="generate"',
     `modality="${modality}"`,
     ...(effectiveModel?.mode && modality === 'audio' ? [`mode="${effectiveModel.mode}"`] : []),
     ...(modelId ? [`model="${modelId}"`] : []),
@@ -570,21 +578,31 @@ export function buildMediaHiddenDirective({
   if (modality === 'audio' && effectiveModel?.mode === 'text-to-speech') {
     constraints.push('for text-to-speech, pass only the exact spoken narration words as prompt (no meta-instructions)');
   }
+  if (hasInputImage && resolvedRefs.length === 0 && refLimit !== 0) {
+    constraints.push('when referencing an uploaded image file, use its exact sandbox path from <opendesign_turn_attachments> rather than guessing assets/...');
+  }
   if (hasInputImage && refLimit === 0) {
     constraints.push(`selected model ${modelId ?? ''} does not accept input image references; omit references or switch to a reference-capable model`);
   }
-  if (!modelId) constraints.push('inspect configured providers via openmotion_media_use first');
+  if (
+    !hasInputImage
+    && sceneNote
+    && /scene="(?:image-edit|relight|image-blend|character|remove-background|image-to-video)"/.test(sceneNote)
+  ) {
+    constraints.push('no reference image is attached yet; never guess reference_images paths—ask the user to attach an image or generate a base image first');
+  }
+  if (!modelId) constraints.push('inspect configured providers via opendesign_discover(target="providers") first');
 
   const prefix = modality === 'image'
     ? 'Design Studio Image mode'
     : modality === 'video'
       ? 'Super Agent AI Video mode'
       : 'Super Agent Audio mode';
-  const pollInstruction = 'keep calling openmotion_assets_use(action="status", jobId=...) sequentially until job.state reaches "completed" or "failed" (each status call automatically waits up to ~55s; NEVER call schedule, timers, or shell sleep, and NEVER end your turn while queued or running; video jobs can take 60-180s)';
+  const pollInstruction = 'keep calling opendesign_job_read(action="status", jobId=...) sequentially (or opendesign_job_read(action="wait_all", jobIds=[...]) for batches) until job.state reaches "completed" or "failed" (each status call automatically waits up to ~55s; NEVER call schedule, timers, or shell sleep, and NEVER end your turn while queued or running; video jobs can take 60-180s)';
 
   if (isPromptDelivery && modelId) {
-    return `${prefix} (model="${modelId}"): generate or refine the ${modality} asset via openmotion_assets_use(${toolArgs.join(', ')}) (honor parameters in the generation prompt when using prompt-delivery model ${modelId})${constraints.length ? ` (${constraints.join('; ')})` : ''}, ${pollInstruction}, inspect with read to iterate/optimize if needed, and present it in the Artifact Viewer via openmotion_present_artifact(kind="asset", assetId=..., versionId=...).`;
+    return `${prefix} (model="${modelId}"): generate or refine the ${modality} asset via opendesign_capability_run(${toolArgs.join(', ')}) (honor parameters in the generation prompt when using prompt-delivery model ${modelId})${constraints.length ? ` (${constraints.join('; ')})` : ''}, ${pollInstruction}, inspect with opendesign_asset_read(action="read", assetId=..., versionId=...) to iterate/optimize if needed, and present it in the Artifact Viewer via opendesign_present(target="artifact", assetId=..., versionId=...).`;
   }
 
-  return `${prefix}: generate and optimize the ${modality} asset via openmotion_assets_use(${toolArgs.join(', ')})${constraints.length ? ` (${constraints.join('; ')})` : ''}, ${pollInstruction}, inspect the result with openmotion_assets_use(action="read", assetId=..., versionId=...) so you can refine parameters/prompt if needed, and present the completed output in the Artifact Viewer via openmotion_present_artifact(kind="asset", assetId=..., versionId=...).`;
+  return `${prefix}: generate and optimize the ${modality} asset via opendesign_capability_run(${toolArgs.join(', ')})${constraints.length ? ` (${constraints.join('; ')})` : ''}, ${pollInstruction}, inspect the result with opendesign_asset_read(action="read", assetId=..., versionId=...) so you can refine parameters/prompt if needed, and present the completed output in the Artifact Viewer via opendesign_present(target="artifact", assetId=..., versionId=...).`;
 }

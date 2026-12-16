@@ -80,16 +80,22 @@ export const providerIcons = Object.freeze({
     "file": "providers/cherry-litellm.svg"
   },
   "anthropic": {
-    "file": "providers/anthropic.svg"
+    "file": "providers/anthropic.svg",
+    "monochrome": true
   },
   "claude-code": {
     "file": "providers/claudecode-color.svg"
   },
+  "claude-desktop": {
+    "file": "providers/claude-color.svg"
+  },
   "openai-codex": {
-    "file": "providers/codex-color.svg"
+    "file": "providers/codex-color.svg",
+    "markFile": "providers/codex-mark.svg"
   },
   "grok-cli": {
-    "file": "providers/grok.svg"
+    "file": "providers/grok.svg",
+    "monochrome": true
   },
   "omlx": {
     "file": "providers/cherry-omlx.svg"
@@ -98,10 +104,12 @@ export const providerIcons = Object.freeze({
     "file": "providers/cherry-rapid-mlx.svg"
   },
   "openai": {
-    "file": "providers/openai.svg"
+    "file": "providers/openai.svg",
+    "monochrome": true
   },
   "opencode": {
-    "file": "providers/opencode.svg"
+    "file": "providers/opencode.svg",
+    "monochrome": true
   },
   "azure-openai": {
     "file": "providers/azure-color.svg"
@@ -113,13 +121,16 @@ export const providerIcons = Object.freeze({
     "file": "providers/vertexai-color.svg"
   },
   "copilot": {
-    "file": "providers/githubcopilot.svg"
+    "file": "providers/githubcopilot.svg",
+    "monochrome": true
   },
   "moonshot": {
-    "file": "providers/moonshot.svg"
+    "file": "providers/moonshot.svg",
+    "monochrome": true
   },
   "moonshot-global": {
-    "file": "providers/moonshot.svg"
+    "file": "providers/moonshot.svg",
+    "monochrome": true
   },
   "baichuan": {
     "file": "providers/baichuan-color.svg"
@@ -152,7 +163,8 @@ export const providerIcons = Object.freeze({
     "file": "providers/nvidia-color.svg"
   },
   "grok": {
-    "file": "providers/grok.svg"
+    "file": "providers/grok.svg",
+    "monochrome": true
   },
   "mistral": {
     "file": "providers/mistral-color.svg"
@@ -205,7 +217,8 @@ export const providerIcons = Object.freeze({
     "file": "providers/comfyui-color.svg"
   },
   "mimo": {
-    "file": "providers/xiaomimimo.svg"
+    "file": "providers/xiaomimimo.svg",
+    "monochrome": true
   },
   "zai": {
     "file": "providers/zai.svg"
@@ -220,9 +233,11 @@ export const providerIcons = Object.freeze({
   "alibaba": { "file": "providers/models/alibaba-color.svg" },
   "google": { "file": "providers/models/google-color.svg" },
   "nano-banana": { "file": "providers/models/nano-banana-color.svg" },
-  "flux": { "file": "providers/models/flux.svg" },
-  "suno": { "file": "providers/models/suno.svg" },
-  "elevenlabs": { "file": "providers/models/elevenlabs.svg" },
+  "flux": { "file": "providers/models/flux.svg", "monochrome": true },
+  "suno": { "file": "providers/models/suno.svg", "monochrome": true },
+  "elevenlabs": { "file": "providers/models/elevenlabs.svg", "monochrome": true },
+  "sandai": { "file": "providers/models/sandai.svg" },
+  "happywan": { "file": "providers/models/happywan.svg" },
   "atlascloud": {
     "file": "providers/atlascloud.svg"
   },
@@ -230,7 +245,11 @@ export const providerIcons = Object.freeze({
     "file": "providers/wavespeed.svg"
   },
   "codex": {
-    "file": "providers/codex-color.svg"
+    "file": "providers/codex-color.svg",
+    "markFile": "providers/codex-mark.svg"
+  },
+  "codex-mark": {
+    "file": "providers/codex-mark.svg"
   },
   "opendesign": {
     "file": "providers/opendesign.svg"
@@ -239,24 +258,26 @@ export const providerIcons = Object.freeze({
     "file": "providers/opendesign.svg"
   },
   "kimi": {"file": "providers/kimi-color.svg"},
-  "cursor-agent": {"file": "providers/cursor.svg"},
+  "cursor-agent": {"file": "providers/cursor.svg", "monochrome": true},
   "kiro": {"file": "providers/kiro-color.svg"},
-  "kilo": {"file": "providers/kilocode.svg"},
-  "hermes": {"file": "providers/hermesagent.svg"},
+  "kilo": {"file": "providers/kilocode.svg", "monochrome": true},
+  "hermes": {"file": "providers/hermesagent.svg", "monochrome": true},
   "devin": {"file": "providers/devin-color.svg"},
   "antigravity": {"file": "providers/antigravity-color.svg"},
   "amp": {"file": "providers/amp-color.svg"},
   "codebuddy": {"file": "providers/codebuddy-color.svg"},
   "qoder": {"file": "providers/qoder-color.svg"},
   "trae": {"file": "providers/trae-color.svg"},
-  "pi": {"file": "providers/pi-text.svg"},
+  "pi": {"file": "providers/pi-text.svg", "monochrome": true},
   "aider": {"symbol": "terminal-box-line"},
   "atomcode": {"symbol": "code-s-slash-line"},
   "bob": {"symbol": "terminal-box-line"},
-  "cline": {"file": "providers/cline.svg"}
+  "cline": {"file": "providers/cline.svg", "monochrome": true}
 });
 
-export const providerIconFiles = Object.freeze([...new Set(Object.values(providerIcons).flatMap(icon => icon.file ? [icon.file] : []))]);
+export const providerIconFiles = Object.freeze([...new Set(
+  Object.values(providerIcons).flatMap(icon => [icon.file, icon.markFile]).filter(Boolean),
+)]);
 
 /** Recognized model families use their own artwork; unknown IDs retain their connection identity. */
 export function modelBrandId(modelId) {
@@ -284,7 +305,9 @@ const mediaFamilies = [
   [/^(?:google\/)?nano-banana(?:[-/.]|$)/, 'nano-banana'],
   [/^(?:google\/)?veo(?:[-/.0-9]|$)/, 'google'],
   [/^(?:fal-ai\/)?flux(?:[-/.]|$)/, 'flux'],
-  [/^(?:fal-ai\/)?wan(?:[-/.0-9]|$)/, 'alibaba'],
+  [/^(?:(?:fal-ai|alibaba)\/)?happy-?wan(?:[-/.0-9]|$)/, 'happywan'],
+  [/^(?:(?:fal-ai|alibaba)\/)?wan(?:[-/.0-9]|$)/, 'alibaba'],
   [/^suno(?:[-/]|$)/, 'suno'],
   [/^elevenlabs(?:[-/]|$)/, 'elevenlabs'],
+  [/^(?:sand-?ai\/)?magi(?:[-/.0-9]|$)/, 'sandai'],
 ];

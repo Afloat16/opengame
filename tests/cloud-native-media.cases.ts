@@ -7,12 +7,14 @@ import { providerAdapters } from '../gateway/providers.ts';
 import { resumableJob, type GenerationJob, type Model } from '../shared/gateway.ts';
 import { mediaBytes } from './media-fixtures.ts';
 import { fixture } from './fixtures.ts';
-import { gatewayFor } from '../gateway/service.ts';
+import { gatewayFor, resolveModalityTimeoutMs } from '../gateway/service.ts';
 import { AssetLibrary } from '../gateway/asset-library.ts';
 import { Phase1Service } from '../phase1.ts';
 import { pluginRoot, execute } from '../hyperframes.ts';
 import { verificationBinaries } from '../scripts/verify-export.ts';
-import type { Fetcher } from '../gateway/network.ts';
+import { boundedInvalidParam, readUpstreamErrorDetails, type Fetcher } from '../gateway/network.ts';
+import { productionApi } from '../gateway/opendesign.ts';
+import { capabilityRun } from '../gateway/capability-center.ts';
 
 const mp4 = await mediaBytes('video');
 const audio = await mediaBytes('audio');
@@ -94,11 +96,11 @@ test('Cloud image editing uploads every library reference and submits their asse
   await gateway.close();
 }));
 
-test('OpenDesign image guards: Seedream 5.5 takes one reference, GPT Image 2.6 forwards a transparent background, references over 2 MiB upload cleanly while >30 MiB are rejected', () => fixture(async store => {
+test('OpenDesign image guards: server max_input_images is honored on Seedream 5.5, GPT Image 2.6 forwards a transparent background, references over 2 MiB upload cleanly while >30 MiB are rejected', () => fixture(async store => {
   const added = [
     { model: 'gpt-image-2.6-sunburst', kind: 'image', capabilities: { edits: true, max_input_images: 16, quality: { values: ['low', 'medium', 'high'], default: 'low' } } },
-    // A catalogue that overstates the limit still meets the measured cap of one.
-    { model: 'seedream-5.5', kind: 'image', capabilities: { edits: true, max_input_images: 4 } },
+    // Explicit server max_input_images=1 is still enforced locally before submitting.
+    { model: 'seedream-5.5', kind: 'image', capabilities: { edits: true, max_input_images: 1 } },
   ];
   catalogue.push(...added);
   const gateway = gatewayFor(store); gateway.options.detect = async () => []; gateway.options.pollMs = 1;
@@ -168,8 +170,10 @@ test('Cloud image-to-video uploads the first frame and keeps the video timeout a
   const job = await finish(store, (await gateway.submit({ library: { references: [a] }, model: 'opendesign:i2v', modality: 'video', prompt: 'slow push in', parameters: { duration: 5 } })).id);
   assert.equal(job.state, 'completed', job.error);
   assert.deepEqual(submits, [['/api/v1/media/videos/tasks', { duration: 5, model: 'i2v', prompt: 'slow push in', images: [{ asset_id: 'ma_0', role: 'first_frame' }] }]]);
-  const source = await (await import('node:fs/promises')).readFile(new URL('../gateway/service.ts', import.meta.url), 'utf8');
-  assert.match(source, /job\.modality === 'video' \? 30 : 15\) \* 60_000/);
+  assert.ok(
+    resolveModalityTimeoutMs('video', {}, {}) > 15 * 60_000,
+    'video generation timeout must remain above fifteen minutes',
+  );
   await gateway.close();
 }));
 
@@ -289,15 +293,40 @@ test('a rejected Cloud poll is not retried', () => fixture(async store => {
   await gateway.close();
 }));
 
-test('video input stays at one first frame even when the provider advertises more', () => fixture(async store => {
-  const gateway = gatewayFor(store); gateway.options.detect = async () => [];
-  let submitted = 0; cloud(gateway, () => submitted++);
+test('video input preserves provider max_input_images and sends first_frame, last_frame, and reference roles with validation', () => fixture(async store => {
+  const gateway = gatewayFor(store); gateway.options.detect = async () => []; gateway.options.pollMs = 1;
+  const submits: [string, any][] = [];
+  cloud(gateway, (p, body) => submits.push([p, body]));
   await gateway.configureProvider('opendesign', { apiKey: 'cloud-key', baseUrl: 'https://cloud.example' });
   const video = (await gateway.listModels({ provider: 'opendesign', refresh: true })).models.find(m => m.modelId === 'multi-input-video')!;
-  assert.deepEqual([video.maxInputImages, (video.nativeOptions as any).max_input_images], [1, 2]);
-  const a = await libraryRef(store, 'a.png', 'red'), b = await libraryRef(store, 'b.png', 'blue');
-  await assert.rejects(gateway.submit({ library: { references: [a, b] }, model: 'opendesign:multi-input-video', modality: 'video', prompt: 'x' }), /at most 1 input image$/);
-  assert.equal(submitted, 0);
+  assert.deepEqual([video.maxInputImages, (video.nativeOptions as any).max_input_images], [2, 2]);
+  const a = await libraryRef(store, 'a.png', 'red'), b = await libraryRef(store, 'b.png', 'blue'), c = await libraryRef(store, 'c.png', 'green');
+  // Standalone last_frame and mixed frame+reference are rejected before upload.
+  await assert.rejects(gateway.submit({ library: { references: [{ ...b, role: 'last_frame' }] }, model: 'opendesign:multi-input-video', modality: 'video', prompt: 'x' }), /An end frame requires a first frame/);
+  await assert.rejects(gateway.submit({ library: { references: [{ ...a, role: 'first_frame' }, { ...b, role: 'reference' }] }, model: 'opendesign:multi-input-video', modality: 'video', prompt: 'x' }), /cannot be combined with reference images/);
+  await assert.rejects(gateway.submit({ library: { references: [{ ...a, role: 'first_frame' }, b] }, model: 'opendesign:multi-input-video', modality: 'video', prompt: 'x' }), /cannot be combined with reference images/);
+  await assert.rejects(gateway.submit({ library: { references: [a, b, c] }, model: 'opendesign:multi-input-video', modality: 'video', prompt: 'x' }), /at most 2 input images$/);
+  assert.equal(submits.length, 0);
+  // First + end frame submits both asset IDs with exact roles.
+  const frameJob = await finish(store, (await gateway.submit({
+    library: { references: [{ ...a, role: 'first_frame' }, { ...b, role: 'last_frame' }] },
+    model: 'opendesign:multi-input-video', modality: 'video', prompt: 'smooth bridge',
+  })).id);
+  assert.equal(frameJob.state, 'completed', frameJob.error);
+  assert.deepEqual(submits.at(-1), ['/api/v1/media/videos/tasks', {
+    model: 'multi-input-video', prompt: 'smooth bridge',
+    images: [{ asset_id: 'ma_0', role: 'first_frame' }, { asset_id: 'ma_1', role: 'last_frame' }],
+  }]);
+  // Multi-reference submits reference roles.
+  const refJob = await finish(store, (await gateway.submit({
+    library: { references: [{ ...a, role: 'reference' }, { ...b, role: 'reference' }] },
+    model: 'opendesign:multi-input-video', modality: 'video', prompt: 'style match',
+  })).id);
+  assert.equal(refJob.state, 'completed', refJob.error);
+  assert.deepEqual(submits.at(-1), ['/api/v1/media/videos/tasks', {
+    model: 'multi-input-video', prompt: 'style match',
+    images: [{ asset_id: 'ma_2', role: 'reference' }, { asset_id: 'ma_3', role: 'reference' }],
+  }]);
   await gateway.close();
 }));
 
@@ -743,5 +772,290 @@ test('pre-upgrade Cloud cache rows normalize synthetic maxInputImages: 1 during 
   const byId = new Map(listed.map(model => [model.modelId, model.maxInputImages]));
   assert.equal(byId.get('gpt-image-2.6-sunburst'), 16);
   assert.equal(byId.get('seedream-5.0-flash'), 10);
+  await gateway.close();
+}));
+
+test('Cloud catalogue filters disabled models, refreshes automatically after TTL, and falls back from a delisted default route', () => fixture(async store => {
+  const gateway = gatewayFor(store); gateway.options.detect = async () => []; gateway.options.cloudCatalogTtlMs = 25;
+  let rows = [
+    { model: 'magi-2', kind: 'video', enabled: true, capabilities: { durations: [4, 5], resolutions: ['1080p'] } },
+    { model: 'wan-2.7', kind: 'video', enabled: true, capabilities: { durations: [5], resolutions: ['720p', '1080p'] } },
+    { model: 'disabled-video', kind: 'video', enabled: false, capabilities: {} },
+  ];
+  let reads = 0;
+  gateway.options.fetcher = (async (url) => {
+    assert.match(String(url), /\/api\/v1\/media\/models\?include_audio=true$/);
+    reads++;
+    return Response.json({ models: rows });
+  }) as Fetcher;
+  await gateway.configureProvider('opendesign', { apiKey: 'ttl-key', baseUrl: productionApi });
+  const initial = await gateway.listModels({ provider: 'opendesign', modality: 'video' });
+  assert.deepEqual(initial.models.map(m => m.modelId), ['magi-2', 'wan-2.7']);
+  assert.equal(reads, 1);
+
+  await gateway.setRoute('video', 'opendesign:magi-2');
+  // Simulate server delisting magi-2 and wait for TTL to expire.
+  rows = [{ model: 'wan-2.7', kind: 'video', enabled: true, capabilities: { durations: [5], resolutions: ['720p', '1080p'] } }];
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  const refreshed = await gateway.listModels({ provider: 'opendesign', modality: 'video' });
+  assert.deepEqual(refreshed.models.map(m => m.modelId), ['wan-2.7']);
+  assert.equal(reads, 2);
+
+  // Stale default route opendesign:magi-2 falls back to live opendesign:wan-2.7.
+  const status = await gateway.status();
+  assert.equal(status.capabilities.find(c => c.modality === 'video')?.selectedModelId, 'opendesign:wan-2.7');
+  await gateway.close();
+}));
+
+test('official AMR Cloud with a synced catalogue rejects unlisted ad-hoc models locally in submit and capability dryRun', () => fixture(async store => {
+  const gateway = gatewayFor(store); gateway.options.detect = async () => [];
+  let postCalls = 0;
+  gateway.options.fetcher = (async (url, init = {}) => {
+    if (String(url).includes('/api/v1/media/models')) {
+      return Response.json({ models: [{ model: 'wan-2.7', kind: 'video', enabled: true, capabilities: { durations: [5], resolutions: ['720p'] } }] });
+    }
+    postCalls++;
+    throw new Error(`Unexpected ${init.method ?? 'GET'} ${url}`);
+  }) as Fetcher;
+  await gateway.configureProvider('opendesign', { apiKey: 'official-key', baseUrl: productionApi });
+  // Even before the first catalogue sync succeeds (initial 503), official AMR never fabricates ad-hoc custom models.
+  gateway.options.fetcher = (async (url) => {
+    if (String(url).includes('/api/v1/media/models')) return new Response(null, { status: 503 });
+    postCalls++;
+    throw new Error(`Unexpected fetch ${url}`);
+  }) as Fetcher;
+  await assert.rejects(
+    gateway.submit({ library: {}, modality: 'video', model: 'opendesign:never-existed', prompt: 'Ocean' }),
+    /Selected model is unavailable/,
+  );
+  assert.equal(postCalls, 0);
+
+  gateway.options.fetcher = (async (url, init = {}) => {
+    if (String(url).includes('/api/v1/media/models')) {
+      return Response.json({ models: [{ model: 'wan-2.7', kind: 'video', enabled: true, capabilities: { durations: [5], resolutions: ['720p'] } }] });
+    }
+    postCalls++;
+    throw new Error(`Unexpected ${init.method ?? 'GET'} ${url}`);
+  }) as Fetcher;
+  await gateway.listModels({ provider: 'opendesign', refresh: true });
+  // Offline registerModel rows cannot reintroduce a delisted model on official productionApi.
+  await gateway.registerModel({ provider: 'opendesign', modelId: 'magi-2', label: 'Magi 2', modality: 'video', mode: 'text-to-video' });
+  await assert.rejects(
+    gateway.submit({ library: {}, modality: 'video', model: 'opendesign:magi-2', prompt: 'Ocean' }),
+    /Selected model is unavailable/,
+  );
+
+  await assert.rejects(
+    gateway.submit({ library: {}, modality: 'video', model: 'opendesign:nonexistent-video', prompt: 'Ocean' }),
+    /Selected model is unavailable/,
+  );
+  await assert.rejects(
+    capabilityRun(store, { action: 'run', dryRun: true, modality: 'video', model: 'opendesign:nonexistent-video', prompt: 'Ocean' }),
+    /CAPABILITY_UNAVAILABLE/,
+  );
+  // Raw dryRun enforces the same request-level parameter guards as submit().
+  await assert.rejects(
+    capabilityRun(store, { action: 'run', dryRun: true, modality: 'video', model: 'opendesign:wan-2.7', prompt: 'Ocean', parameters: { duration: 4.5 } }),
+    /Invalid Duration|duration must be a positive integer/,
+  );
+  assert.equal(postCalls, 0);
+
+  // Cache-miss recheck respects the 30s cloudFailure cooldown instead of looping against a failing AMR.
+  let modelFetchCount = 0;
+  gateway.options.fetcher = (async (url) => {
+    if (String(url).includes('/api/v1/media/models')) {
+      modelFetchCount++;
+      return new Response(null, { status: 503 });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  }) as Fetcher;
+  const catalogPath = path.join(gateway.root, 'cloud-catalog.json');
+  const saved = JSON.parse(await readFile(catalogPath, 'utf8'));
+  saved.fetchedAt = Date.now() - 60_000;
+  await writeFile(catalogPath, JSON.stringify(saved), 'utf8');
+  await assert.rejects(
+    gateway.submit({ library: {}, modality: 'video', model: 'opendesign:brand-new-missing', prompt: 'Ocean' }),
+    /Selected model is unavailable/,
+  );
+  assert.equal(modelFetchCount, 1);
+  await assert.rejects(
+    gateway.submit({ library: {}, modality: 'video', model: 'opendesign:another-missing', prompt: 'Ocean' }),
+    /Selected model is unavailable/,
+  );
+  assert.equal(modelFetchCount, 1, 'second miss during 30s failure cooldown must not re-hit AMR');
+  await gateway.close();
+}));
+
+test('runtime HTTP 400 invalid_request separates unavailable model, edits-unsupported, rejected param, key rotation, and custom proxy', () => fixture(async store => {
+  const detailsModel = await readUpstreamErrorDetails(new Response(JSON.stringify({
+    error: 'invalid_request',
+    issues: [{ path: 'model', message: 'unknown or unavailable model' }],
+  }), { status: 400 }));
+  assert.deepEqual(detailsModel, { upstreamCode: 'invalid_request', invalidParam: 'model', invalidReason: 'model_unavailable' });
+  const detailsEdits = await readUpstreamErrorDetails(new Response(JSON.stringify({
+    error: 'invalid_request',
+    issues: [{ path: 'model', message: 'model does not support image edits' }],
+  }), { status: 400 }));
+  assert.deepEqual(detailsEdits, { upstreamCode: 'invalid_request', invalidParam: 'model', invalidReason: 'model_edits_unsupported' });
+  assert.equal(boundedInvalidParam('output.resolution'), 'output');
+  assert.equal(boundedInvalidParam('arbitrary_secret_field'), undefined);
+
+  const gateway = gatewayFor(store); gateway.options.detect = async () => []; gateway.options.pollMs = 1;
+  let failureIssue = { path: 'size', message: 'raw upstream secret text' };
+  gateway.options.fetcher = (async (url, init = {}) => {
+    if (String(url).includes('/api/v1/media/models')) {
+      return Response.json({
+        models: [
+          { model: 'magi-2', kind: 'video', enabled: true, capabilities: { durations: [4, 5], resolutions: ['1080p'] } },
+          { model: 'wan-2.7', kind: 'video', enabled: true, capabilities: { durations: [5], resolutions: ['720p'] } },
+          { model: 'gen-only-img', kind: 'image', enabled: true, capabilities: { edits: false } },
+        ],
+      });
+    }
+    if (init.method === 'POST') {
+      return new Response(JSON.stringify({
+        error: 'invalid_request',
+        issues: [failureIssue],
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  }) as Fetcher;
+
+  await gateway.configureProvider('opendesign', { apiKey: 'evict-key-A', baseUrl: productionApi });
+  await gateway.listModels({ provider: 'opendesign', refresh: true });
+
+  // 1) 400 invalid_request on `size` names the allowlisted parameter and keeps the model cached.
+  failureIssue = { path: 'size', message: 'raw upstream secret text' };
+  const paramJob = await finish(store, (await gateway.submit({ library: {}, modality: 'video', model: 'opendesign:wan-2.7', prompt: 'Ocean' })).id);
+  assert.equal(paramJob.state, 'failed');
+  assert.equal(paramJob.errorCode, 'INVALID_REQUEST');
+  assert.match(paramJob.error!, /rejected the "size" parameter/);
+  assert.doesNotMatch(paramJob.error!, /raw upstream secret text/);
+  assert.equal((await gateway.models()).some(m => m.id === 'opendesign:wan-2.7'), true);
+
+  // 2) 400 invalid_request `path=model` for unsupported edits must NOT claim delisted or evict the model.
+  failureIssue = { path: 'model', message: 'model does not support image edits' };
+  const editUnsupportedJob = await finish(store, (await gateway.submit({ library: {}, modality: 'image', model: 'opendesign:gen-only-img', prompt: 'Edit', parameters: { images: ['ma_1'] } })).id);
+  assert.equal(editUnsupportedJob.state, 'failed');
+  assert.equal(editUnsupportedJob.errorCode, 'INVALID_REQUEST');
+  assert.equal(editUnsupportedJob.error, 'This model does not support image editing.');
+  assert.equal((await gateway.models()).some(m => m.id === 'opendesign:gen-only-img'), true);
+
+  // 3) 400 invalid_request `unknown or unavailable model` attributes PROVIDER_UNAVAILABLE and evicts the delisted model.
+  failureIssue = { path: 'model', message: 'unknown or unavailable model' };
+  const modelJob = await finish(store, (await gateway.submit({ library: {}, modality: 'video', model: 'opendesign:magi-2', prompt: 'Ocean' })).id);
+  assert.equal(modelJob.state, 'failed');
+  assert.equal(modelJob.errorCode, 'PROVIDER_UNAVAILABLE');
+  assert.match(modelJob.error!, /no longer available on OpenDesign Cloud/);
+  assert.equal((await gateway.models()).some(m => m.id === 'opendesign:magi-2'), false);
+  const savedCatalog = JSON.parse(await readFile(path.join(gateway.root, 'cloud-catalog.json'), 'utf8'));
+  assert.equal(savedCatalog.fetchedAt, 0);
+
+  // 4) Late 400 from Key A after rotating to Key B must NOT evict Key B's catalogue entry.
+  await gateway.listModels({ provider: 'opendesign', refresh: true });
+  let releasePost!: () => void, postStarted!: () => void;
+  const postHold = new Promise<void>(resolve => { releasePost = resolve; });
+  const postBegun = new Promise<void>(resolve => { postStarted = resolve; });
+  gateway.options.fetcher = (async (url, init = {}) => {
+    if (String(url).includes('/api/v1/media/models')) {
+      return Response.json({ models: [{ model: 'magi-2', kind: 'video', enabled: true, capabilities: { durations: [4, 5] } }] });
+    }
+    if (init.method === 'POST') {
+      postStarted();
+      await postHold;
+      return new Response(JSON.stringify({
+        error: 'invalid_request',
+        issues: [{ path: 'model', message: 'unknown or unavailable model' }],
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  }) as Fetcher;
+  const raceJob = await gateway.submit({ library: {}, modality: 'video', model: 'opendesign:magi-2', prompt: 'Race' });
+  const tickDone = gateway.tick();
+  await postBegun;
+  await gateway.configureProvider('opendesign', { apiKey: 'evict-key-B', baseUrl: productionApi });
+  await gateway.listModels({ provider: 'opendesign', refresh: true });
+  releasePost();
+  await tickDone;
+  await Promise.all([...gateway.active.values()].map(task => task.done));
+  assert.equal((await gateway.models()).some(m => m.id === 'opendesign:magi-2'), true, 'Key B catalog must not be evicted by Key A late 400');
+
+  // 5) Custom third-party proxy origin keeps generic Provider HTTP 400 and never evicts cache.
+  await gateway.configureProvider('opendesign', { apiKey: 'proxy-key', baseUrl: 'https://proxy.example' });
+  gateway.options.fetcher = (async (url, init = {}) => {
+    if (String(url).includes('/api/v1/media/models')) {
+      return Response.json({ models: [{ model: 'magi-2', kind: 'video', enabled: true, capabilities: {} }] });
+    }
+    return new Response(JSON.stringify({
+      error: 'invalid_request',
+      issues: [{ path: 'model', message: 'unknown or unavailable model' }],
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+  }) as Fetcher;
+  await gateway.listModels({ provider: 'opendesign', refresh: true });
+  const proxyJob = await finish(store, (await gateway.submit({ library: {}, modality: 'video', model: 'opendesign:magi-2', prompt: 'Proxy' })).id);
+  assert.equal(proxyJob.state, 'failed');
+  assert.doesNotMatch(proxyJob.error!, /OpenDesign Cloud/);
+  assert.equal((await gateway.models()).some(m => m.id === 'opendesign:magi-2'), true);
+  await gateway.close();
+}));
+
+test('Cloud catalogue cache auto-refreshes once when pre-upgrade cloud-catalog.json lacks schemaVersion and never persists raw inputSchema', () => fixture(async store => {
+  const gateway = gatewayFor(store);
+  gateway.options.detect = async () => [];
+  let fetches = 0;
+  gateway.options.fetcher = (async (url) => {
+    assert.match(String(url), /\/api\/v1\/media\/models\?include_audio=true$/);
+    fetches++;
+    return Response.json({
+      models: [
+        {
+          model: 'future-speech-v2',
+          kind: 'audio_speech',
+          limits: { max_prompt_length: 2048 },
+          endpoints: [{ method: 'POST', path: '/api/v1/media/audio/speech' }],
+          input_schema: {
+            type: 'object',
+            properties: { voice: { type: 'string', enum: ['v_live_1'] } },
+          },
+        },
+        {
+          model: 'byteplus-tts-2',
+          kind: 'audio_speech',
+          input_schema: {
+            type: 'object',
+            properties: { voice: { type: 'string', enum: ['en_female_candice_emo_v2_mars_bigtts'] } },
+          },
+        },
+      ],
+    });
+  }) as Fetcher;
+
+  await gateway.configureProvider('opendesign', { apiKey: 'schema-upgrade-key', baseUrl: productionApi });
+  await gateway.listModels({ provider: 'opendesign', refresh: true });
+  assert.equal(fetches, 1);
+
+  // Strip schemaVersion to simulate a pre-upgrade cache written before retiring expand=schema.
+  const catalogPath = path.join(gateway.root, 'cloud-catalog.json');
+  const savedRaw = await readFile(catalogPath, 'utf8');
+  assert.equal(savedRaw.includes('inputSchema'), false, 'cloud-catalog.json must not persist raw inputSchema blobs');
+  assert.equal(savedRaw.includes('schemaVoices'), false, 'cloud-catalog.json must not persist retired schemaVoices');
+  assert.equal(savedRaw.includes('mars_bigtts'), false, 'cloud-catalog.json must not persist broken OPEND-6182 TTS 1.0 voices');
+  const saved = JSON.parse(savedRaw);
+  assert.equal(saved.schemaVersion, 4);
+  delete saved.schemaVersion;
+  saved.fetchedAt = Date.now();
+  await writeFile(catalogPath, JSON.stringify(saved), 'utf8');
+
+  const listed = (await gateway.listModels({ provider: 'opendesign', modality: 'audio' })).models;
+  assert.equal(fetches, 2, 'stale schemaVersion cache must trigger one automatic refresh');
+  const speech = listed.find(m => m.modelId === 'future-speech-v2');
+  assert.equal(speech?.limits?.max_prompt_length, 2048);
+  const voiceField = speech?.generationOptions?.fields.find(f => f.key === 'voice');
+  assert.equal(voiceField?.kind, 'text');
+  assert.equal(voiceField?.required, true);
+  assert.equal('inputSchema' in (speech ?? {}), false);
+  const byteplus = listed.find(m => m.modelId === 'byteplus-tts-2');
+  assert.equal(byteplus?.generationOptions?.fields.find(f => f.key === 'voice')?.default, 'zh_female_vv_uranus_bigtts');
   await gateway.close();
 }));

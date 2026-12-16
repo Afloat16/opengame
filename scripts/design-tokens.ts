@@ -9,8 +9,8 @@ export interface DesignTokens {
   studio: Record<string, string>;
 }
 
-export { renderDesignTokens } from '../packages/design-system/generate.js';
-import { renderDesignTokens } from '../packages/design-system/generate.js';
+export { renderDesignTokens, renderIconModules } from '../packages/design-system/generate.js';
+import { renderDesignTokens, renderIconModules } from '../packages/design-system/generate.js';
 import { renderPageMetadata } from '../packages/design-system/metadata.js';
 
 export async function designTokens(checkOnly = false) {
@@ -19,6 +19,14 @@ export async function designTokens(checkOnly = false) {
     if (checkOnly) {
       if (await readFile(new URL(file, directory), 'utf8') !== css) throw new Error(`${file} is stale. Run npm run design:tokens.`);
     } else await writeFile(new URL(file, directory), css);
+  }
+  const iconSprite = await readFile(new URL('icons.svg', directory), 'utf8');
+  for (const [file, source] of Object.entries(renderIconModules(iconSprite) as Record<string, string>)) {
+    if (checkOnly) {
+      let existing = '';
+      try { existing = await readFile(new URL(file, directory), 'utf8'); } catch {}
+      if (existing !== source) throw new Error(`${file} is stale. Run npm run design:tokens.`);
+    } else await writeFile(new URL(file, directory), source);
   }
   // Stable documentation/plugin paths are generated mirrors, never editable sources.
   const mirrors: [source: string, target: string][] = [
@@ -42,6 +50,7 @@ export async function designTokens(checkOnly = false) {
     ['fonts/NOTICES.txt', '../../web/design-system/fonts/NOTICES.txt'],
     ['fonts/Albert-Sans-OFL.txt', '../../web/design-system/fonts/Albert-Sans-OFL.txt'],
     ['fonts/Instrument-Serif-OFL.txt', '../../web/design-system/fonts/Instrument-Serif-OFL.txt'],
+    ['fonts/Unbounded-OFL.txt', '../../web/design-system/fonts/Unbounded-OFL.txt'],
     ['fonts/IBM-Plex-Mono-OFL.txt', '../../web/design-system/fonts/IBM-Plex-Mono-OFL.txt'],
   ];
   for (const [source, target] of mirrors) {

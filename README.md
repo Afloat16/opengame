@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/readme/opengame-logo.svg" width="400" alt="OpenGame"></p>
 
-<p align="center"><strong>The First Super Game Agent — Open-Source Full-Stack AI Game Studio</strong></p>
+<p align="center"><strong>The First Super Game Agent — Ship Your First $100K Game</strong></p>
 
 <p align="center">
   <img src="docs/readme/opengame-hero.webp" width="100%" alt="OpenGame — The First Super Game Agent. Remix, re-style, test, and publish playable 3D, anime, pixel, and 9:16 mini-games from 25 built-in playable templates across 22 local AI agents.">
@@ -35,22 +35,26 @@ OpenGame is **the first open-source Super Game Agent** — turning **DeepSeek (D
 
 - 🚀 **Build AAA-Grade 3D Games with Your Agent.** Drive full-stack 3D gameplay, art, music, and voice straight from **DeepSeek (DSH)**, **Claude**, **Codex**, or **Gemini** — from one prompt to playable 3D action, racing, and open-world games.
 - 🎮 **One-Click Remix & Re-style Any Game.** Start from **25 built-in playable templates** (3D, voxel, anime, pixel & 9:16 hits) with full editable source — keep proven mechanics while swapping characters, worlds, and art styles in minutes.
-- 💰 **Build Games That Earn: Create → Verify → Monetize.** Automated logic checks, balance simulation, headless playtesting, covers, and gameplay trailers — ship live web links, export single-file **9:16 Playable Ads**, and connect publishing paths for **WeChat Mini Games**, **TikTok**, and **Douyin**.
-- 🔓 **Full-Stack Open Source (BYOA + BYOK).** Code, art, video, music, voice, SFX, and Three.js 3D are all open source — plug in your favorite [local agent](#agent-wall) and own API keys, or connect [OpenDesign Go](https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opengame&utm_content=readme_en) (Black Friday lowest-ever discount, with free access to **DeepSeek V4.1 Flash**, **Seedream**, and more).
+- 💰 **Ship Your First $100K Game: Create → Verify → Monetize.** Automated logic checks, balance simulation, headless playtesting, covers, and gameplay trailers — publish to **9 game platforms** (including **TapTap** Agent-guided via official CLI, **CrazyGames** Basic & SDK v3 Full Launch, **WeChat / Douyin / QQ Mini Games**, **Xiaohongshu**, **Telegram**, and **itch.io**) or export **9:16 Playable Ads** for **9 ad networks** (AppLovin, Google Ads, Unity, Meta, TikTok / Pangle, Mintegral, Moloco, Liftoff & MRAID).
+- ☁️ **Start Instantly in the Cloud — Zero Local Setup.** Open **[OpenDesign Cloud](https://apps.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opengame&utm_content=readme_en)** to run the hosted Super Agent (Game, Motion, Design, Image, Video & Audio) straight in your browser — or plug in your favorite [local agent](#agent-wall) and connect [OpenDesign Go](https://go.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opengame&utm_content=readme_en).
 
 <a id="quick-start"></a> <a id="快速开始"></a>
 
 ## ⚡ Quick Start
 
-### 1. Give one prompt to your local Agent
+### 1. Start Instantly in OpenDesign Cloud (Recommended)
 
-Paste this instruction into **DeepSeek TUI / Harness**, **Claude Code**, **Codex**, **WorkBuddy**, **Cursor**, **Gemini CLI**, or any of the [22 supported local agents](#agent-wall):
+No local Node.js, Playwright, or API-key setup required — open **[https://apps.open-design.ai](https://apps.open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=opengame&utm_content=readme_en)** to create, remix, playtest, and publish games and media directly with the hosted **Super Agent** in your browser.
+
+### 2. Local Development & Coding Agent Setup (Contributors / Self-Hosted)
+
+If you want to contribute or run Studio locally against the cloud-parity codebase, start the unified local dev server with `npm run dev`, or paste this instruction into **DeepSeek TUI / Harness**, **Claude Code**, **Codex**, **WorkBuddy**, **Cursor**, **Gemini CLI**, or any of the [22 supported local agents](#agent-wall):
 
 ```text
 Follow https://github.com/nexu-io/opengame/blob/main/docs/opengame-setup.md to connect OpenGame to this agent and open the Game Studio template gallery.
 ```
 
-### 2. Install the Main OpenGame Skill with Skills CLI
+### 3. Install the Main OpenGame Skill with Skills CLI
 
 Install the main `opengame` entry Skill (which guides local setup and routes into `openmotion-game` + 18 game craft, 3C, animation, playable-ad, and QA reference handbooks) with the [Skills CLI](https://github.com/vercel-labs/skills):
 
@@ -60,7 +64,7 @@ npx skills add https://github.com/nexu-io/opengame/tree/skills --skill opengame
 
 > Installing the Skill copies the OpenGame entry instructions into your agent (you can also install `--skill openmotion-game` directly). Complete the local Studio & MCP setup below so your agent can call the 12 `openmotion_game_*` tools and open Game Studio.
 
-### 3. Run OpenGame Studio locally from source
+### 4. Run OpenGame Studio locally from source
 
 Requires **Git**, **Git LFS**, **npm**, and **Node.js 22.18+** (CI pins Node.js 26.11.1). Browse the catalog immediately after startup. Playing or remixing a template downloads its assets on first use. Tidebreaker works offline.
 
@@ -313,21 +317,22 @@ Agents shouldn't just output code and hope it runs. OpenGame enforces an automat
 1. **Static & 50-Tick Logic Validation (`openmotion_game_validate`)** — Verifies `index.html`, allowed asset/CDN policies, required deterministic exports, and runs a 50-tick smoke test (`< 5 ms` per tick).
 2. **3-Tier Deterministic Balance Simulation (`openmotion_game_simulate`)** — Executes bounded headless routes without a browser to verify that a skilled `reference` route reaches a real win milestone, a degraded weak route struggles, and an `idle` player loses cleanly (`< 2500` ticks).
 3. **Headless Chromium Playtesting (`openmotion_game_playtest`)** — Drives real keyboard/mouse/touch controls across 1–4 clients, checking 3C responsiveness, `390×844` mobile layout integrity, media URL loads, and zero console/network errors.
-4. **Game-Only Cover Capture (`openmotion_game_capture_cover`)** — Captures a clean `1280×720` PNG directly from the game canvas in isolated headless Chrome.
-5. **Automated Gameplay Trailer (`openmotion_game_trailer`)** — Records three real 5-second headless gameplay clips at `1280×720`, composes an editable ~19-second title + highlights + Play Now trailer, and renders an MP4 ready for social launch.
+4. **Game-Only Cover Capture (`openmotion_game_capture_cover`)** — Captures a clean `1280×720` (or `720×1280` for portrait games) PNG directly from the game canvas in isolated headless Chrome.
+5. **Automated Gameplay Trailer (`openmotion_game_trailer`)** — Records three real 5-second headless gameplay clips at `1280×720` (or `720×1280` for portrait games), composes an editable ~19-second title + highlights + Play Now trailer, and renders an MP4 ready for social launch.
 
 <a id="publish-monetize"></a>
 
 ## 🚀 End-to-End Distribution & Monetization
 
-Turn playable prototypes into real games people can play, share, and pay for.
+Turn playable prototypes into real revenue — whether through **TapTap**, **CrazyGames**, **WeChat / Douyin / QQ Mini Games**, **Xiaohongshu**, **Telegram**, **itch.io**, or **9 mobile playable ad networks** for user acquisition. OpenGame is built to take solo creators from one prompt to their first **$100K game**.
 
 | Stage | Available Today | Roadmap (In Progress) |
 | --- | --- | --- |
-| **Play & Local Catalog** | Publish straight to your local OpenGame Studio market (`openmotion_game_publish`) with play tracking, favorites, and 1-click Remix | **Top 100 Profitable Mini-Game Templates** curated by genre & revenue mechanics for instant remixing |
-| **Instant Web Share** | One-click static bundle & live web share link via OpenDesign Cloud (`openmotion_assets_use action="web_publish"`), rewriting local media URLs and compressing assets automatically | Custom domain & embeddable game widget cards |
-| **Mobile Playable Ads** | Built-in **9:16 Playable Ad mode** (`playableAd: true`): first-frame instant play, hand tutorial, rich short-level progression, looping BGM, and App Store / Google Play end-card CTA | Direct ad-network packaging presets (AppLovin, Unity Ads, Meta, TikTok) |
-| **Mini-Game Platforms & Monetization** | Clean self-contained HTML5/JS project exports ready for manual platform wrapping, plus auto-recorded gameplay trailers for launch marketing | **L1–L4 Guided Platform Publishing** (packaging scripts, checklists & Skills) for **WeChat Mini Games (微信小游戏)**, **Douyin Mini Games (抖音小游戏)**, **TikTok**, **Xiaohongshu Mini-Tools**, and **itch.io / Poki / CrazyGames** |
+| **Play & Local Catalog** | Publish straight to your local OpenGame Studio market (`opendesign_publish target="local_market"`) with play tracking, favorites, and 1-click Remix | **Top 100 Profitable Mini-Game Templates** curated by genre & revenue mechanics for instant remixing |
+| **Instant Web Share** | One-click static bundle & live web share link via OpenDesign Cloud (`opendesign_publish target="cloud_web"`), rewriting local media URLs and compressing assets automatically | Custom domain & embeddable game widget cards |
+| **Mobile Playable Ads (9 Networks)** | Built-in **9:16 Playable Ad mode** (`playableAd: true`) + **9 ad-network tiles** directly in the Publish panel (**MRAID**, **AppLovin**, **Google Ads**, **Unity**, **Meta**, **TikTok / Pangle**, **Mintegral**, **Moloco**, **Liftoff**): pick a network, enter the store link, export spec-compliant single-file HTML or Zip packages with the right store CTA & size checks, plus direct console links for all 8 named ad networks (and MRAID specs for generic MRAID consoles) | Multi-network batch export & automated creative A/B variants |
+| **TapTap (Agent-Guided CLI)** | Click **TapTap** in the Publish panel to hand off to your Agent via the official **`@taptap/cli`** ([guide](skills/openmotion-game/references/taptap-h5-publish.md)): auto-installs CLI if missing → sends login link for user authorization → creates the game → builds & preflights the H5 zip (pauses to advise asset compression if export exceeds 64 MiB) → uploads & binds the main package → uploads 512×512 icon, 1920×1080 promo art & store metadata → shoots 3 native-orientation gameplay screenshots itself via one headless playtest (`1280×720` landscape or `720×1280` portrait) and offers to turn them into captioned store screenshots and 16:9 key art with the user's own Agent or OpenDesign image generation. Agreements, qualifications & final review submission stay with the user | Expanded review-readiness checks |
+| **Game Platforms & Mini-Games (9 Targets)** | Unified Game Publish panel with **9 game platforms** — automated packaging & preflight for **WeChat Mini Games** (3-step wizard with QR preview & upload), **TapTap** (H5 zip + Agent-guided via official CLI), **CrazyGames** (Basic Launch & SDK v3 Full Launch packaging, preflight & Agent-guided Developer Portal automation; [guide](skills/openmotion-game/references/crazygames-publish.md)), **Xiaohongshu**, **Douyin Interactive Space**, and **itch.io**; guided DevTools/console flows for **Douyin Mini Games** and **QQ Mini Games**; and **Telegram** (publish the OpenDesign web link and attach it via BotFather) — alongside recorded MP4 gameplay trailers | Automated packaging & deeper Agent-guided publishing for Douyin Mini Games, QQ Mini Games, WeChat & additional global web portals (Poki) |
 | **AI Game Playground** | Local single-player & existing room-based playtesting | **Multi-Model Live Game Arena** — pit multiple frontier LLMs against each other inside live games in real time |
 
 <a id="technical-guide"></a>
@@ -381,14 +386,14 @@ Choose your agent to connect the local OpenGame MCP server and Skills:
       "command": "/absolute/path/to/node",
       "args": ["--experimental-strip-types", "/absolute/path/to/opengame/mcp.ts"],
       "env": {
-        "MOTION_DATA_DIR": "/absolute/path/to/opengame-data"
+        "APP_DATA_DIR": "/absolute/path/to/opengame-data"
       }
     }
   }
 }
 ```
 
-> Keep `MOTION_DATA_DIR` outside the git checkout so your games, generated assets, and provider keys stay cleanly separated from repository updates. See the [full setup guide](docs/opengame-setup.md) and [architecture reference](docs/opengame-architecture.md).
+> Keep `APP_DATA_DIR` outside the git checkout so your games, generated assets, and provider keys stay cleanly separated from repository updates. Source checkouts default to the unified 15-tool **OpenDesign Kernel v2** (`opendesign_*`, matching `/mcp` and `openmotion setup`), while still accepting legacy `openmotion_*` calls server-side; set `"OPENDESIGN_MCP_KERNEL": "legacy"` in `env` only if an older client requires legacy tool names in `tools/list`. See the [full setup guide](docs/opengame-setup.md) and [architecture reference](docs/opengame-architecture.md).
 
 ### 12 Dedicated Game MCP Tools
 
@@ -404,7 +409,7 @@ OpenGame exposes a complete game-engineering tool surface over local stdio MCP (
 | `openmotion_game_validate` | Check `index.html`, CDN policy, deterministic logic exports, and run a 50-tick smoke test |
 | `openmotion_game_simulate` | Run bounded 3-tier deterministic headless simulations (`reference` win / weak / `idle` loss) |
 | `openmotion_game_playtest` | Launch isolated headless Chrome (1–4 clients) to test real input controls, `390×844` layout, and console cleanliness |
-| `openmotion_game_capture_cover` | Capture a clean `1280×720` PNG directly from the game canvas into `assets/cover.png` |
+| `openmotion_game_capture_cover` | Capture a clean `1280×720` (or `720×1280` portrait) PNG directly from the game canvas into `assets/cover.png` |
 | `openmotion_game_trailer` | Record real headless gameplay clips and render an editable ~19-second MP4 trailer |
 | `openmotion_game_set_status` | Transition lifecycle status (`building`, `ready`, `failed`) |
 | `openmotion_game_publish` | Revalidate and publish the game into the local Game Studio catalog |
@@ -463,6 +468,7 @@ OpenGame is built on and inspired by the open-source game, creative tooling, and
 | **[DSH Game Studio](https://github.com/ZSeven-W/dsh-game-studio)** & **[dsh-games](https://github.com/finiking/dsh-games)** (by [@FiniYang](https://x.com/FiniYang)) | Open Source | Early open-source inspiration and reference for DeepSeek Harness (DSH) AI-native game creation workflows, automated playtesting, and playable game walls |
 | **[OpenDesign](https://github.com/nexu-io/open-design)** & **[OpenMotion](https://github.com/nexu-io/openmotion)** | Apache-2.0 | Shared open-source design system, multimodal Model Gateway, workspace architecture, and MCP tool contracts |
 | **[Three.js](https://github.com/mrdoob/three.js)** | MIT | Vendored offline 3D rendering engine and model/skeleton loaders powering 3D templates and agent-built 3D games ([LICENSE-three.txt](templates/game-kits/vendor/LICENSE-three.txt)) |
+| **[OpenDCAI/GameFactory-3A](https://github.com/OpenDCAI/GameFactory-3A)** | Apache-2.0 | Source of the four adapted offline Three.js 3D runtime kits (`VfxKit.js`, `CollisionProbe.js`, `GameFeel.js`, `VisualKit.js`, pinned revision [`889fcac`](https://github.com/OpenDCAI/GameFactory-3A/commit/889fcac0dd974cf8eab64a507ece3d5c6ecba7ff)) bundled under [templates/game-kits/vendor/](templates/game-kits/vendor/) ([NOTICE-GameFactory-3A.md](templates/game-kits/vendor/NOTICE-GameFactory-3A.md) · [LICENSE-GameFactory-3A.txt](templates/game-kits/vendor/LICENSE-GameFactory-3A.txt)) |
 | **[KayKit Adventurers Character Pack](https://www.kaylousberg.com/)** (by Kay Lousberg) | CC0 | Bundled offline rigged 3D characters (Mage & Knight) under [templates/game-kits/characters/](templates/game-kits/characters/) ([LICENSE-KayKit.txt](templates/game-kits/characters/LICENSE-KayKit.txt)) |
 | **[Cocos Creator / Cocos Engine](https://github.com/cocos/cocos-engine)** | MIT | Open-source game engine runtime powering offline-playable mini-game templates |
 | **[Model Context Protocol (MCP) SDK](https://github.com/modelcontextprotocol/typescript-sdk)** & **[Vercel Skills CLI](https://github.com/vercel-labs/skills)** | MIT / Apache-2.0 | Standard protocol for connecting 22 local AI agents and lightweight Skill distribution |
@@ -474,32 +480,32 @@ We also thank the broader open-source ecosystem powering our stack: **Puppeteer 
 Special thanks to the creators whose publicly shared AI browser games are featured as inspiration links in Game Studio (click any tile to visit the creator's original post):
 
 <p>
-  <a href="https://x.com/felixrieseberg/status/2119925633564463609" title="Saltline by @felixrieseberg"><img src="studio/src/motion/game/community/saltline.jpg" width="56" height="56" alt="Saltline (@felixrieseberg)" /></a>
-  <a href="https://x.com/Saccc_c/status/2109962425512734739" title="The Little Prince: Star Journey by @Saccc_c"><img src="studio/src/motion/game/community/little-prince.jpg" width="56" height="56" alt="The Little Prince: Star Journey (@Saccc_c)" /></a>
-  <a href="https://x.com/Rubzem/status/2104253584737230926" title="Sky Reach by @jonesiller"><img src="studio/src/motion/game/community/sky-reach.jpg" width="56" height="56" alt="Sky Reach (@jonesiller)" /></a>
-  <a href="https://x.com/edwinarbus/status/2102463453176979794" title="Antikythera Dive by @edwinarbus"><img src="studio/src/motion/game/community/shipwreck.jpg" width="56" height="56" alt="Antikythera Dive (@edwinarbus)" /></a>
-  <a href="https://x.com/bridgemindai/status/2102451997395866021" title="Turbo Kart Rally by @bridgemindai"><img src="studio/src/motion/game/community/turbo-kart.jpg" width="56" height="56" alt="Turbo Kart Rally (@bridgemindai)" /></a>
-  <a href="https://x.com/BubuStd/status/2102991290568954264" title="Voxel Musou by @BubuStd"><img src="studio/src/motion/game/community/voxel-musou.jpg" width="56" height="56" alt="Voxel Musou (@BubuStd)" /></a>
-  <a href="https://x.com/ebbyamir/status/2120284261089673376" title="Starry Nightrider by @ebbyamir"><img src="studio/src/motion/game/community/starry-nightrider.jpg" width="56" height="56" alt="Starry Nightrider (@ebbyamir)" /></a>
-  <a href="https://x.com/ViktorKav/status/2122647483281015155" title="Uno com Escada by @ViktorKav"><img src="studio/src/motion/game/community/uno-com-escada.jpg" width="56" height="56" alt="Uno com Escada (@ViktorKav)" /></a>
-  <a href="https://x.com/kevin_t_ngo/status/2119868968307695818" title="What the Water Keeps by @kevin_t_ngo"><img src="studio/src/motion/game/community/what-the-water-keeps.jpg" width="56" height="56" alt="What the Water Keeps (@kevin_t_ngo)" /></a>
-  <a href="https://x.com/kevin_t_ngo/status/2120238844754923874" title="Evensong by @kevin_t_ngo"><img src="studio/src/motion/game/community/evensong.jpg" width="56" height="56" alt="Evensong (@kevin_t_ngo)" /></a>
-  <a href="https://x.com/mattshumer_/status/2119877065701036047" title="Mirror Earth by @mattshumer_"><img src="studio/src/motion/game/community/mirror-earth.jpg" width="56" height="56" alt="Mirror Earth (@mattshumer_)" /></a>
-  <a href="https://x.com/photonstorm/status/2120330010112434313" title="Tennis (Go Wild) by @photonstorm"><img src="studio/src/motion/game/community/tennis-go-wild.jpg" width="56" height="56" alt="Tennis (Go Wild) (@photonstorm)" /></a>
-  <a href="https://x.com/op7418/status/2120694045299327187" title="Mist-Locked Mountain Gate by @op7418"><img src="studio/src/motion/game/community/mist-locked-mountain-gate.jpg" width="56" height="56" alt="Mist-Locked Mountain Gate (@op7418)" /></a>
-  <a href="https://x.com/__morse/status/2122013410309153042" title="omw: Castle Valley by @__morse"><img src="studio/src/motion/game/community/omw-castle-valley.jpg" width="56" height="56" alt="omw: Castle Valley (@__morse)" /></a>
-  <a href="https://x.com/loktar00/status/2120192761542615271" title="LANTERNFALL by @loktar00"><img src="studio/src/motion/game/community/lanternfall.jpg" width="56" height="56" alt="LANTERNFALL (@loktar00)" /></a>
-  <a href="https://x.com/Andrew_Blumson/status/2120599812512833557" title="MAAD MAXXING by @Andrew_Blumson"><img src="studio/src/motion/game/community/maad-maxxing.jpg" width="56" height="56" alt="MAAD MAXXING (@Andrew_Blumson)" /></a>
-  <a href="https://x.com/kevin_t_ngo/status/2119900487688622171" title="Gilt &amp; Gutter by @kevin_t_ngo"><img src="studio/src/motion/game/community/gilt-and-gutter.jpg" width="56" height="56" alt="Gilt &amp; Gutter (@kevin_t_ngo)" /></a>
-  <a href="https://x.com/xikhar/status/2122682962647122403" title="Papertrails by @xikhar"><img src="studio/src/motion/game/community/papertrails.jpg" width="56" height="56" alt="Papertrails (@xikhar)" /></a>
-  <a href="https://x.com/AravSrinivas/status/2122338465648103676" title="VICE '86 by @AravSrinivas"><img src="studio/src/motion/game/community/vice-86.jpg" width="56" height="56" alt="VICE '86 (@AravSrinivas)" /></a>
-  <a href="https://x.com/FuSheng_0306/status/2121237878097207583" title="Starfall by @FuSheng_0306"><img src="studio/src/motion/game/community/starfall-moba.jpg" width="56" height="56" alt="Starfall (@FuSheng_0306)" /></a>
-  <a href="https://x.com/aniketjart/status/2121793239175119279" title="Goku: Four-Star Road by @aniketjart"><img src="studio/src/motion/game/community/goku-four-star-road.jpg" width="56" height="56" alt="Goku: Four-Star Road (@aniketjart)" /></a>
-  <a href="https://x.com/noclipepe/status/2119728047754547326" title="Rug Racers by @noclipepe"><img src="studio/src/motion/game/community/rug-racers.jpg" width="56" height="56" alt="Rug Racers (@noclipepe)" /></a>
-  <a href="https://x.com/noclipepe/status/2119927838321328577" title="Dino Run: Locked In by @noclipepe"><img src="studio/src/motion/game/community/rambo-dino.jpg" width="56" height="56" alt="Dino Run: Locked In (@noclipepe)" /></a>
-  <a href="https://x.com/AravSrinivas/status/2122713692324384793" title="HADAL by @AravSrinivas"><img src="studio/src/motion/game/community/hadal.jpg" width="56" height="56" alt="HADAL (@AravSrinivas)" /></a>
-  <a href="https://x.com/emollick/status/2119876449494540554" title="I Would Have Gotten Away With It by @emollick"><img src="studio/src/motion/game/community/i-would-have-gotten-away.jpg" width="56" height="56" alt="I Would Have Gotten Away With It (@emollick)" /></a>
-  <a href="https://x.com/petergyang/status/2119901658394358005" title="Turbo Tails by @petergyang"><img src="studio/src/motion/game/community/turbo-tails.jpg" width="56" height="56" alt="Turbo Tails (@petergyang)" /></a>
+  <a href="https://x.com/felixrieseberg/status/2119925633564463609" title="Saltline by @felixrieseberg"><img src="studio/src/motion/game/community/saltline.webp" width="56" height="56" alt="Saltline (@felixrieseberg)" /></a>
+  <a href="https://x.com/Saccc_c/status/2109962425512734739" title="The Little Prince: Star Journey by @Saccc_c"><img src="studio/src/motion/game/community/little-prince.webp" width="56" height="56" alt="The Little Prince: Star Journey (@Saccc_c)" /></a>
+  <a href="https://x.com/Rubzem/status/2104253584737230926" title="Sky Reach by @jonesiller"><img src="studio/src/motion/game/community/sky-reach.webp" width="56" height="56" alt="Sky Reach (@jonesiller)" /></a>
+  <a href="https://x.com/edwinarbus/status/2102463453176979794" title="Antikythera Dive by @edwinarbus"><img src="studio/src/motion/game/community/shipwreck.webp" width="56" height="56" alt="Antikythera Dive (@edwinarbus)" /></a>
+  <a href="https://x.com/bridgemindai/status/2102451997395866021" title="Turbo Kart Rally by @bridgemindai"><img src="studio/src/motion/game/community/turbo-kart.webp" width="56" height="56" alt="Turbo Kart Rally (@bridgemindai)" /></a>
+  <a href="https://x.com/BubuStd/status/2102991290568954264" title="Voxel Musou by @BubuStd"><img src="studio/src/motion/game/community/voxel-musou.webp" width="56" height="56" alt="Voxel Musou (@BubuStd)" /></a>
+  <a href="https://x.com/ebbyamir/status/2120284261089673376" title="Starry Nightrider by @ebbyamir"><img src="studio/src/motion/game/community/starry-nightrider.webp" width="56" height="56" alt="Starry Nightrider (@ebbyamir)" /></a>
+  <a href="https://x.com/ViktorKav/status/2122647483281015155" title="Uno com Escada by @ViktorKav"><img src="studio/src/motion/game/community/uno-com-escada.webp" width="56" height="56" alt="Uno com Escada (@ViktorKav)" /></a>
+  <a href="https://x.com/kevin_t_ngo/status/2119868968307695818" title="What the Water Keeps by @kevin_t_ngo"><img src="studio/src/motion/game/community/what-the-water-keeps.webp" width="56" height="56" alt="What the Water Keeps (@kevin_t_ngo)" /></a>
+  <a href="https://x.com/kevin_t_ngo/status/2120238844754923874" title="Evensong by @kevin_t_ngo"><img src="studio/src/motion/game/community/evensong.webp" width="56" height="56" alt="Evensong (@kevin_t_ngo)" /></a>
+  <a href="https://x.com/mattshumer_/status/2119877065701036047" title="Mirror Earth by @mattshumer_"><img src="studio/src/motion/game/community/mirror-earth.webp" width="56" height="56" alt="Mirror Earth (@mattshumer_)" /></a>
+  <a href="https://x.com/photonstorm/status/2120330010112434313" title="Tennis (Go Wild) by @photonstorm"><img src="studio/src/motion/game/community/tennis-go-wild.webp" width="56" height="56" alt="Tennis (Go Wild) (@photonstorm)" /></a>
+  <a href="https://x.com/op7418/status/2120694045299327187" title="Mist-Locked Mountain Gate by @op7418"><img src="studio/src/motion/game/community/mist-locked-mountain-gate.webp" width="56" height="56" alt="Mist-Locked Mountain Gate (@op7418)" /></a>
+  <a href="https://x.com/__morse/status/2122013410309153042" title="omw: Castle Valley by @__morse"><img src="studio/src/motion/game/community/omw-castle-valley.webp" width="56" height="56" alt="omw: Castle Valley (@__morse)" /></a>
+  <a href="https://x.com/loktar00/status/2120192761542615271" title="LANTERNFALL by @loktar00"><img src="studio/src/motion/game/community/lanternfall.webp" width="56" height="56" alt="LANTERNFALL (@loktar00)" /></a>
+  <a href="https://x.com/Andrew_Blumson/status/2120599812512833557" title="MAAD MAXXING by @Andrew_Blumson"><img src="studio/src/motion/game/community/maad-maxxing.webp" width="56" height="56" alt="MAAD MAXXING (@Andrew_Blumson)" /></a>
+  <a href="https://x.com/kevin_t_ngo/status/2119900487688622171" title="Gilt &amp; Gutter by @kevin_t_ngo"><img src="studio/src/motion/game/community/gilt-and-gutter.webp" width="56" height="56" alt="Gilt &amp; Gutter (@kevin_t_ngo)" /></a>
+  <a href="https://x.com/xikhar/status/2122682962647122403" title="Papertrails by @xikhar"><img src="studio/src/motion/game/community/papertrails.webp" width="56" height="56" alt="Papertrails (@xikhar)" /></a>
+  <a href="https://x.com/AravSrinivas/status/2122338465648103676" title="VICE '86 by @AravSrinivas"><img src="studio/src/motion/game/community/vice-86.webp" width="56" height="56" alt="VICE '86 (@AravSrinivas)" /></a>
+  <a href="https://x.com/FuSheng_0306/status/2121237878097207583" title="Starfall by @FuSheng_0306"><img src="studio/src/motion/game/community/starfall-moba.webp" width="56" height="56" alt="Starfall (@FuSheng_0306)" /></a>
+  <a href="https://x.com/aniketjart/status/2121793239175119279" title="Goku: Four-Star Road by @aniketjart"><img src="studio/src/motion/game/community/goku-four-star-road.webp" width="56" height="56" alt="Goku: Four-Star Road (@aniketjart)" /></a>
+  <a href="https://x.com/noclipepe/status/2119728047754547326" title="Rug Racers by @noclipepe"><img src="studio/src/motion/game/community/rug-racers.webp" width="56" height="56" alt="Rug Racers (@noclipepe)" /></a>
+  <a href="https://x.com/noclipepe/status/2119927838321328577" title="Dino Run: Locked In by @noclipepe"><img src="studio/src/motion/game/community/rambo-dino.webp" width="56" height="56" alt="Dino Run: Locked In (@noclipepe)" /></a>
+  <a href="https://x.com/AravSrinivas/status/2122713692324384793" title="HADAL by @AravSrinivas"><img src="studio/src/motion/game/community/hadal.webp" width="56" height="56" alt="HADAL (@AravSrinivas)" /></a>
+  <a href="https://x.com/emollick/status/2119876449494540554" title="I Would Have Gotten Away With It by @emollick"><img src="studio/src/motion/game/community/i-would-have-gotten-away.webp" width="56" height="56" alt="I Would Have Gotten Away With It (@emollick)" /></a>
+  <a href="https://x.com/petergyang/status/2119901658394358005" title="Turbo Tails by @petergyang"><img src="studio/src/motion/game/community/turbo-tails.webp" width="56" height="56" alt="Turbo Tails (@petergyang)" /></a>
 </p>
 
 > **Notice:** Community games link directly to their creators' original pages and remain the sole property of their respective authors — no third-party source code is copied. If you are a creator and would like your work updated, credited differently, or removed, please [open an issue](https://github.com/nexu-io/opengame/issues) and we will address it promptly.

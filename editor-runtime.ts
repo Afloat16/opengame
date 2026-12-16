@@ -10,18 +10,20 @@ import { WorkspaceStore, Conflict } from './workspace.ts';
 import { isMain } from './shared/entry.ts';
 import { templateConfig } from './shared/template-config.ts';
 import { phase1McpCapabilities, supportsPhase1Tool } from './shared/phase1-tools.ts';
+import { RuntimeEnv, runtimeEnv } from './shared/runtime-env.ts';
+import { isProcessLockHeld, waitForProcessLockRelease } from './shared/process-lock.ts';
 
 export const sharedEditorEnabled =
   process.platform === 'darwin'
-  && process.env.MOTION_DESKTOP_APP !== '1'
-  && process.env.MOTION_SHARED_EDITOR !== '0';
+  && runtimeEnv.get('desktopApp') !== '1'
+  && runtimeEnv.get('sharedEditor') !== '0';
 const root = fileURLToPath(new URL('./', import.meta.url));
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 const runtimeFiles = ['package-lock.json', 'scripts/npm-runtime.mjs', 'scripts/runtime-assets.mjs', 'scripts/runtime-lock.json', 'scripts/verify-export.ts', ...readdirSync(root).filter(file => file.endsWith('.ts')),
   ...['shared', 'gateway'].flatMap(folder => readdirSync(path.join(root, folder)).filter(file => /\.(ts|mjs|pl|json)$/.test(file)).map(file => folder + '/' + file))].sort();
 export const editorBuild = createHash('sha256').update(runtimeFiles.map(file => file + '\n' + readFileSync(path.join(root, file))).join('\n')).update(JSON.stringify(templateConfig())).digest('hex');
 const service = 'opendesign-editor', protocol = 1;
-export type EditorRegistry = { service: string; protocol: number; version: string; build: string; instanceId: string; pid: number; dataDirectory: string; endpoint: string; token: string; mcp?: { protocol: number; tools: string[] } };
+export type EditorRegistry = { service: string; protocol: number; version: string; build: string; instanceId: string; pid: number; dataDirectory: string; endpoint: string; token: string; mcp?: { protocol: number; tools: string[]; webPublishApproval?: number } };
 export type Selection = { projectId?: string | null; sessionId?: string };
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -66,11 +68,17 @@ export async function editorRequest(registry: EditorRegistry, route: string, bod
   if (!response.ok) throw Object.assign(new Error(result.error || '编辑器请求失败'), { status: response.status, code: result.code });
   return result;
 }
-export async function ensureEditor(directory: string, mcpTool?: string): Promise<EditorRegistry> {
+export async function ensureEditor(
+  directory: string,
+  mcpTool?: string,
+  options: { retirementTimeoutMs?: number; updateLockWaitMs?: number; startDaemon?: (data: string, runtime: string) => Promise<void> } = {},
+): Promise<EditorRegistry> {
   const { data, runtime } = await editorDirectory(directory);
   const broker = process.env.CODEBUDDY_SANDBOX_BROKER_IPC_ADDRESS;
   const brokerId = brokerIdentity(broker);
   let retiring: string | undefined;
+  let retiringDeadline = 0;
+  let customStarted = false;
   let launcher: ReturnType<typeof spawn> | undefined;
   for (let attempt = 0; attempt < 600; attempt++) {
     const registry = await readEditor(data);
@@ -79,13 +87,46 @@ export async function ensureEditor(directory: string, mcpTool?: string): Promise
         const health = await editorRequest(registry, '/editor-api/health', undefined, 1200);
         if (health.service !== service || health.dataDirectory !== data || health.instanceId !== registry.instanceId) throw Object.assign(new Error('编辑器实例身份不匹配'), { terminal: true });
         const compatible = mcpTool ? supportsPhase1Tool(health, mcpTool) : health.version === version && health.build === editorBuild;
-        if (health.protocol !== protocol || !compatible) throw Object.assign(
-          new Error('Editor runtime incompatible. Reconnect the OpenMotion MCP connection to the installed runtime and compare the expected and actual versions/builds. Stop an older editor only after confirming it is idle; do not bypass MCP or switch workspaces to continue.'),
-          { terminal: true, code: 'EDITOR_RUNTIME_INCOMPATIBLE', details: {
-            dataDirectory: data, expected: { protocol, version, build: editorBuild },
-            actual: { protocol: health.protocol, version: health.version, build: health.build },
-          } },
-        );
+        if (health.protocol !== protocol || !compatible) {
+          // Safely retire an idle same-protocol daemon when upgrading Kernel v2 tools or when
+          // launching/reopening Studio (mcpTool === undefined) after a source update changed the
+          // local build hash or version. The daemon itself rejects /editor-api/shutdown with HTTP 409
+          // whenever any export, generation job, Super Agent turn, or tool call is active, so active
+          // work is never interrupted.
+          if (health.protocol === protocol && (!mcpTool || mcpTool.startsWith('opendesign_'))) {
+            if (retiring === registry.instanceId) {
+              if (Date.now() < retiringDeadline) {
+                await pause(100);
+                continue;
+              }
+            } else {
+              try {
+                await editorRequest(registry, '/editor-api/shutdown', {}, 5_000);
+                retiring = registry.instanceId;
+                retiringDeadline = Date.now() + (options.retirementTimeoutMs ?? 10_000);
+                await pause(100);
+                continue;
+              } catch (shutdownError) {
+                if ((shutdownError as { status?: number }).status === 409) {
+                  throw Object.assign(
+                    new Error('An older local editor backend is still running active work (such as an export or generation job). Wait for it to finish and retry; active work was not interrupted.'),
+                    { terminal: true, code: 'EDITOR_RUNTIME_INCOMPATIBLE', details: {
+                      dataDirectory: data, expected: { protocol, version, build: editorBuild },
+                      actual: { protocol: health.protocol, version: health.version, build: health.build },
+                    } },
+                  );
+                }
+              }
+            }
+          }
+          throw Object.assign(
+            new Error('Editor runtime incompatible. Reconnect the OpenDesign MCP connection to the installed runtime and compare the expected and actual versions/builds. Stop an older editor only after confirming it is idle; do not bypass MCP or switch workspaces to continue.'),
+            { terminal: true, code: 'EDITOR_RUNTIME_INCOMPATIBLE', details: {
+              dataDirectory: data, expected: { protocol, version, build: editorBuild },
+              actual: { protocol: health.protocol, version: health.version, build: health.build },
+            } },
+          );
+        }
         if (broker && health.brokerId && health.brokerId !== brokerId) {
           if (retiring !== registry.instanceId) {
             if (!await brokerReachable(broker)) throw Object.assign(new Error('Current WorkBuddy broker is unavailable'), { terminal: true });
@@ -98,7 +139,25 @@ export async function ensureEditor(directory: string, mcpTool?: string): Promise
         return { ...registry, version: health.version, build: health.build, mcp: health.mcp };
       } catch (error) { if ((error as any).terminal || (error as any).status) throw error; }
     }
-    if (!launcher || launcher.exitCode !== null || launcher.signalCode !== null) {
+    if (options.startDaemon) {
+      if (!customStarted) {
+        customStarted = true;
+        await options.startDaemon(data, runtime);
+      }
+    } else if (!launcher || launcher.exitCode !== null || launcher.signalCode !== null) {
+      const updateLockPath = path.join(data, '.source-update.lock');
+      if (await isProcessLockHeld(updateLockPath).catch(() => false)) {
+        const released = await waitForProcessLockRelease(updateLockPath, {
+          maxWaitMs: options.updateLockWaitMs ?? 240_000,
+        }).catch(() => false);
+        if (!released) {
+          throw Object.assign(
+            new Error('A local source update is currently updating dependencies or rebuilding Studio; wait for it to finish and retry.'),
+            { terminal: true, code: 'SOURCE_UPDATE_IN_PROGRESS', retrySafe: true },
+          );
+        }
+        continue;
+      }
       // Refuse a pre-runtime server for this workspace instead of starting a second editor.
       try {
         const old = JSON.parse(await readFile(path.join(data, 'preview.json'), 'utf8'));
@@ -109,7 +168,7 @@ export async function ensureEditor(directory: string, mcpTool?: string): Promise
       } catch (error) { if ((error as any).terminal) throw error; if (!(error instanceof SyntaxError) && (error as any).code !== 'ENOENT') throw error; }
       const log = await open(path.join(runtime, 'editor.log'), 'a', 0o600);
       try {
-        launcher = spawn('/usr/bin/perl', [path.join(root, 'shared/editor-launch.pl'), data, process.execPath, path.join(root, 'shared/editor-daemon.ts')], { detached: true, stdio: ['ignore', log.fd, log.fd], env: { ...process.env, MOTION_DATA_DIR: data } });
+        launcher = spawn('/usr/bin/perl', [path.join(root, 'shared/editor-launch.pl'), data, process.execPath, path.join(root, 'shared/editor-daemon.ts')], { detached: true, stdio: ['ignore', log.fd, log.fd], env: { ...process.env, ...RuntimeEnv.childEnv({ dataDir: data }) } });
         await new Promise<void>((resolve, reject) => { launcher!.once('spawn', resolve); launcher!.once('error', () => reject(new Error('macOS 系统 Perl 启动器不可用，请检查系统 /usr/bin/perl'))); });
         launcher.unref();
       } finally { await log.close(); }
@@ -130,7 +189,7 @@ export async function editorHeaders(store: WorkspaceStore, origin: string): Prom
 
 export async function serveEditor(directory: string) {
   const { data, runtime } = await editorDirectory(directory);
-  const held = fstatSync(Number(process.env.OPENMOTION_EDITOR_LOCK_FD)), lock = statSync(path.join(runtime, 'runtime.lock'));
+  const held = fstatSync(runtimeEnv.number('editorLockFd', Number.NaN)), lock = statSync(path.join(runtime, 'runtime.lock'));
   if (held.dev !== lock.dev || held.ino !== lock.ino) throw new Error('请通过共享编辑器启动器运行后台');
   const store = new WorkspaceStore(data), token = randomBytes(32).toString('hex'), instanceId = randomUUID();
   // All production macOS writers enter this authority; stale private workspace locks died with the old owner.
@@ -148,7 +207,7 @@ export async function serveEditor(directory: string) {
   const broker = process.env.CODEBUDDY_SANDBOX_BROKER_IPC_ADDRESS;
   const brokerId = brokerIdentity(broker);
   const identity = () => ({ brokerId, service, protocol, version, build: editorBuild, instanceId, pid: process.pid, dataDirectory: data, mcp: phase1McpCapabilities });
-  let active = 0, stopping = false, queue = Promise.resolve();
+  let active = 0, stopping = false, queue = Promise.resolve(), lastEditorActivityAt = 0;
   const portFile = path.join(runtime, 'editor-port');
   let preferredPort = 0;
   try {
@@ -157,6 +216,13 @@ export async function serveEditor(directory: string) {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  const hasActiveEditorWork = async () => {
+    if (active || running.activeToolCalls) return true;
+    const job = await store.job();
+    if (job && ['pending', 'running', 'cancelling'].includes(job.state)) return true;
+    const { gatewayFor } = await import('./gateway/service.ts');
+    return (await gatewayFor(store).listJobs()).some(item => ['queued', 'running'].includes(item.state));
+  };
   const running = await startServer(store, preferredPort, { fallbackIfPortBusy: true, editor: false, editorToken: token, privateHandler: async (req, res) => {
     if (!req.url?.startsWith('/editor-api/')) return false;
     const json = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(value)); };
@@ -164,14 +230,15 @@ export async function serveEditor(directory: string) {
       const host = new URL(`http://${req.headers.host || ''}`);
       if (!['localhost', '127.0.0.1'].includes(host.hostname) || host.port !== String(running.server.address() && (running.server.address() as any).port) || req.headers.origin) { json(403, { error: '仅允许本机私有调用' }); return true; }
       if (req.headers.authorization !== `Bearer ${token}`) { json(401, { error: '需要编辑器凭据' }); return true; }
-      if (req.method === 'GET' && req.url === '/editor-api/health') { json(200, identity()); return true; }
+      if (req.method === 'GET' && req.url === '/editor-api/health') {
+        const lastActivityAt = Math.max(lastEditorActivityAt, running.lastActivityAt ?? 0) || undefined;
+        json(200, { ...identity(), activeWork: await hasActiveEditorWork(), ...(lastActivityAt ? { lastActivityAt } : {}) });
+        return true;
+      }
       if (req.method === 'POST' && (req.url === '/editor-api/shutdown' || req.url === '/editor-api/retire-broker')) {
         if (stopping) { json(200, { stopping: true }); return true; }
         if (req.url === '/editor-api/retire-broker' && (!broker || await brokerReachable(broker))) { json(409, { error: 'Editor belongs to another active WorkBuddy session' }); return true; }
-        const job = await store.job();
-        const { gatewayFor } = await import('./gateway/service.ts');
-        const busy = (await gatewayFor(store).listJobs()).some(item => ['queued', 'running'].includes(item.state));
-        if (active || running.activeToolCalls || busy || job && ['pending', 'running', 'cancelling'].includes(job.state)) { json(409, { error: 'Editor has active work' }); return true; }
+        if (await hasActiveEditorWork()) { json(409, { error: 'Editor has active work' }); return true; }
         json(200, { stopping: true }); setImmediate(() => { void stop(); }); return true;
       }
       if (stopping) { json(503, { error: 'Editor is stopping' }); return true; }
@@ -183,11 +250,15 @@ export async function serveEditor(directory: string) {
       if (req.url === '/editor-api/preview') {
         if (body.projectId !== undefined && typeof body.projectId !== 'string') throw new Error('工程编号无效');
         if (body.editor !== undefined && typeof body.editor !== 'boolean') throw new Error('编辑器开关无效');
-        if (body.editor !== false) await running.ensureStudio(body.projectId);
+        if (body.editor !== false) {
+          lastEditorActivityAt = Date.now();
+          await running.ensureStudio(body.projectId);
+        }
         if (body.editor !== false && body.projectId !== undefined && body.projectId !== store.projectId) await running.openProject(body.projectId);
         json(200, await running.info()); return true;
       }
       active++;
+      lastEditorActivityAt = Date.now();
       const work = queue.catch(() => {}).then(async () => {
         body.name = legacyToolName(body.name);
         const tool = tools.find(item => item.name === publicToolName(body.name));
@@ -214,7 +285,7 @@ export async function serveEditor(directory: string) {
         return { result, selection };
       });
       queue = work.then(() => {}, () => {});
-      try { json(200, await work); } finally { active--; }
+      try { json(200, await work); } finally { active--; lastEditorActivityAt = Date.now(); }
     } catch (error) { json(error instanceof Conflict ? 409 : 400, { error: (error as Error).message, code: error instanceof Conflict ? 'REVISION_CONFLICT' : 'EDITOR_ERROR' }); }
     return true;
   } });

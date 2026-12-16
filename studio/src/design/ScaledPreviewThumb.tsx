@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import './design.css';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Skeleton } from '../components/ui/Skeleton';
 import { CoverPlaceholder } from '../components/ui/CoverPlaceholder';
 import { findScrollContainer, observeScrollActivity } from '../utils/scrollActivity';
@@ -165,7 +166,7 @@ function updateThumbSlotHover(id: string, hovered: boolean): void {
 }
 
 function withThumbParam(src: string): string {
-  if (!src.startsWith('/motion-api/design/')) return src;
+  if (!src.startsWith('/motion-api/design/') || /[?&]thumb=1(?:&|$)/.test(src)) return src;
   return src.includes('?') ? `${src}&thumb=1` : `${src}?thumb=1`;
 }
 
@@ -182,12 +183,25 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
   badge,
   brandedFallback = false,
   active = true,
+  playOnHover = true,
+  viewport,
+  crop,
+  className = 'om-design-card-thumb',
+  overlay,
 }: {
   src: string;
   title: string;
   badge?: string;
   brandedFallback?: boolean;
   active?: boolean;
+  playOnHover?: boolean;
+  /** The page's own size, when it is not the default card page. */
+  viewport?: { width: number; height: number };
+  /** The part of the page the thumbnail shows, in page pixels, scaled to the thumbnail's width. */
+  crop?: { x: number; y: number; width: number };
+  className?: string;
+  /** Drawn over the page once it has loaded. */
+  overlay?: ReactNode;
 }) {
   const instanceId = useId();
   const hostRef = useRef<HTMLDivElement>(null);
@@ -201,6 +215,14 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
   const [slotGranted, setSlotGranted] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [scale, setScale] = useState(0.32);
+  // Bumped when effects re-attach to an already disposed iframe (for example after
+  // an `<Activity mode="hidden">` freeze), so React remounts a live frame instead
+  // of reusing the preserved element whose animation frames and GL contexts stopped.
+  const [iframeEpoch, setIframeEpoch] = useState(0);
+  const disposedRef = useRef(false);
+  const pageWidth = viewport?.width ?? VIRTUAL_WIDTH;
+  const pageHeight = viewport?.height ?? VIRTUAL_HEIGHT;
+  const shownWidth = crop?.width ?? pageWidth;
 
   const waitForReady = brandedFallback && src?.startsWith('/motion-api/design/catalog/templates/');
   const thumbSrc = useMemo(
@@ -209,6 +231,8 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
   );
 
   useEffect(() => subscribePageVisibility(setPageVisible), []);
+  // Another page loads in the same frame: it is not shown until it has loaded.
+  useEffect(() => { setLoaded(false); }, [thumbSrc]);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -216,7 +240,7 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
     const updateScale = () => {
       const width = el.getBoundingClientRect().width;
       if (width > 0) {
-        const nextScale = width / VIRTUAL_WIDTH;
+        const nextScale = width / shownWidth;
         setScale(prev => (Math.abs(prev - nextScale) > 0.002 ? nextScale : prev));
       }
     };
@@ -272,7 +296,7 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
       io.disconnect();
       ro?.disconnect();
     };
-  }, [active, pageVisible, instanceId]);
+  }, [active, pageVisible, instanceId, shownWidth]);
 
   const wantMount = Boolean(active && pageVisible && visible && thumbSrc);
 
@@ -304,10 +328,24 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
   const shouldMount = wantMount && slotGranted;
 
   useEffect(() => {
-    if (!shouldMount) return;
+    if (!shouldMount) {
+      disposedRef.current = false;
+      return;
+    }
+    if (disposedRef.current) {
+      // Effects re-attached while the preserved <iframe> is still disposed: remount
+      // a fresh frame so the thumbnail resumes instead of staying blank.
+      disposedRef.current = false;
+      setLoaded(false);
+      setIframeEpoch(epoch => epoch + 1);
+      return;
+    }
     const iframe = iframeRef.current;
-    return () => disposeIframeResources(iframe);
-  }, [shouldMount, thumbSrc]);
+    return () => {
+      disposedRef.current = true;
+      disposeIframeResources(iframe);
+    };
+  }, [shouldMount, thumbSrc, iframeEpoch]);
 
   useEffect(() => {
     if (!shouldMount || !waitForReady) return;
@@ -332,13 +370,13 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
     }
     updateThumbSlotHover(instanceId, play);
     try {
-      iframeRef.current?.contentWindow?.postMessage({ type: 'om:thumb-play', play }, '*');
+      iframeRef.current?.contentWindow?.postMessage({ type: 'om:thumb-play', play: play && playOnHover }, '*');
     } catch { /* ignore */ }
   };
 
   const handleIframeLoad = () => {
     if (!waitForReady) setLoaded(true);
-    if (hoveredRef.current) {
+    if (hoveredRef.current && playOnHover) {
       try {
         iframeRef.current?.contentWindow?.postMessage({ type: 'om:thumb-play', play: true }, '*');
       } catch { /* ignore */ }
@@ -348,29 +386,33 @@ export const ScaledPreviewThumb = memo(function ScaledPreviewThumb({
   return (
     <div
       ref={hostRef}
-      className="om-design-card-thumb"
+      className={className}
       data-loaded={loaded}
       onMouseEnter={() => setPlaying(true)}
       onMouseLeave={() => setPlaying(false)}
     >
       {!loaded && (brandedFallback ? <CoverPlaceholder fill /> : <Skeleton className="om-design-thumb-skeleton" />)}
       {shouldMount && (
-        <iframe
-          ref={iframeRef}
-          title={title}
-          src={thumbSrc}
-          loading="lazy"
-          sandbox="allow-scripts"
-          tabIndex={-1}
-          onLoad={handleIframeLoad}
-          style={{
-            width: VIRTUAL_WIDTH,
-            height: VIRTUAL_HEIGHT,
-            transform: `scale(${scale})`,
-            opacity: loaded ? 1 : 0,
-          }}
-        />
+        <div className="om-design-thumb-art">
+          <iframe
+            key={iframeEpoch}
+            ref={iframeRef}
+            title={title}
+            src={thumbSrc}
+            loading="lazy"
+            sandbox="allow-scripts"
+            tabIndex={-1}
+            onLoad={handleIframeLoad}
+            style={{
+              width: pageWidth,
+              height: pageHeight,
+              transform: crop ? `scale(${scale}) translate(${-crop.x}px, ${-crop.y}px)` : `scale(${scale})`,
+              opacity: loaded ? 1 : 0,
+            }}
+          />
+        </div>
       )}
+      {loaded && overlay}
       {badge && <span className="om-design-thumb-badge">{badge}</span>}
     </div>
   );

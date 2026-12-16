@@ -109,6 +109,17 @@ describe('Super Agent SSOT modelParams', () => {
     expect(resolveEffectiveMediaModel(models, routes, 'audio', kokoroTts.id)?.id).toBe(kokoroTts.id);
   });
 
+  it('sends the executable catalog ID when a template supplies a provider model ID', () => {
+    const selectedModelId = sunoMusic.modelId;
+    const effectiveModel = resolveEffectiveMediaModel(
+      [kokoroTts, sunoMusic], { audio: kokoroTts.id }, 'audio', selectedModelId,
+    );
+    expect(effectiveModel?.id).toBe(sunoMusic.id);
+    expect(buildMediaHiddenDirective({
+      modality: 'audio', effectiveModel, selectedModelId, wireParameters: {},
+    })).toContain(`model="${sunoMusic.id}"`);
+  });
+
   it('splits primary and advanced SSOT tiers and respects first-frame lock and always-on audio', () => {
     const imageSchema = resolveSuperAgentModelSchema(nanoBanana, 'image');
     expect(imageSchema.primaryFields.map(f => f.key)).toEqual(['aspect_ratio', 'resolution']);
@@ -189,12 +200,15 @@ describe('Super Agent SSOT modelParams', () => {
 
   it('migrates compatible SSOT parameters across models and drops incompatible values', () => {
     // Seedance (`ratio`) -> Wan 2.2 (`aspect_ratio`) via standardKey='aspectRatio' + shared `seed`
+    const transfers: Record<string, string> = {};
     const migratedVideo = migrateModelParameters(
       seedance,
       wan22,
       { ratio: '16:9', resolution: '1080p', bitrate_mode: 'high', seed: 42 },
-      'video',
+      'video', false, undefined,
+      (from, to) => { transfers[from] = to; },
     );
+    expect(transfers).toEqual({ ratio: 'aspect_ratio', seed: 'seed' });
     expect(migratedVideo).toEqual({
       aspect_ratio: '16:9',
       seed: 42,
@@ -244,7 +258,7 @@ describe('Super Agent SSOT modelParams', () => {
       wireParameters: submitted.wireParameters,
       sceneNote: 'audioType=Voiceover',
     });
-    expect(providerDirective).toContain('openmotion_assets_use');
+    expect(providerDirective).toContain('opendesign_capability_run');
     expect(providerDirective).toContain('mode="text-to-speech"');
     expect(providerDirective).toContain('"voice":"af_bella"');
     expect(providerDirective).toContain('"speed":1.2');
@@ -340,8 +354,8 @@ describe('Super Agent SSOT modelParams', () => {
       ],
     });
     expect(directiveWithRefs).toContain('references=[{"assetId":"asset-1","versionId":"ver-1"}]');
-    expect(directiveWithRefs).toContain('openmotion_present_artifact(kind="asset", assetId=..., versionId=...)');
-    expect(directiveWithRefs).toContain('keep calling openmotion_assets_use(action="status", jobId=...) sequentially');
+    expect(directiveWithRefs).toContain('opendesign_present(target="artifact", assetId=..., versionId=...)');
+    expect(directiveWithRefs).toContain('keep calling opendesign_job_read(action="status", jobId=...) sequentially');
 
     const ttsDirective = buildMediaHiddenDirective({
       modality: 'audio',
@@ -351,7 +365,7 @@ describe('Super Agent SSOT modelParams', () => {
       sceneNote: 'audioType=Voiceover',
     });
     expect(ttsDirective).toContain('exact spoken narration words as prompt');
-    expect(ttsDirective).toContain('openmotion_present_artifact(kind="asset", assetId=..., versionId=...)');
+    expect(ttsDirective).toContain('opendesign_present(target="artifact", assetId=..., versionId=...)');
     expect(ttsDirective).toContain('NEVER call schedule');
 
     // Ready account image models rank ahead of ready codex:image-generation when routes.image is unset.
@@ -447,5 +461,86 @@ describe('Super Agent SSOT modelParams', () => {
         bothReady,
       )?.id,
     ).toBe(accountGpt2.id);
+
+    // Go account with live entitled video model (magi-2) resolves it for video while skipping un-entitled image models.
+    const accountMagi2: Model = {
+      id: 'account:magi-2',
+      provider: 'account',
+      modelId: 'magi-2',
+      label: 'Magi-2',
+      modality: 'video',
+      mode: 'text-to-video',
+      source: 'live',
+      maxInputImages: 1,
+    };
+    const falVideo: Model = {
+      id: 'fal:kling-v2',
+      provider: 'fal',
+      modelId: 'kling-v2',
+      label: 'Kling v2',
+      modality: 'video',
+      mode: 'text-to-video',
+      source: 'builtin',
+    };
+    const goProviders = [
+      { id: 'codex', label: 'Codex', enabled: true, configured: true, available: true, credentialSource: 'none' as const, verification: 'unverified' as const },
+      { id: 'fal', label: 'fal.ai', enabled: true, configured: true, available: true, credentialSource: 'stored' as const, verification: 'verified' as const },
+      { id: 'account', label: 'OpenDesign', enabled: true, configured: true, available: true, credentialSource: 'account' as const, verification: 'unverified' as const, plan: 'go', mediaEntitlement: 'not-included' as const, entitledModelIds: ['account:magi-2'] },
+    ];
+    expect(
+      resolveEffectiveMediaModel([falVideo, accountMagi2], {}, 'video', 'auto', undefined, goProviders)?.id,
+    ).toBe(accountMagi2.id);
+    expect(
+      resolveEffectiveMediaModel([codexImage, accountFlare], {}, 'image', 'auto', undefined, goProviders)?.id,
+    ).toBe(codexImage.id);
+  });
+
+  it('converts music duration <-> music_length_ms across providers and warns when edit scene lacks attached references (OPEND-7004)', () => {
+    const accountMusic: Model = {
+      id: 'account:elevenlabs-music-v2',
+      provider: 'account',
+      modelId: 'elevenlabs-music-v2',
+      label: 'ElevenLabs Music',
+      modality: 'audio',
+      mode: 'text-to-audio',
+      source: 'builtin',
+    };
+    const cloudMusic: Model = {
+      id: 'opendesign:elevenlabs-music-v2',
+      provider: 'opendesign',
+      modelId: 'elevenlabs-music-v2',
+      label: 'ElevenLabs Music',
+      modality: 'audio',
+      mode: 'text-to-audio',
+      source: 'builtin',
+    };
+    expect(migrateModelParameters(accountMusic, cloudMusic, { duration: 15 }, 'audio', false, 'music')).toEqual({
+      music_length_ms: 15_000,
+    });
+    expect(migrateModelParameters(cloudMusic, accountMusic, { music_length_ms: 20_000 }, 'audio', false, 'music')).toEqual({
+      duration: 20,
+    });
+    const cloudSubmitted = resolveSubmittedMediaParameters(cloudMusic, { music_length_ms: 15_000 }, 'audio', false, 'music');
+    expect(cloudSubmitted.entries.find(e => e.key === 'music_length_ms')?.displayValue).toBe('15s');
+
+    const editWithoutRef = buildMediaHiddenDirective({
+      modality: 'image',
+      effectiveModel: {
+        id: 'opendesign:seedream-5.0',
+        provider: 'opendesign',
+        modelId: 'seedream-5.0',
+        label: 'Seedream 5.0',
+        modality: 'image',
+        mode: 'text-to-image',
+        source: 'live',
+        supportsImageReference: true,
+        maxInputImages: 5,
+      },
+      selectedModelId: 'opendesign:seedream-5.0',
+      wireParameters: { size: '1K' },
+      hasInputImage: false,
+      sceneNote: 'scene="image-edit"',
+    });
+    expect(editWithoutRef).toContain('never guess reference_images paths');
   });
 });

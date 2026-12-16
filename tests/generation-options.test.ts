@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compatibleImageResolutions, generationOptions, modelDefaults, resolveGenerationParameters, usesInputImageRatio, validateGenerationOptions } from '../shared/generation-options.ts';
+import './transparent-background-fallback.cases.ts';
+import { assertOpenDesignMediaRequestParameters, compactModelParameterSummary, compatibleImageResolutions, generationOptions, modelDefaults, resolveGenerationParameters, usesInputImageRatio, validateGenerationOptions } from '../shared/generation-options.ts';
 import { builtinModels } from '../gateway/catalog.ts';
 import { fixture } from './fixtures.ts';
 import { gatewayFor } from '../gateway/service.ts';
@@ -20,6 +21,9 @@ import { imageFeatureCapable, imageFeatureSupported, type ImageFeatureId } from 
 import { modelCapabilities } from '../shared/model-capabilities.ts';
 import { openDesignImageReferenceCap, openDesignModels } from '../shared/opendesign-models.ts';
 import { OpenDesignAccount } from '../gateway/account.ts';
+import { buildOpenDesignMediaRequest, fetchOpenDesignMediaModels, parseOpenDesignMediaCatalog } from '../gateway/opendesign.ts';
+import { resolveOpenDesignUploadConstraints } from '../gateway/reference-upload.ts';
+import { compactModelForDiscovery } from '../gateway/media-use.ts';
 import type { AccountSummary } from '../shared/provider-directory.ts';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -414,7 +418,7 @@ test('account catalogue preserves capabilities and submits video duration and na
     );
     assert.deepEqual(submits.at(-1), { duration: 15, generate_audio: false, model: 'doubao-seedance-2-5-260628', prompt: 'Silent boulevard' });
 
-    // 3. wan-2.7 submits directly over HTTP without injecting generate_audio=false (bypassing vela-cli@0.1.10 entirely).
+    // 3. wan-2.7 submits directly over HTTP without injecting generate_audio=false (bypassing the account CLI entirely).
     await account.generate(
       { id: 'job-wan-3s', model: wan, modality: 'video', prompt: 'Ocean cliff', providerOrigin: 'fixture-session', parameters: { duration: 3 } } as GenerationJob,
       store.directory, new AbortController().signal, async () => {},
@@ -466,6 +470,9 @@ test('OpenDesign Cloud and account image models derive paired profiles, complete
             { aspect_ratio: '9:16', resolution: '2K' },
           ],
           default: { aspect_ratio: '1:1', resolution: '1K' },
+          legacyAliases: {
+            '1024x1024': { aspect_ratio: '1:1', resolution: '1K' },
+          },
         },
       },
       quality: { values: ['standard', 'high'], default: 'standard' },
@@ -637,7 +644,7 @@ test('account media model sync preserves capabilities in nativeOptions for gener
     assert.equal(wan.id, 'account:wan-2.7');
     assert.equal(wan.maxInputImages, 1);
     assert.deepEqual(generationOptions(wan)!.fields.map(f => f.key), ['ratio', 'duration']);
-    assert.equal(videos.find(m => m.modelId === 'multi-video')?.maxInputImages, 1);
+    assert.equal(videos.find(m => m.modelId === 'multi-video')?.maxInputImages, 2);
     assert.equal(videos.find(m => m.modelId === 'text-only-video')?.maxInputImages, undefined);
   } finally { account.close(); }
 }));
@@ -647,17 +654,17 @@ test('OpenDesign account and Cloud image models without profiles reject incomple
   const account = new OpenDesignAccount(store.directory, { run: async () => { calls++; throw new Error('unexpected connector call'); } });
   account.identity = async () => 'fixture-session';
   account.summary = async () => ({ state: 'signed-in' } as AccountSummary);
-  const seedream: Model = {
-    id: 'account:seedream-5.0-flash', provider: 'account', modelId: 'seedream-5.0-flash', label: 'Seedream 5.0 Flash', modality: 'image', mode: 'text-to-image', source: 'live',
-    nativeOptions: { sizes: { values: ['1K', '1.5K', '2K'], default: '2K' } },
+  const customImage: Model = {
+    id: 'account:custom-image', provider: 'account', modelId: 'custom-image', label: 'Custom Image', modality: 'image', mode: 'text-to-image', source: 'live',
+    nativeOptions: { sizes: { values: ['1K', '2K'], default: '2K' } },
   };
-  const seedreamCloud: Model = { ...seedream, id: 'opendesign:seedream-5.5', provider: 'opendesign', modelId: 'seedream-5.5' };
-  const job = { model: seedream, modality: 'image', prompt: 'Poster', providerOrigin: 'fixture-session', parameters: {} } as GenerationJob;
+  const customCloud: Model = { ...customImage, id: 'opendesign:custom-image', provider: 'opendesign', modelId: 'custom-image' };
+  const job = { model: customImage, modality: 'image', prompt: 'Poster', providerOrigin: 'fixture-session', parameters: {} } as GenerationJob;
   try {
-    assert.throws(() => resolveGenerationParameters(seedream, { resolution: '2K' }), /require both aspect_ratio and resolution together/);
-    assert.throws(() => resolveGenerationParameters(seedream, { aspect_ratio: '16:9' }), /require both aspect_ratio and resolution together/);
-    assert.throws(() => resolveGenerationParameters(seedream, { aspect_ratio: '16:9', resolution: '2K', size: '2K' }), /Cannot combine size with aspect_ratio or resolution/);
-    assert.throws(() => resolveGenerationParameters(seedreamCloud, { size: '2K', output: { aspect_ratio: '1:1', resolution: '2K' } }), /Cannot combine size with output/);
+    assert.throws(() => resolveGenerationParameters(customImage, { resolution: '2K' }), /require both aspect_ratio and resolution together/);
+    assert.throws(() => resolveGenerationParameters(customImage, { aspect_ratio: '16:9' }), /require both aspect_ratio and resolution together/);
+    assert.throws(() => resolveGenerationParameters(customImage, { aspect_ratio: '16:9', resolution: '2K', size: '2K' }), /Cannot combine size with aspect_ratio or resolution/);
+    assert.throws(() => resolveGenerationParameters(customCloud, { size: '2K', output: { aspect_ratio: '1:1', resolution: '2K' } }), /Cannot combine size with output/);
     await assert.rejects(account.generate({ ...job, parameters: { resolution: '2K' } }, store.directory, new AbortController().signal, async () => {}), /require both aspect_ratio and resolution together/);
     await assert.rejects(account.generate({ ...job, parameters: { aspect_ratio: '16:9' } }, store.directory, new AbortController().signal, async () => {}), /require both aspect_ratio and resolution together/);
     await assert.rejects(account.generate({ ...job, parameters: { size: '2K', aspect_ratio: '1:1', resolution: '2K' } }, store.directory, new AbortController().signal, async () => {}), /Cannot combine size/);
@@ -667,6 +674,7 @@ test('OpenDesign account and Cloud image models without profiles reject incomple
 
 test('videoModelLabel and videoModelBadge cover Magi-2, Seedance 2.5, Seedance 2.5 Flash, Wan 2.7 and BYOK passthrough', () => {
   assert.equal(videoModelLabel({ modelId: 'magi-2', label: 'magi-2' }), 'Magi-2');
+  assert.equal(videoModelLabel({ modelId: 'magi-2', label: 'Magi 2 Pro' }), 'Magi 2 Pro');
   assert.equal(videoModelLabel({ modelId: 'doubao-seedance-2-5-260628', label: 'doubao-seedance-2-5-260628' }), 'Seedance 2.5');
   assert.equal(videoModelLabel({ modelId: 'doubao-seedance-2-5-flash-261115', label: 'doubao-seedance-2-5-flash-261115' }), 'Seedance 2.5 Flash');
   assert.equal(videoModelLabel({ modelId: 'wan-2.7', label: 'wan-2.7' }), 'Wan 2.7');
@@ -751,7 +759,7 @@ test('existing OpenDesign image and video models keep exact feature eligibility 
   const imageMatrix: [string, Record<ImageFeatureId, boolean>][] = [
     ['gpt-image-2.6-sunburst', { 'remove-background': true, relight: true, 'image-blend': true }],
     ['gpt-image-2.6-flare', { 'remove-background': true, relight: true, 'image-blend': true }],
-    ['seedream-5.5', { 'remove-background': false, relight: true, 'image-blend': false }],
+    ['seedream-5.5', { 'remove-background': false, relight: true, 'image-blend': true }],
     ['seedream-5.0-flash', { 'remove-background': false, relight: true, 'image-blend': true }],
   ];
   const videoMatrix: [string, Record<VideoFeatureId, boolean>][] = [
@@ -907,8 +915,15 @@ test('modelReferenceLimit falls back to measured caps for OpenDesign Cloud model
     id: 'opendesign:seedream-5.5',
     modelId: 'seedream-5.5',
     supportsImageReference: true,
-    maxInputImages: 4,
-    nativeOptions: { edits: true, max_input_images: 4 },
+    maxInputImages: 10,
+    nativeOptions: { edits: true, max_input_images: 10 },
+  });
+  const seedream55Single = capImageModel({
+    id: 'opendesign:seedream-5.5',
+    modelId: 'seedream-5.5',
+    supportsImageReference: true,
+    maxInputImages: 1,
+    nativeOptions: { edits: true, max_input_images: 1 },
   });
   const unknownCloud = capImageModel({
     id: 'opendesign:future-single-ref',
@@ -921,7 +936,8 @@ test('modelReferenceLimit falls back to measured caps for OpenDesign Cloud model
   assert.equal(modelCapabilities(staleCachedSunburst).image.maxReferences, 16);
   assert.equal(modelCapabilities(explicitSingleSunburst).image.maxReferences, 1);
   assert.equal(modelCapabilities(freshFlash).image.maxReferences, 10);
-  assert.equal(modelCapabilities(seedream55).image.maxReferences, 1);
+  assert.equal(modelCapabilities(seedream55).image.maxReferences, 10);
+  assert.equal(modelCapabilities(seedream55Single).image.maxReferences, 1);
   assert.equal(modelCapabilities(unknownCloud).image.maxReferences, 1);
 });
 
@@ -938,7 +954,7 @@ test('cloudModels populates measured maxInputImages when OpenDesign Cloud omits 
   const byId = new Map(models.map(model => [model.modelId, model.maxInputImages]));
   assert.equal(byId.get('gpt-image-2.6-sunburst'), 16);
   assert.equal(byId.get('seedream-5.0-flash'), 10);
-  assert.equal(byId.get('seedream-5.5'), 1);
+  assert.equal(byId.get('seedream-5.5'), 10);
   assert.equal(byId.get('future-unknown-image'), 1);
 });
 
@@ -1074,6 +1090,10 @@ test('OpenDesign Cloud API doc alignment: BytePlus 10 voices, music duration->mu
 
   // OpenDesign Cloud music converts duration (seconds) to music_length_ms and rejects empty prompt locally.
   const music: Model = { id: 'opendesign:elevenlabs-music-v2', provider: 'opendesign', modelId: 'elevenlabs-music-v2', label: 'Eleven Music v2', modality: 'audio', mode: 'text-to-audio', source: 'live' };
+  assert.doesNotThrow(() => validateGenerationOptions(music, { duration: 15 }));
+  assert.throws(() => validateGenerationOptions(music, { duration: -1 }), /duration/);
+  assert.doesNotThrow(() => validateGenerationOptions(music, { music_length_ms: 4000 }));
+  assert.throws(() => validateGenerationOptions(music, { music_length_ms: 2000 }), /music_length_ms/);
   const musicBodies: Record<string, unknown>[] = [];
   const runMusic = (prompt: string, parameters: Record<string, unknown>) => providerAdapters.opendesign.generate(
     { id: fixtureJobId, model: music, modality: 'audio', prompt, parameters } as GenerationJob,
@@ -1147,7 +1167,7 @@ test('Magi-2 video compatibility: capabilities, always-on audio, first-frame fix
   assert.equal(defaultVideoAudioEnabled(futureAlwaysOn), true);
   assert.throws(() => validateGenerationOptions(futureAlwaysOn, { duration: 5, generate_audio: false }), /does not support generate_audio=false/);
 
-  // Account magi-2 submits directly via HTTP /videos/tasks (bypassing vela-cli@0.1.10) and never injects generate_audio=false.
+  // Account magi-2 submits directly via HTTP /videos/tasks (bypassing the account CLI) and never injects generate_audio=false.
   const submits: Record<string, unknown>[] = [];
   const account = new OpenDesignAccount(store.directory, {
     pollMs: 0,
@@ -1291,10 +1311,674 @@ test('OPEND-5839 forward-compat audio JSON Schema shapes and Magi-2 live-first v
   };
   assert.deepEqual(videoFeatureParameters('multi-shot', magiLiveLong), { duration: 10 });
 
-  // Video prompt-preset capabilities include and match live magi-2.
+  // Video prompt-preset capabilities dynamically match live magi-2 via modelRequires without hardcoded model lists.
   for (const id of ['camera-control', 'multi-shot', 'native-audio'] as const) {
     const cap = findCapability(id)!;
-    assert.ok(cap.executor.kind === 'prompt-preset' && cap.executor.models.includes('magi-2'), `${id} should list magi-2`);
+    assert.ok(cap.executor.kind === 'prompt-preset' && cap.executor.modelRequires === 'video-text-to-video', `${id} should use video-text-to-video requirement`);
     assert.equal(capabilitySupportsModel(cap, magiLiveShort), true);
+  }
+});
+
+test('OpenDesign image models validate legacy size against published sizes/legacyAliases and prune stale defaults', () => {
+  const gptImage2: Model = {
+    id: 'account:gpt-image-2',
+    provider: 'account',
+    modelId: 'gpt-image-2',
+    label: 'GPT Image 2',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'live',
+    nativeOptions: {
+      sizes: { values: ['1K', '2K'], default: '1K' },
+      profiles: {
+        generations: {
+          profiles: [
+            { aspect_ratio: '1:1', resolution: '1K' },
+            { aspect_ratio: '1:1', resolution: '2K' },
+            { aspect_ratio: '16:9', resolution: '2K' },
+          ],
+          default: { aspect_ratio: '16:9', resolution: '2K' },
+          legacyAliases: {
+            '1K': { aspect_ratio: '1:1', resolution: '1K' },
+            '2K': { aspect_ratio: '1:1', resolution: '2K' },
+          },
+        },
+      },
+    },
+  };
+  assert.doesNotThrow(() => {
+    const resolved = resolveGenerationParameters(gptImage2, { size: '1K' });
+    validateGenerationOptions(gptImage2, resolved);
+  });
+  assert.throws(() => resolveGenerationParameters(gptImage2, { size: '1024x1024' }), /Size 1024x1024 is not supported.*1K, 2K/);
+  assert.throws(() => resolveGenerationParameters(gptImage2, { size: '1k' }), /Size 1k is not supported.*1K, 2K/);
+  assert.throws(() => validateGenerationOptions(gptImage2, { size: '4K' }), /Size 4K is not supported/);
+  assert.throws(() => validateGenerationOptions(gptImage2, { size: '' }), /non-empty string/);
+  // Stale saved defaults on the model are silently pruned when the caller did not pass size.
+  assert.deepEqual(resolveGenerationParameters({ ...gptImage2, defaults: { size: '1024x1024' } }, {}), {});
+
+  const seedream5Pro: Model = {
+    id: 'account:seedream-5.0-pro',
+    provider: 'account',
+    modelId: 'seedream-5.0-pro',
+    label: 'Seedream 5.0 Pro',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'live',
+    nativeOptions: {
+      sizes: { values: ['1K', '2K'], default: '1K' },
+      profiles: {
+        generations: {
+          profiles: [
+            { aspect_ratio: '1:1', resolution: '2K' },
+            { aspect_ratio: '16:9', resolution: '2K' },
+          ],
+          default: { aspect_ratio: '1:1', resolution: '2K' },
+        },
+      },
+    },
+  };
+  assert.throws(() => resolveGenerationParameters(seedream5Pro, { size: '1K' }), /requires aspect_ratio and resolution instead of legacy size/);
+  assert.deepEqual(resolveGenerationParameters({ ...seedream5Pro, defaults: { size: '1K' } }, {}), {});
+
+  // Exact operation profile check: when `edits` omits a profile envelope (only `generations` exists), edit mode still allows valid `sizes`.
+  assert.doesNotThrow(() => resolveGenerationParameters(seedream5Pro, { size: '1K' }, true));
+
+  // Single-ratio profile with published `sizes` and no `legacyAliases` still rejects `size`, matching AMR.
+  const singleRatioNoAlias: Model = {
+    id: 'account:single-ratio-profiled',
+    provider: 'account',
+    modelId: 'single-ratio-profiled',
+    label: 'Single Ratio Profiled',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'live',
+    nativeOptions: {
+      sizes: { values: ['1K', '2K'], default: '1K' },
+      profiles: {
+        generations: {
+          profiles: [{ aspect_ratio: '1:1', resolution: '1K' }],
+          default: { aspect_ratio: '1:1', resolution: '1K' },
+        },
+      },
+    },
+  };
+  assert.throws(() => resolveGenerationParameters(singleRatioNoAlias, { size: '1K' }), /requires aspect_ratio and resolution instead of legacy size/);
+  // Even when published `sizes` is omitted, an operation profile envelope without `legacyAliases` still rejects `size` (matching AMR).
+  const profileOnlyNoSizes: Model = {
+    ...singleRatioNoAlias,
+    nativeOptions: {
+      profiles: {
+        generations: {
+          profiles: [{ aspect_ratio: '1:1', resolution: '1K' }, { aspect_ratio: '16:9', resolution: '2K' }],
+          default: { aspect_ratio: '1:1', resolution: '1K' },
+        },
+      },
+    },
+  };
+  assert.throws(() => resolveGenerationParameters(profileOnlyNoSizes, { size: '1024x1024' }), /requires aspect_ratio and resolution instead of legacy size/);
+  assert.throws(() => resolveGenerationParameters({ id: 'opendesign:seedream-5.5', provider: 'opendesign', modelId: 'seedream-5.5', label: 'Seedream 5.5', modality: 'image', mode: 'text-to-image', source: 'live' }, { size: 'bad' }), /Size bad is not supported/);
+});
+
+test('OpenDesign video models prune stale saved defaults and reject malformed duration/ratio/resolution locally', () => {
+  const magi: Model = {
+    id: 'opendesign:magi-2',
+    provider: 'opendesign',
+    modelId: 'magi-2',
+    label: 'Magi-2',
+    modality: 'video',
+    mode: 'text-to-video',
+    source: 'live',
+    defaults: { resolution: '720p', duration: 10, ratio: '3:2' },
+    nativeOptions: {
+      resolutions: { values: ['1080p'], default: '1080p' },
+      durations: { values: [4, 5], default: 4 },
+      ratios: { values: ['16:9', '9:16'], default: '16:9' },
+    },
+  };
+  assert.deepEqual(resolveGenerationParameters(magi, {}), {});
+  assert.throws(() => validateGenerationOptions(magi, resolveGenerationParameters(magi, { resolution: '720p' })), /Invalid Resolution/);
+
+  const bareVideo: Model = {
+    id: 'opendesign:custom-video',
+    provider: 'opendesign',
+    modelId: 'custom-video',
+    label: 'Custom Video',
+    modality: 'video',
+    mode: 'text-to-video',
+    source: 'live',
+  };
+  // Malformed saved defaults are pruned even when nativeOptions omits enums.
+  assert.deepEqual(resolveGenerationParameters({ ...bareVideo, defaults: { duration: 4.5, ratio: '  ', resolution: '' } }, {}), {});
+  assert.throws(() => assertOpenDesignMediaRequestParameters(bareVideo, { duration: 0 }, 'Ocean'), /duration must be a positive integer/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(bareVideo, { duration: 4.5 }, 'Ocean'), /duration must be a positive integer/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(bareVideo, { duration: -1 }, 'Ocean'), /duration must be a positive integer/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(bareVideo, { ratio: '   ' }, 'Ocean'), /ratio must be a non-empty string/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(bareVideo, { resolution: '' }, 'Ocean'), /resolution must be a non-empty string/);
+  assert.doesNotThrow(() => assertOpenDesignMediaRequestParameters(bareVideo, { duration: 5, ratio: '16:9', resolution: '1080p' }, 'Ocean'));
+});
+
+test('fixed-shape OpenDesign image models report non-contradictory unsupported errors before profile/pair checks', () => {
+  const flare: Model = {
+    id: 'account:gpt-image-2.6-flare', provider: 'account', modelId: 'gpt-image-2.6-flare', label: 'GPT Image 2.6 Flare',
+    modality: 'image', mode: 'text-to-image', source: 'live',
+    nativeOptions: { edits: true, max_input_images: 16, sizes: { values: [], default: null }, quality: { values: ['high', 'low', 'medium'], default: 'low' } },
+  };
+  const flash: Model = {
+    id: 'account:seedream-5.0-flash', provider: 'account', modelId: 'seedream-5.0-flash', label: 'Seedream 5.0 Flash',
+    modality: 'image', mode: 'text-to-image', source: 'live',
+    nativeOptions: { edits: true, max_input_images: 10, sizes: { values: ['1K', '1.5K', '2K'], default: '1K' } },
+  };
+  const seedream55Live: Model = {
+    id: 'account:seedream-5.5', provider: 'account', modelId: 'seedream-5.5', label: 'Seedream 5.5',
+    modality: 'image', mode: 'text-to-image', source: 'live',
+    nativeOptions: {
+      edits: true, max_input_images: 1, sizes: { values: ['1K', '2K'], default: '1K' },
+      profiles: {
+        generations: {
+          profiles: [{ aspect_ratio: '1:1', resolution: '1K' }, { aspect_ratio: '1:1', resolution: '2K' }],
+          default: { aspect_ratio: '1:1', resolution: '1K' },
+          legacyAliases: { '1K': { aspect_ratio: '1:1', resolution: '1K' }, '2K': { aspect_ratio: '1:1', resolution: '2K' } },
+        },
+      },
+    },
+  };
+
+  // Passing lone aspect_ratio or resolution must NOT ask to pair them; it must immediately say unsupported + list supported params.
+  assert.throws(() => resolveGenerationParameters(flare, { aspect_ratio: '1:1' }), /does not support aspect_ratio\. Supported parameters: quality \(low\|medium\|high\)/);
+  assert.throws(() => resolveGenerationParameters(flare, { resolution: '1K' }), /does not support resolution\. Supported parameters: quality/);
+  assert.throws(() => resolveGenerationParameters(flare, { size: '1K', aspect_ratio: '1:1' }), /does not support aspect_ratio, size/);
+  assert.throws(() => resolveGenerationParameters(flare, { ratio: '16:9' }), /does not support ratio/);
+
+  assert.throws(() => resolveGenerationParameters(flash, { aspect_ratio: '16:9' }), /does not support aspect_ratio\. Supported parameters: size \(1K\|1\.5K\|2K\)/);
+  assert.throws(() => resolveGenerationParameters(flash, { resolution: '2K' }), /does not support resolution\. Supported parameters: size \(1K\|1\.5K\|2K\)/);
+  assert.throws(() => resolveGenerationParameters(flash, { size: '2K', aspect_ratio: '16:9' }), /does not support aspect_ratio\. Supported parameters: size/);
+
+  // Seedream 5.5 with live single-ratio 1:1 profiles must NOT auto-fill resolution or claim only 16:9 is unavailable.
+  assert.throws(() => resolveGenerationParameters(seedream55Live, { aspect_ratio: '16:9' }), /does not support aspect_ratio\. Supported parameters: size \(1K\|2K\)/);
+  assert.throws(() => resolveGenerationParameters(seedream55Live, { aspect_ratio: '1:1' }), /does not support aspect_ratio\. Supported parameters: size \(1K\|2K\)/);
+  assert.throws(() => resolveGenerationParameters(seedream55Live, { resolution: '2K' }), /does not support resolution\. Supported parameters: size \(1K\|2K\)/);
+  assert.deepEqual(resolveGenerationParameters(seedream55Live, { size: '2K' }), { size: '2K' });
+});
+
+test('OpenDesign media parameter hygiene: sorted quality choices, strict output/legacyAliases, audio/video wrong-key guards, and actionable errors', () => {
+  const gptImage2: Model = {
+    id: 'account:gpt-image-2', provider: 'account', modelId: 'gpt-image-2', label: 'gpt-image-2',
+    modality: 'image', mode: 'text-to-image', source: 'live',
+    nativeOptions: {
+      quality: { values: ['high', 'low', 'medium'], default: 'low' },
+      profiles: {
+        generations: {
+          profiles: [
+            { aspect_ratio: '1:1', resolution: '1K' },
+            { aspect_ratio: '1:1', resolution: '2K' },
+            { aspect_ratio: '16:9', resolution: '2K' },
+          ],
+          default: { aspect_ratio: '16:9', resolution: '2K' },
+          legacyAliases: { '1K': { aspect_ratio: '1:1', resolution: '1K' }, '2K': { aspect_ratio: '1:1', resolution: '2K' } },
+        },
+      },
+    },
+  };
+  assert.deepEqual(generationOptions(gptImage2)!.fields.find(f => f.key === 'quality')!.choices!.map(c => c.value), ['low', 'medium', 'high']);
+  assert.throws(() => resolveGenerationParameters(gptImage2, { aspect_ratio: '16:9', resolution: '1K' }), /available: 2K/);
+  assert.throws(() => resolveGenerationParameters(gptImage2, { output: { aspect_ratio: '16:9', resolution: '2K', extra: true } }), /parameters\.output must be an object/);
+  assert.throws(() => resolveGenerationParameters(gptImage2, { size: '4K' }), /Size 4K is not supported for account:gpt-image-2/);
+  assert.deepEqual(resolveGenerationParameters(gptImage2, { size: '2K' }), { size: '2K' });
+
+  const sfx: Model = { id: 'account:elevenlabs-sound-v3', provider: 'account', modelId: 'elevenlabs-sound-v3', label: 'SFX', modality: 'audio', mode: 'text-to-audio', source: 'live' };
+  const music: Model = { id: 'account:elevenlabs-music-v2', provider: 'account', modelId: 'elevenlabs-music-v2', label: 'Music', modality: 'audio', mode: 'text-to-audio', source: 'live' };
+  const wan: Model = {
+    id: 'account:wan-2.7', provider: 'account', modelId: 'wan-2.7', label: 'Wan 2.7', modality: 'video', mode: 'text-to-video', source: 'live',
+    nativeOptions: { durations: { values: [5, 2, 15], default: 5 }, resolutions: { values: ['720p', '1080p'], default: '720p' }, ratios: { values: ['16:9', '9:16'], default: '16:9' } },
+  };
+
+  assert.throws(() => assertOpenDesignMediaRequestParameters(sfx, { duration: 2 }, 'laser'), /uses parameters\.duration_seconds.*not duration/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(sfx, { music_length_ms: 2000 }, 'laser'), /uses parameters\.duration_seconds.*not music_length_ms/);
+  assert.doesNotThrow(() => assertOpenDesignMediaRequestParameters(sfx, { duration_seconds: 2, voice: undefined }, 'laser'));
+
+  assert.throws(() => assertOpenDesignMediaRequestParameters(music, { duration_seconds: 15 }, 'synthwave'), /uses parameters\.duration.*not duration_seconds/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(music, { duration: 15, music_length_ms: 15000 }, 'synthwave'), /Cannot combine duration with music_length_ms/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(music, { music_length_ms: 0 }, 'synthwave'), /Invalid Music length: music_length_ms/);
+  assert.doesNotThrow(() => assertOpenDesignMediaRequestParameters(music, { duration: 15, images: undefined }, 'synthwave'));
+  // Per-request music_length_ms or duration cleanly overrides a saved default in the opposite unit.
+  assert.deepEqual(resolveGenerationParameters({ ...music, defaults: { duration: 15 } }, { music_length_ms: 30000 }), { music_length_ms: 30000 });
+  assert.deepEqual(resolveGenerationParameters({ ...music, defaults: { music_length_ms: 10000 } }, { duration: 20 }), { duration: 20 });
+
+  assert.throws(() => assertOpenDesignMediaRequestParameters(wan, { aspect_ratio: '16:9' }, 'ocean'), /use parameters\.ratio \(not aspect_ratio\)/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(wan, { duration_seconds: 5 }, 'ocean'), /use parameters\.duration.*not duration_seconds/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(wan, { generate_audio: false }, 'ocean'), /does not support generate_audio=false/);
+  assert.throws(() => validateGenerationOptions(wan, { resolution: '480p' }), /Invalid Resolution: resolution \(allowed: 720p, 1080p\)/);
+});
+
+test('OpenAI-compatible audio models publish a required Voice ID field and validate defaults, overrides, and blanks', () => {
+  for (const mode of ['text-to-speech', 'text-to-audio'] as const) {
+    const compatibleAudio: Model = {
+      id: 'custom-tts:tts-1',
+      provider: 'custom-tts',
+      modelId: 'tts-1',
+      label: 'Custom TTS',
+      modality: 'audio',
+      mode,
+      source: 'custom',
+    };
+    const schema = generationOptions(compatibleAudio);
+    assert.ok(schema, `expected generationOptions schema for compatible audio (${mode})`);
+    assert.equal(schema.delivery, 'provider');
+    assert.equal(schema.fields.length, 1);
+    assert.equal(schema.fields[0].key, 'voice');
+    assert.equal(schema.fields[0].label, 'Voice ID');
+    assert.equal(schema.fields[0].kind, 'text');
+    assert.equal(schema.fields[0].required, true);
+    assert.equal(schema.fields[0].tier, 'primary');
+
+    // Missing voice rejects pre-queue with an actionable parameters.voice example
+    assert.throws(
+      () => validateGenerationOptions(compatibleAudio, resolveGenerationParameters(compatibleAudio, {})),
+      /Voice ID is required \(set parameters\.voice, e\.g\. "alloy"/,
+    );
+    // Explicit non-empty voice passes
+    assert.doesNotThrow(
+      () => validateGenerationOptions(compatibleAudio, resolveGenerationParameters(compatibleAudio, { voice: 'nova' })),
+    );
+    // Saved default voice passes
+    const withDefault: Model = { ...compatibleAudio, defaults: { voice: 'alloy' } };
+    assert.doesNotThrow(
+      () => validateGenerationOptions(withDefault, resolveGenerationParameters(withDefault, {})),
+    );
+    // Blank or non-string caller override over saved default rejects
+    assert.throws(
+      () => validateGenerationOptions(withDefault, resolveGenerationParameters(withDefault, { voice: '   ' })),
+      /Invalid Voice ID: voice/,
+    );
+    assert.throws(
+      () => validateGenerationOptions(withDefault, resolveGenerationParameters(withDefault, { voice: 42 })),
+      /Invalid Voice ID: voice/,
+    );
+  }
+
+  // Compatible image models stay schema-free (no guessed schema)
+  const compatibleImage: Model = {
+    id: 'custom-img:flux-local',
+    provider: 'custom-img',
+    modelId: 'flux-local',
+    label: 'Custom Image',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'custom',
+  };
+  assert.equal(generationOptions(compatibleImage), undefined);
+});
+
+test('elevenlabs-music enforces 3s-300s (3000-300000ms) bounds while non-ElevenLabs music keeps 1s min', () => {
+  const elevenMusic: Model = {
+    id: 'account:elevenlabs-music-v2',
+    provider: 'account',
+    modelId: 'elevenlabs-music-v2',
+    label: 'ElevenLabs Music',
+    modality: 'audio',
+    mode: 'text-to-audio',
+    source: 'live',
+  };
+  const durationField = generationOptions(elevenMusic)?.fields.find(field => field.key === 'duration');
+  assert.equal(durationField?.min, 3);
+  assert.equal(durationField?.max, 300);
+
+  assert.throws(() => validateGenerationOptions(elevenMusic, { duration: 2 }), /Invalid Duration/);
+  assert.throws(() => validateGenerationOptions(elevenMusic, { duration: 301 }), /Invalid Duration/);
+  assert.doesNotThrow(() => validateGenerationOptions(elevenMusic, { duration: 3 }));
+  assert.doesNotThrow(() => validateGenerationOptions(elevenMusic, { duration: 300 }));
+
+  assert.throws(() => assertOpenDesignMediaRequestParameters(elevenMusic, { music_length_ms: 2000 }, 'ambient synth'), /between 3000 and 300000/);
+  assert.throws(() => assertOpenDesignMediaRequestParameters(elevenMusic, { music_length_ms: 300001 }, 'ambient synth'), /between 3000 and 300000/);
+  assert.doesNotThrow(() => assertOpenDesignMediaRequestParameters(elevenMusic, { music_length_ms: 3000 }, 'ambient synth'));
+  assert.doesNotThrow(() => assertOpenDesignMediaRequestParameters(elevenMusic, { music_length_ms: 300000 }, 'ambient synth'));
+
+  const genericMusic: Model = {
+    id: 'account:future-music-v1',
+    provider: 'account',
+    modelId: 'future-music-v1',
+    label: 'Future Music',
+    modality: 'audio',
+    mode: 'text-to-audio',
+    source: 'live',
+  };
+  assert.equal(generationOptions(genericMusic)?.fields.find(field => field.key === 'duration')?.min, 1);
+  assert.doesNotThrow(() => assertOpenDesignMediaRequestParameters(genericMusic, { music_length_ms: 2000 }, 'short stinger'));
+});
+
+test('Native ADR 0005 catalog: ignores OPEND-5839 input_schema/endpoints, never sends expand=schema, shields known speech/audio/video models, and gracefully degrades unknown speech models', async () => {
+  const parsed = parseOpenDesignMediaCatalog([
+    {
+      model: 'byteplus-tts-2',
+      kind: 'audio_speech',
+      limits: { max_prompt_length: 1024 },
+      endpoints: [{ method: 'POST', path: '/api/v1/media/audio/speech' }],
+      input_schema: {
+        type: 'object',
+        properties: {
+          // Exact broken OPEND-6182 production TTS 1.0 voice enum that fails upstream on seed-tts-2.0
+          voice: { type: 'string', enum: ['en_female_candice_emo_v2_mars_bigtts', 'zh_female_shuangkuaisisi_emo_v2_mars_bigtts'] },
+        },
+      },
+    },
+    {
+      model: 'future-speech-v2',
+      display_name: 'Future Speech v2',
+      kind: 'audio_speech',
+      limits: { max_prompt_length: 2048 },
+      input_schema: {
+        type: 'object',
+        properties: {
+          voice: { type: 'string', enum: ['zh_female_qingxin_v2', 'en_male_narrator_v2'] },
+        },
+      },
+    },
+    {
+      model: 'elevenlabs-music-v2',
+      kind: 'audio_music',
+      limits: { max_prompt_length: 2000 },
+      input_schema: {
+        type: 'object',
+        properties: {
+          voice: { type: 'string' },
+          parameters: { type: 'object', properties: { music_length_ms: { type: 'integer' } } },
+        },
+      },
+    },
+    {
+      model: 'wan-2.7',
+      kind: 'video',
+      capabilities: { durations: [5, 10], resolutions: ['720p', '1080p'], ratios: ['16:9'], max_input_image_bytes: 20_971_520 },
+      limits: {
+        max_file_bytes: 31_457_280,
+        allowed_mime_types: ['image/png', 'image/jpeg'],
+        by_modality: { image: { max_file_bytes: 10_485_760, allowed_mime_types: ['image/png'] } },
+      },
+      input_schema: {
+        type: 'object',
+        properties: {
+          videos: { type: 'array' },
+          audios: { type: 'array' },
+          generate_audio: { type: 'boolean' },
+        },
+      },
+    },
+    {
+      model: 'gpt-image-2.6-flare',
+      kind: 'image',
+      capabilities: { edits: true, quality: { values: ['low', 'medium', 'high'], default: 'low' }, max_input_image_bytes: 5_242_880 },
+      limits: { max_file_bytes: 31_457_280 },
+      input_schema: { type: 'object', properties: { size: { type: 'string' } } },
+    },
+  ], 'opendesign');
+
+  // 0) Raw input_schema/endpoints/schemaVoices NEVER enter persisted Model objects even if a gateway sends them
+  const serialized = JSON.stringify(parsed);
+  assert.equal(serialized.includes('mars_bigtts'), false, 'broken OPEND-6182 TTS 1.0 voices must never leak onto Model');
+  for (const model of parsed) {
+    assert.equal('inputSchema' in model, false, `Model ${model.modelId} must not carry raw inputSchema`);
+    assert.equal('endpoints' in model, false, `Model ${model.modelId} must not carry raw endpoints`);
+    assert.equal('schemaVoices' in model, false, `Model ${model.modelId} must not carry retired schemaVoices`);
+  }
+
+  // 1) byteplus-tts-2 uses verified *_uranus_bigtts voices from shared/amr-media-contract.ts
+  const byteplus = parsed.find(m => m.modelId === 'byteplus-tts-2')!;
+  assert.equal(byteplus.limits?.max_prompt_length, 1024);
+  const bpVoices = generationOptions(byteplus)?.fields.find(f => f.key === 'voice');
+  assert.equal(bpVoices?.default, 'zh_female_vv_uranus_bigtts');
+  assert.equal(bpVoices?.choices?.some(c => String(c.value).includes('mars_bigtts')), false);
+  assert.equal(modelDefaults(byteplus).voice, 'zh_female_vv_uranus_bigtts');
+
+  // 2) Unknown future audio_speech models gracefully fall back to a required Voice ID text input
+  const newSpeech = parsed.find(m => m.modelId === 'future-speech-v2')!;
+  assert.equal(newSpeech.label, 'Future Speech v2');
+  const newVoiceField = generationOptions(newSpeech)?.fields.find(f => f.key === 'voice');
+  assert.equal(newVoiceField?.kind, 'text');
+  assert.equal(newVoiceField?.required, true);
+  assert.equal(modelDefaults(newSpeech).voice, undefined);
+
+  // 3) elevenlabs-music-v2 has no voice field; wan-2.7 keeps locked audio; gpt-image-2.6 keeps transparent background
+  const music = parsed.find(m => m.modelId === 'elevenlabs-music-v2')!;
+  assert.equal(generationOptions(music)?.fields.some(f => f.key === 'voice'), false);
+  const wan = parsed.find(m => m.modelId === 'wan-2.7')!;
+  assert.equal(generationOptions(wan)?.fields.some(f => f.key === 'videos' || f.key === 'audios' || f.key === 'generate_audio'), false);
+  const gptImg = parsed.find(m => m.modelId === 'gpt-image-2.6-flare')!;
+  assert.equal(generationOptions(gptImg)?.fields.some(f => f.key === 'background'), true);
+
+  // 4) Upload constraints still honor limits when provided, taking the tighter of native vs limits (Math.min)
+  assert.equal(resolveOpenDesignUploadConstraints({ model: wan }, {}).maxInputImageBytes, 10_485_760);
+  assert.equal(resolveOpenDesignUploadConstraints({ model: gptImg }, {}).maxInputImageBytes, 5_242_880);
+  const compact = compactModelForDiscovery(byteplus);
+  assert.deepEqual(compact.limits, { max_prompt_length: 1024 });
+
+  // 5) fetchOpenDesignMediaModels hits the native ADR 0005 path directly (never sends expand=schema) and preserves HTTP errors
+  const requestedUrls: string[] = [];
+  const res = await fetchOpenDesignMediaModels('https://amr.example', 'test-key', (async (url: any) => {
+    requestedUrls.push(String(url));
+    return Response.json({ models: [{ model: 'tripo-3.0', kind: '3d_generations', capabilities: {} }] });
+  }) as any);
+  assert.deepEqual(requestedUrls, ['https://amr.example/api/v1/media/models?include_audio=true']);
+  assert.equal(res.models?.length, 1);
+
+  const authUrls: string[] = [];
+  await assert.rejects(
+    fetchOpenDesignMediaModels('https://amr.example', 'bad-key', (async (url: any) => {
+      authUrls.push(String(url));
+      return new Response(JSON.stringify({ error: { code: 'unauthorized' } }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+    }) as any),
+    /HTTP 401/,
+  );
+  assert.equal(authUrls.length, 1);
+});
+
+test('account video uploads first_frame + last_frame and multi-reference images with exact AMR roles while single-frame models stay first_frame', () => fixture(async store => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ioAAAAASUVORK5CYII=', 'base64');
+  const firstPath = path.join(store.directory, 'start.png');
+  const lastPath = path.join(store.directory, 'end.png');
+  await writeFile(firstPath, png);
+  await writeFile(lastPath, png);
+  const submits: Record<string, unknown>[] = [];
+  let uploadCount = 0;
+  const fetcher = (async (input: any, init: any = {}) => {
+    const url = String(input), method = (init.method ?? 'GET').toUpperCase();
+    if (url.startsWith('https://storage.example/')) return new Response(null, { status: 200 });
+    const apiPath = url.replace('https://amr-api.open-design.ai/api/v1/media', '');
+    if (method === 'POST' && apiPath === '/uploads') {
+      uploadCount++;
+      return Response.json({ asset_id: `upload-${uploadCount}`, upload_url: `https://storage.example/${uploadCount}` });
+    }
+    if (method === 'POST' && /^\/uploads\/upload-\d+\/commit$/.test(apiPath)) return Response.json({ status: 'ready' });
+    if (method === 'POST' && apiPath === '/videos/tasks') {
+      submits.push(JSON.parse(String(init.body)));
+      return Response.json({ task_id: `task-${submits.length}`, status: 'queued' }, { status: 202 });
+    }
+    if (method === 'GET' && /^\/videos\/tasks\/task-\d+$/.test(apiPath)) {
+      return Response.json({ task_id: apiPath.split('/').at(-1), status: 'succeeded', model: 'magi-2' });
+    }
+    if (method === 'GET' && /^\/videos\/tasks\/task-\d+\/content$/.test(apiPath)) {
+      return new Response(Buffer.from('mp4'), { status: 200 });
+    }
+    throw new Error(`unexpected HTTP call: ${method} ${url}`);
+  }) as typeof fetch;
+  const account = new OpenDesignAccount(store.directory, {
+    pollMs: 0,
+    fetcher,
+    run: async () => { throw new Error('unexpected connector call'); },
+  });
+  account.identity = async () => 'fixture-session';
+  account.summary = async () => ({ state: 'signed-in' } as AccountSummary);
+  await mkdir(account.home, { recursive: true });
+  await writeFile(path.join(account.home, 'config.json'), JSON.stringify({ profiles: { prod: { apiUrl: 'https://amr-api.open-design.ai', user: { id: 'test' }, controlKey: 'test-control', controlKeyId: 'test-id', runtimeKey: 'test-runtime' } } }));
+  const magi2: Model = {
+    id: 'account:magi-2', provider: 'account', modelId: 'magi-2', label: 'Magi-2',
+    modality: 'video', mode: 'text-to-video', source: 'live',
+    maxInputImages: 5, nativeOptions: { max_input_images: 5, durations: [4, 5], resolutions: ['1080p'], ratios: ['16:9'] },
+  };
+  const wan27: Model = {
+    id: 'account:wan-2.7', provider: 'account', modelId: 'wan-2.7', label: 'Wan 2.7',
+    modality: 'video', mode: 'text-to-video', source: 'live',
+    maxInputImages: 1, nativeOptions: { max_input_images: 1 },
+  };
+  try {
+    // 1) First frame + end frame via Account HTTP path.
+    const flJob = { id: fixtureJobId, model: magi2, modality: 'video', prompt: 'Bridge keyframes', providerOrigin: 'fixture-session', parameters: { duration: 4, ratio: '16:9', resolution: '1080p' } } as GenerationJob;
+    await account.generate(flJob, store.directory, new AbortController().signal, async () => {}, firstPath, [
+      { file: firstPath, mimeType: 'image/png', bytes: png.length, role: 'first_frame' },
+      { file: lastPath, mimeType: 'image/png', bytes: png.length, role: 'last_frame' },
+    ]);
+    assert.deepEqual(submits[0], {
+      duration: 4, ratio: '16:9', resolution: '1080p', model: 'magi-2', prompt: 'Bridge keyframes',
+      images: [{ asset_id: 'upload-1', role: 'first_frame' }, { asset_id: 'upload-2', role: 'last_frame' }],
+    });
+
+    // 2) Multi-reference via Account HTTP path.
+    await account.generate(flJob, store.directory, new AbortController().signal, async () => {}, firstPath, [
+      { file: firstPath, mimeType: 'image/png', bytes: png.length, role: 'reference' },
+      { file: lastPath, mimeType: 'image/png', bytes: png.length, role: 'reference' },
+    ]);
+    assert.deepEqual(submits[1], {
+      duration: 4, ratio: '16:9', resolution: '1080p', model: 'magi-2', prompt: 'Bridge keyframes',
+      images: [{ asset_id: 'upload-3', role: 'reference' }, { asset_id: 'upload-4', role: 'reference' }],
+    });
+
+    // 3) Single-frame models normalize reference role to first_frame to stay compatible with Atlas/Wan 2.7.
+    const singlePayload = buildOpenDesignMediaRequest(
+      { modality: 'video', model: wan27, prompt: 'Slow push' },
+      {},
+      ['asset-only'],
+      ['reference'],
+    );
+    assert.deepEqual(singlePayload, {
+      endpoint: '/videos/tasks',
+      payload: { model: 'wan-2.7', prompt: 'Slow push', images: [{ asset_id: 'asset-only', role: 'first_frame' }] },
+    });
+  } finally {
+    account.close();
+  }
+}));
+
+test('compactModelParameterSummary preserves choice requires constraints (e.g. Seedance 2.0 4k -> ratio 16:9)', () => {
+  const seedance = builtinModels.find(m => m.id === 'atlascloud:bytedance/seedance-2.0/text-to-video')!;
+  assert.ok(seedance, 'Expected atlascloud:bytedance/seedance-2.0/text-to-video in builtinModels');
+  const summary = compactModelParameterSummary(seedance);
+  assert.ok(summary, 'Expected compactModelParameterSummary to return a summary');
+  const resolution = summary.fields.find(f => f.key === 'resolution');
+  assert.ok(resolution?.choices?.includes('4k'), 'Expected 4k in compact resolution choices');
+  assert.deepEqual(resolution?.requires, { '4k': { ratio: '16:9' } });
+  const ratio = summary.fields.find(f => f.key === 'ratio');
+  assert.equal(ratio?.requires, undefined, 'Fields without choice requires constraints should omit requires');
+});
+
+test('Seedream 5.5 exposes published transparent background across multi-ratio and legacy sizes catalogs, accepts auto/opaque API values, rejects transparent+jpeg, and excludes edit-only models', () => {
+  const seedreamMultiRatio: Model = {
+    id: 'opendesign:seedream-5.5',
+    provider: 'opendesign',
+    modelId: 'seedream-5.5',
+    label: 'Seedream 5.5',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'live',
+    supportsImageReference: true,
+    maxInputImages: 10,
+    nativeOptions: {
+      profiles: {
+        generations: {
+          profiles: [
+            { aspect_ratio: '1:1', resolution: '1K' },
+            { aspect_ratio: '16:9', resolution: '2K' },
+          ],
+          default: { aspect_ratio: '1:1', resolution: '1K' },
+        },
+        edits: {
+          profiles: [
+            { aspect_ratio: '1:1', resolution: '1K' },
+            { aspect_ratio: '16:9', resolution: '2K' },
+          ],
+          default: { aspect_ratio: '1:1', resolution: '1K' },
+        },
+      },
+      parameters: {
+        background: { values: ['auto', 'opaque', 'transparent'], operations: ['image_generations', 'image_edits'] },
+        output_format: { values: ['png', 'jpeg'] },
+      },
+    },
+  };
+  const genFields = generationOptions(seedreamMultiRatio, false)?.fields ?? [];
+  const editFields = generationOptions(seedreamMultiRatio, true)?.fields ?? [];
+  assert.deepEqual(genFields.map(f => f.key), ['aspect_ratio', 'resolution', 'background']);
+  assert.deepEqual(editFields.map(f => f.key), ['aspect_ratio', 'resolution', 'background']);
+  assert.deepEqual(genFields.find(f => f.key === 'background')?.choices?.map(c => c.value), ['transparent']);
+
+  // API/MCP callers may still pass AMR-valid auto/opaque values alongside transparent.
+  assert.doesNotThrow(() => validateGenerationOptions(seedreamMultiRatio, { aspect_ratio: '1:1', resolution: '1K', background: 'transparent' }, false));
+  assert.doesNotThrow(() => validateGenerationOptions(seedreamMultiRatio, { aspect_ratio: '1:1', resolution: '1K', background: 'auto' }, false));
+  assert.doesNotThrow(() => validateGenerationOptions(seedreamMultiRatio, { aspect_ratio: '1:1', resolution: '1K', background: 'opaque' }, true));
+  assert.throws(() => validateGenerationOptions(seedreamMultiRatio, { aspect_ratio: '1:1', resolution: '1K', background: 'green' }, false), /Invalid Background: background \(allowed: auto, opaque, transparent\)/);
+  assert.throws(() => validateGenerationOptions(seedreamMultiRatio, { aspect_ratio: '1:1', resolution: '1K', background: 'transparent', output_format: 'jpeg' }, false), /JPEG/i);
+  assert.throws(() => resolveGenerationParameters(seedreamMultiRatio, { aspect_ratio: '1:1', resolution: '1K', background: 'transparent', output_format: 'jpg' }, true), /JPEG/i);
+
+  // Legacy/degraded fixed-shape sizes catalog (without multi-ratio profiles) also honors published background.
+  const seedreamLegacySizes: Model = {
+    id: 'opendesign:seedream-5.5',
+    provider: 'opendesign',
+    modelId: 'seedream-5.5',
+    label: 'Seedream 5.5',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'live',
+    nativeOptions: {
+      sizes: { values: ['1K', '2K'], default: '1K' },
+      parameters: {
+        background: { values: ['auto', 'opaque', 'transparent'], operations: ['image_generations', 'image_edits'] },
+      },
+    },
+  };
+  assert.deepEqual(generationOptions(seedreamLegacySizes, false)?.fields.map(f => f.key), ['size', 'background']);
+  assert.doesNotThrow(() => resolveGenerationParameters(seedreamLegacySizes, { size: '1K', background: 'transparent' }, false));
+  assert.doesNotThrow(() => validateGenerationOptions(seedreamLegacySizes, { size: '1K', background: 'opaque' }, false));
+  assert.throws(() => resolveGenerationParameters(seedreamLegacySizes, { size: '1K', background: 'transparent', output_format: 'jpeg' }, false), /JPEG/i);
+
+  // Edit-only alpha-preserving models (seedream-5.0-flash/pro) must NOT expose a general background toggle.
+  const seedreamEditOnly: Model = {
+    ...seedreamMultiRatio,
+    id: 'opendesign:seedream-5.0-flash',
+    modelId: 'seedream-5.0-flash',
+    label: 'Seedream 5.0 Flash',
+    nativeOptions: {
+      ...seedreamMultiRatio.nativeOptions,
+      parameters: {
+        background: { values: ['opaque', 'transparent'], operations: ['image_edits'] },
+      },
+    },
+  };
+  assert.deepEqual(generationOptions(seedreamEditOnly, false)?.fields.map(f => f.key), ['aspect_ratio', 'resolution']);
+  assert.deepEqual(generationOptions(seedreamEditOnly, true)?.fields.map(f => f.key), ['aspect_ratio', 'resolution']);
+});
+
+test('OPEND-7004: fixed-shape seedream-5.0 and seedream-5.0-pro reject unsupported aspect_ratio/resolution and invalid sizes', () => {
+  for (const modelId of ['seedream-5.0', 'seedream-5.0-pro']) {
+    const model: Model = {
+      id: `opendesign:${modelId}`,
+      provider: 'opendesign',
+      modelId,
+      label: modelId,
+      modality: 'image',
+      mode: 'text-to-image',
+      source: 'live',
+    };
+    assert.deepEqual(generationOptions(model, false)?.fields.map(f => f.key), ['size']);
+    assert.doesNotThrow(() => {
+      const resolved = resolveGenerationParameters(model, { size: '2K' }, false);
+      validateGenerationOptions(model, resolved, false);
+    });
+    assert.throws(
+      () => resolveGenerationParameters(model, { aspect_ratio: '16:9', resolution: '2K' }, false),
+      /does not support aspect_ratio, resolution/,
+    );
+    assert.throws(
+      () => resolveGenerationParameters(model, { size: '4K' }, false),
+      /Supported sizes: 1K, 2K/,
+    );
   }
 });

@@ -1,6 +1,7 @@
 import type { Modality, Model } from './gateway.ts';
 import { isSfxModel } from './audio-kind.ts';
 import { modelCapabilities } from './model-capabilities.ts';
+import { ToolInputError } from './tool-input-error.ts';
 
 export type CapabilityModality = Modality | '3d';
 export type CapabilityStatus = 'live' | 'coming_soon' | 'deprecated' | 'hidden';
@@ -38,9 +39,9 @@ export type CapabilityExecutor =
   | {
       kind: 'prompt-preset';
       providers: readonly string[];
-      models: readonly string[];
+      models?: readonly string[];
       modelRequires?: CapabilityModelRequirement;
-      recommendedModel: string;
+      recommendedModel?: string;
       mode?: 'text-to-image' | 'text-to-video' | 'text-to-audio' | 'text-to-speech';
       defaultParameters?: Record<string, unknown>;
       defaultDuration?: number;
@@ -243,13 +244,13 @@ export const asset3dCapabilityControls: readonly CapabilityControl[] = [
     label: '3D workflow',
     defaultValue: 'auto',
     choices: [
-      { value: 'auto', label: 'Auto (infer from inputs)', prompt: 'automatically select rig/rig_retarget when original_model_task_id or rigPreset is supplied, multiview_to_model when 2–4 reference images are pinned, image_to_model when 1 reference image is pinned, or text_to_model from text' },
+      { value: 'auto', label: 'Auto (infer from inputs)', prompt: 'automatically route by live capability discovery: select rig/rig_retarget when original_model_task_id or rigPreset is supplied on a GLB-rigging model, multiview_to_model when multiple reference images are pinned (respecting each model\'s view cap from live discovery), image_to_model when 1 reference image is pinned, or text_to_model from text' },
       { value: 'text_to_model', label: 'Text to 3D mesh', prompt: 'generate a static PBR 3D mesh (.glb) from a text prompt' },
       { value: 'image_to_model', label: 'Image to 3D mesh (rigid)', prompt: 'reconstruct a static PBR 3D mesh (.glb) from 1 clean isolated concept image — use for rigid objects (vehicles, weapons, instanced foreground props/landmarks), not articulated humanoids' },
-      { value: 'multiview_to_model', label: 'Multiview to 3D mesh', prompt: 'reconstruct a static PBR 3D mesh (.glb) from 2–4 multi-angle reference images' },
+      { value: 'multiview_to_model', label: 'Multiview to 3D mesh', prompt: 'reconstruct a static PBR 3D mesh (.glb) from multi-angle reference images (up to 8 depending on the active model; inspect action=models modality=3d for model-native view limits)' },
       { value: 'rig', label: 'Humanoid auto-rig (2-step, 0 clips)', prompt: 'generate from 1 front-facing empty-handed A-pose concept image and auto-rig with a real Mixamo skeleton only (.glb + boneNames + rigTaskId; 0 animation clips — follow with 1-step operation="retarget" reusing rigTaskId to attach real clips)' },
-      { value: 'rig_retarget', label: 'Humanoid rig & animate (3-step, recommended)', prompt: 'default for animated humanoid heroes, bosses & NPCs: generate from 1 front empty-handed A-pose concept, auto-rig with Mixamo skeleton, and retarget native animation clips via options.rigPreset (prefer multi-clip "mixamo-locomotion" or "mixamo-combat"), or Tripo v3 preset:* parameters (mutually exclusive: parameters.animation="preset:idle" or parameters.animations up to 5 presets)' },
-      { value: 'retarget', label: 'Retarget existing rig (1-step)', prompt: 'reuse parameters.original_model_task_id (a prior rigTaskId, e.g. to upgrade a 0-clip rigged GLB or add clips) with multi-clip rigPreset ("mixamo-locomotion" / "mixamo-combat") or mutually exclusive parameters.animation / parameters.animations (preset: prefix required by Tripo v3) without re-meshing or re-rigging' },
+      { value: 'rig_retarget', label: 'Humanoid rig & animate (3-step, recommended)', prompt: 'default for animated humanoid heroes, bosses & NPCs: routes to a GLB rig/retarget-capable model to generate from 1 front empty-handed A-pose concept, auto-rig with a humanoid skeleton, and retarget native animation clips via options.rigPreset (prefer multi-clip "mixamo-locomotion" or "mixamo-combat") or model-native animation parameters (mutually exclusive parameters.animation or parameters.animations up to 5 presets)' },
+      { value: 'retarget', label: 'Retarget existing rig (1-step)', prompt: 'reuse parameters.original_model_task_id (a prior rigTaskId, e.g. to upgrade a 0-clip rigged GLB or add clips) with multi-clip rigPreset ("mixamo-locomotion" / "mixamo-combat") or mutually exclusive parameters.animation / parameters.animations without re-meshing or re-rigging' },
       { value: 'decimate', label: 'Decimate / retopologize mesh', prompt: 'reduce polygon count on an existing parameters.original_model_task_id mesh and output .glb' },
       { value: 'texture', label: 'Re-texture existing mesh', prompt: 'regenerate PBR textures on an existing parameters.original_model_task_id mesh and output .glb' },
       { value: 'convert', label: 'Convert mesh (.glb)', prompt: 'convert/export an existing parameters.original_model_task_id mesh (out_format="glb")' },
@@ -344,7 +345,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     summary: 'Isolate the main subject from 1 reference image onto a clean transparent PNG background.',
     modality: 'image',
     category: 'atomic-edit',
-    icon: 'scissors-cut-line',
+    icon: 'remove-background-line',
     status: 'live',
     channels: { gui: true, mcp: true },
     costTier: 'low',
@@ -353,9 +354,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'],
       modelRequires: 'image-transparent-background',
-      recommendedModel: 'gpt-image-2.6-sunburst',
       mode: 'text-to-image',
       defaultParameters: { background: 'transparent' },
     },
@@ -375,9 +374,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'seedream-5.0-flash'],
       modelRequires: 'image-multi-reference',
-      recommendedModel: 'gpt-image-2.6-sunburst',
       mode: 'text-to-image',
     },
   },
@@ -396,9 +393,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['seedream-5.5', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'seedream-5.0-flash'],
       modelRequires: 'image-edit',
-      recommendedModel: 'seedream-5.5',
       mode: 'text-to-image',
     },
   },
@@ -418,9 +413,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare', 'seedream-5.0-flash'],
       modelRequires: 'image-multi-reference',
-      recommendedModel: 'gpt-image-2.6-sunburst',
       mode: 'text-to-image',
     },
   },
@@ -529,7 +522,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
   {
     id: 'image-to-video',
     title: 'Image to video',
-    summary: 'Animate 1 pinned first-frame image asset into a motion video clip.',
+    summary: 'Animate pinned first/end frames or reference image assets into a motion video clip.',
     modality: 'video',
     category: 'generate',
     icon: 'movie-line',
@@ -537,13 +530,13 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     channels: { gui: true, mcp: true },
     costTier: 'medium',
     requiresExplicitApproval: true,
-    input: { promptRequired: true, minReferences: 1, maxReferences: 1 },
+    input: { promptRequired: true, minReferences: 1, maxReferences: 5 },
     executor: { kind: 'model', mode: 'text-to-video' },
   },
   {
     id: 'camera-control',
     title: 'Camera control',
-    summary: 'Direct structured camera movement and pacing with an optional pinned first frame.',
+    summary: 'Direct structured camera movement and pacing with optional pinned frames or reference images.',
     modality: 'video',
     category: 'atomic-edit',
     icon: 'camera-line',
@@ -551,13 +544,11 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     channels: { gui: true, mcp: true },
     costTier: 'medium',
     requiresExplicitApproval: true,
-    input: { promptRequired: true, minReferences: 0, maxReferences: 1, controls: cameraControlCapabilityControls },
+    input: { promptRequired: true, minReferences: 0, maxReferences: 5, controls: cameraControlCapabilityControls },
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['doubao-seedance-2-5-260628', 'magi-2', 'doubao-seedance-2-5-flash-261115', 'wan-2.7'],
       modelRequires: 'video-text-to-video',
-      recommendedModel: 'doubao-seedance-2-5-260628',
       mode: 'text-to-video',
     },
   },
@@ -572,13 +563,11 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     channels: { gui: true, mcp: true },
     costTier: 'high',
     requiresExplicitApproval: true,
-    input: { promptRequired: true, minReferences: 0, maxReferences: 1, controls: multiShotCapabilityControls },
+    input: { promptRequired: true, minReferences: 0, maxReferences: 5, controls: multiShotCapabilityControls },
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['doubao-seedance-2-5-260628', 'magi-2', 'doubao-seedance-2-5-flash-261115', 'wan-2.7'],
       modelRequires: 'video-text-to-video',
-      recommendedModel: 'doubao-seedance-2-5-260628',
       mode: 'text-to-video',
       defaultDuration: 10,
     },
@@ -594,13 +583,11 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     channels: { gui: false, mcp: true },
     costTier: 'medium',
     requiresExplicitApproval: true,
-    input: { promptRequired: true, minReferences: 0, maxReferences: 1, controls: nativeAudioCapabilityControls },
+    input: { promptRequired: true, minReferences: 0, maxReferences: 5, controls: nativeAudioCapabilityControls },
     executor: {
       kind: 'prompt-preset',
       providers: openDesignFeatureProviders,
-      models: ['doubao-seedance-2-5-260628', 'magi-2', 'doubao-seedance-2-5-flash-261115', 'wan-2.7'],
       modelRequires: 'video-text-to-video',
-      recommendedModel: 'doubao-seedance-2-5-260628',
       mode: 'text-to-video',
       forceAudio: true,
     },
@@ -844,7 +831,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
   {
     id: '3d-asset',
     title: '3D asset generation',
-    summary: 'Generate PBR textured 3D mesh assets (.glb) from a clean isolated concept image (preferred) or text, with automatic texture slimming and real Mixamo humanoid rigging. Allocate 3D budget first to P0 near-camera focal subjects: for animated humanoid heroes/bosses/NPCs, prefer operation="rig_retarget" with multi-clip presets ("mixamo-locomotion" or "mixamo-combat", up to 5 clips in one retarget step) from front empty-handed A-pose concepts, or upgrade any existing 0-clip rigged asset in 1 step via operation="retarget" reusing its rigTaskId; use static image_to_model for rigid vehicles, weapons, and 1–2 reusable foreground props.',
+    summary: 'Generate PBR textured 3D mesh assets (.glb) from a clean isolated concept image (preferred) or text, with automatic texture slimming and capability-routed humanoid rigging. Inspect live 3D discovery (action="models" modality="3d" or action="describe" capabilityId="3d-asset") to see every active model\'s server-published operations, limits, and parameter schema; omitting model routes dynamically to the first compatible active model (server order or defaultRank). Allocate 3D budget first to P0 near-camera focal subjects: for animated humanoid heroes/bosses/NPCs, request operation="rig_retarget" with multi-clip presets ("mixamo-locomotion" or "mixamo-combat") from front empty-handed A-pose concepts (or 1-step operation="retarget" reusing rigTaskId) so routing selects a GLB-rigging model; use static image_to_model/multiview_to_model/text_to_model for rigid vehicles, weapons, and reusable foreground props. Always pass browser-safe polygon limits (~10k–30k faces), PBR flags, and GLB-producing operations because Three.js imports binary .glb only.',
     modality: '3d',
     category: 'generate',
     icon: 'box-3-line',
@@ -852,7 +839,7 @@ export const defaultCapabilities: readonly CapabilityDefinition[] = [
     channels: { gui: false, mcp: true },
     costTier: 'high',
     requiresExplicitApproval: true,
-    input: { promptRequired: false, minReferences: 0, maxReferences: 4, controls: asset3dCapabilityControls },
+    input: { promptRequired: false, minReferences: 0, maxReferences: 8, controls: asset3dCapabilityControls },
     executor: { kind: 'script', scriptId: 'opendesign-3d' },
   },
   {
@@ -944,7 +931,7 @@ export function capabilitySupportsModel(capability: CapabilityDefinition, model:
     if (capability.executor.modelRequires) {
       return matchesModelRequirement(capability.executor.modelRequires, model);
     }
-    return capability.executor.models.includes(model.modelId);
+    return capability.executor.models?.includes(model.modelId) ?? false;
   }
   if (capability.executor.kind === 'dedicated-model') {
     if (!capability.executor.providers.includes(model.provider)) return false;
@@ -977,6 +964,69 @@ export function resolveCapabilityOptions(
     }
   }
   return resolved;
+}
+
+export function validateCapabilityOptions(capability: CapabilityDefinition, options: unknown): Record<string, unknown> {
+  if (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options))) {
+    throw new ToolInputError('options must be an object', 'options', 'invalid_type');
+  }
+  const controls = capability.input.controls ?? [];
+  const record = (options ?? {}) as Record<string, unknown>;
+  if (controls.length > 0) {
+    for (const [key, value] of Object.entries(record)) {
+      const control = controls.find(item => item.key === key);
+      if (!control) throw new ToolInputError(`unknown options.${key} for capability ${capability.id}`, 'unknown_field', 'unknown_field');
+      if (typeof value !== 'string' || !control.choices.some(choice => choice.value === value)) {
+        throw new ToolInputError(`invalid choice for options.${key}`, 'options', 'invalid_enum');
+      }
+    }
+  }
+  return resolveCapabilityOptions(capability, record);
+}
+
+/**
+ * Static checks for generating a library asset with a capability, shared by the local
+ * gateway and the cloud API so both accept and reject the same requests. Model selection
+ * and provider readiness stay with each runtime. Returns the resolved capability options.
+ */
+export function checkCapabilityGenerateInput(
+  cap: CapabilityDefinition,
+  args: { modality?: string; prompt?: unknown; references?: unknown; capabilityOptions?: unknown },
+  channel: 'gui' | 'mcp',
+): Record<string, unknown> {
+  if (cap.status === 'coming_soon') {
+    throw new Error(`CAPABILITY_COMING_SOON: ${cap.title} (${cap.id}) is coming soon and cannot be executed yet`);
+  }
+  if (cap.status === 'deprecated' || cap.status === 'hidden') {
+    throw new Error(
+      `CAPABILITY_DEPRECATED: ${cap.id} is no longer active${cap.replacementCapabilityId ? `; use ${cap.replacementCapabilityId} instead` : ''}`,
+    );
+  }
+  if (!cap.channels[channel]) {
+    throw new Error(`CAPABILITY_CHANNEL_DISABLED: ${cap.id} is not enabled on channel ${channel}`);
+  }
+  if (cap.modality === '3d' || (args.modality && args.modality !== cap.modality)) {
+    throw new Error(`CAPABILITY_UNAVAILABLE: Capability ${cap.id} (${cap.modality}) cannot execute for modality ${args.modality ?? 'unknown'}`);
+  }
+  if (cap.executor.kind === 'script' || cap.executor.kind === 'service') {
+    throw new Error(
+      `CAPABILITY_EXECUTOR_UNSUPPORTED: ${cap.id} uses the ${cap.executor.kind} executor; run it through openmotion_capability_run or /motion-api/capabilities/run`,
+    );
+  }
+  const options = validateCapabilityOptions(cap, args.capabilityOptions);
+  const rawPrompt = typeof args.prompt === 'string' ? args.prompt : '';
+  if (cap.input.promptRequired && !rawPrompt.trim()) {
+    throw new ToolInputError(`prompt is required for capability ${cap.id}`, 'prompt', 'missing');
+  }
+  const referenceCount = Array.isArray(args.references) ? args.references.length : 0;
+  if (referenceCount < cap.input.minReferences || referenceCount > cap.input.maxReferences) {
+    throw new ToolInputError(
+      `capability ${cap.id} requires ${cap.input.minReferences}..${cap.input.maxReferences} reference assets`,
+      'references',
+      'out_of_range',
+    );
+  }
+  return options;
 }
 
 export function buildCapabilityParameters(
@@ -1027,7 +1077,8 @@ export function buildCapabilityPrompt(
   const capability = findCapability(capabilityId, catalog);
   if (capabilityId === 'remove-background') {
     return 'Remove the entire background and isolate only the main subject cleanly on a transparent background. '
-      + 'Keep the subject identical in shape, texture, and lighting.' + (note ? ' ' + note : '');
+      + 'Keep the subject identical in shape, texture, and lighting. '
+      + 'Do not render a checkerboard pattern, white backdrop, or cast background shadow.' + (note ? ' ' + note : '');
   }
   if (capabilityId === 'relight') {
     const controls = capability?.input.controls ?? relightCapabilityControls;
