@@ -1,3 +1,4 @@
+import { isDeferredP2Error } from '../motion/p2Deferred';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   findScenario,
@@ -39,7 +40,7 @@ export function countPendingJobs(run: ScenarioRun | null): number {
   let total = 0;
   for (const step of Object.values(run.steps)) {
     for (const iteration of step.iterations) {
-      if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running')) {
+      if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running' || iteration.job.state === 'cancelling')) {
         total += 1;
       }
     }
@@ -51,7 +52,7 @@ export function countStepPendingJobs(state: ScenarioStepState | undefined): numb
   if (!state) return 0;
   let total = 0;
   for (const iteration of state.iterations) {
-    if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running')) {
+    if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running' || iteration.job.state === 'cancelling')) {
       total += 1;
     }
   }
@@ -80,12 +81,14 @@ export type UseScenarioRunOptions = {
   onToast: Pick<ReturnType<typeof useToast>, 'showToast'>['showToast'];
   onNewPoolItems?: (ids: string[]) => void;
   briefSaveRef?: BriefSaveRef;
+  resumeLatest?: boolean;
 };
 
 export type UseScenarioRunResult = ScenarioRunApi & {
   scenario: ScenarioDefinition;
   run: ScenarioRun | null;
   loading: boolean;
+  deferred: boolean;
   error: string | null;
   pendingJobs: number;
   startNewRun: () => Promise<ScenarioRun>;
@@ -111,6 +114,7 @@ export function useScenarioRun({
   onToast,
   onNewPoolItems,
   briefSaveRef,
+  resumeLatest = true,
 }: UseScenarioRunOptions): UseScenarioRunResult {
   const scenario = useMemo(
     () => findScenario(scenarioId) ?? scenarioDefinitions[0],
@@ -118,7 +122,8 @@ export function useScenarioRun({
   );
 
   const [run, setRunState] = useState<ScenarioRun | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(runId) || resumeLatest);
+  const [deferred, setDeferred] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [reloadToken, setReloadToken] = useState(0);
@@ -222,6 +227,13 @@ export function useScenarioRun({
 
   // Initial load & runId changes.
   useEffect(() => {
+    if (!runId && !resumeLatest) {
+      applyRun(null, false);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
     let cancelled = false;
 
     // Skip redundant fetch if the requested runId is already loaded for this scenario.
@@ -279,7 +291,14 @@ export function useScenarioRun({
         setLoading(false);
       } catch (err) {
         if (cancelled) return;
+        if (isDeferredP2Error(err)) {
+          setDeferred(true);
+          setError(null);
+          setLoading(false);
+          return;
+        }
         const message = err instanceof Error ? err.message : tRef.current('Could not load workflow');
+        setDeferred(false);
         setError(message);
         setLoading(false);
       }
@@ -289,7 +308,7 @@ export function useScenarioRun({
     return () => {
       cancelled = true;
     };
-  }, [applyRun, reloadToken, runId, scenarioId]);
+  }, [applyRun, reloadToken, resumeLatest, runId, scenarioId]);
 
   const ensureRun = useCallback(async (): Promise<ScenarioRun> => {
     if (runRef.current && runRef.current.scenarioId === scenarioId) {
@@ -502,6 +521,7 @@ export function useScenarioRun({
     scenario,
     run,
     loading,
+    deferred,
     error,
     pendingJobs,
     busy,
