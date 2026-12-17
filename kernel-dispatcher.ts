@@ -3,14 +3,32 @@
  * Dispatches directly to Domain Services (Game, Design, Motion, Capability Center, Catalog, Automation)
  * with ZERO double-hop through legacy MCP tool wrappers.
  */
+import { sliceUtf8TextFile } from './shared/slice-utf8-file.ts';
 import type { WorkspaceStore } from './workspace.ts';
 import type { Phase1Service } from './phase1.ts';
 import type { HostContext } from './tracking/host.ts';
+import type { McpCallerSurface } from './tracking/tool-fields.ts';
 import { buildProviderBillingHandoff, type McpChannel } from './gateway/media-use.ts';
-import { dispatchGameTool, gameProjectsFor } from './game-projects.ts';
+import { createSinglePlayerGame, dispatchGameTool, gameProjectsFor } from './game-projects.ts';
+import { DEGRADED_VISUAL_VERIFICATION_INSTRUCTION } from './shared/visual-verification.ts';
+import { GAME_CHANNEL_EXPORT_FORMATS } from './gateway/playable-exporter.ts';
 import { designProjectsFor, dispatchDesignTool } from './design-projects.ts';
+import { isDesignCatalogId } from './shared/design-catalog.ts';
 import { DesignDeployService } from './gateway/design-deploy.ts';
-import { assetManage, capabilityDiscover, capabilityRun, jobManage } from './gateway/capability-center.ts';
+import {
+  assetManage,
+  build3dBudgetCapResponse,
+  capabilityDiscover,
+  capabilityRun,
+  commit3dSpendSlotAsync,
+  compute3dSpendWeight,
+  is3dSpendSlotCommittedAsync,
+  jobManage,
+  reserve3dSpendSlotAsync,
+  resolve3dBudgetCapUnits,
+  resolve3dBudgetScopeId,
+  rollback3dSpendSlotAsync,
+} from './gateway/capability-center.ts';
 import { AssetLibrary } from './gateway/asset-library.ts';
 import { brandKitOperation } from './gateway/brand-kit-operation.ts';
 import { brandKitsFor } from './gateway/brand-kits.ts';
@@ -25,7 +43,9 @@ import { projectArchive } from './project-archive.ts';
 import { explorePreview, providerSettingsPreview, templateLibraryPreview } from './shared/workspace-url.ts';
 import { describeStudio, getStudioSpec, summarizeStudioSpecs } from './shared/registries/studio-registry.ts';
 import { dispatchCatalogQuery } from './catalog-service.ts';
-import { getKernelTool } from './shared/opendesign-kernel-tools.ts';
+import { assertProjectWriteMetaFieldScope, getKernelTool, inferGameTuneSubAction, normalizeGameKernelArgs } from './shared/opendesign-kernel-tools.ts';
+import { resolveAcquireGameKitRequest } from './shared/game-runtime-kit.ts';
+import { gameTools, normalizePlaytestScripts } from './shared/game-tools.ts';
 import { normalizeToolInput, validateInput } from './shared/phase1-tools.ts';
 import { ToolInputError, parseDryRunFlag } from './shared/tool-input-error.ts';
 
@@ -33,12 +53,27 @@ export type KernelDispatchOptions = {
   host?: HostContext;
   channel?: 'gui' | 'mcp';
   mcpChannel?: McpChannel;
+  callerSurface?: McpCallerSurface;
   attributeEntry?: boolean;
+  requireGameSelfTests?: boolean;
+  readOnly?: boolean;
   emitUpgradeLinkResult?: boolean;
   /** Optional injectable capability executor override for isolated dryRun/billing tests. */
   capabilityRunExecutor?: typeof capabilityRun;
   /** Optional injectable WebPublishService override for isolated cloud_web publish tests. */
   webPublishService?: WebPublishService;
+  /** Optional AbortSignal for cancelling long-running wait_all job waits cleanly. */
+  signal?: AbortSignal;
+  /** Optional MCP connection / session scope identifier for per-session weighted 3D spend guards. */
+  sessionId?: string;
+  /** Optional MCP trackingContext fallback scope identifier for external MCP clients. */
+  trackingContext?: string;
+  /** Optional explicit 3D budget scope identifier (e.g., conversation or task scope). */
+  budgetScopeId?: string;
+  /** Optional override for the per-session 3D soft spend cap in weighted units (default 3). */
+  budget3dCapUnits?: number;
+  /** Internal flag indicating the caller (e.g., Super Agent) already reserved the 3D spend slot for this requestId. */
+  preReserved3dSlot?: boolean;
 };
 
 type StudioId = 'game' | 'design' | 'motion';
@@ -80,7 +115,7 @@ function requireExplicitStudio(studio: unknown, toolName: string): StudioId {
 }
 
 const FLAT_CREATE_FIELDS_BY_STUDIO: Readonly<Record<StudioId, readonly string[]>> = {
-  game: ['prompt', 'genre', 'style', 'setting', 'orientation', 'playableAd', 'multiplayer'],
+  game: ['prompt', 'title', 'genre', 'style', 'setting', 'orientation', 'playableAd', 'multiplayer', 'runtimeKits'],
   design: ['scenario', 'title', 'templateId', 'designSystemId'],
   motion: ['projectType', 'title', 'requirements', 'namingLanguage', 'sessionId', 'templateId', 'referenceVideoId', 'referenceUrl'],
 };
@@ -93,7 +128,12 @@ const FLAT_VERIFY_FIELDS = [
   'room',
   'movementThreshold',
   'expectedPhase',
+  'requireSelfTests',
   'waitForReadyMs',
+  'query',
+  'containerAudit',
+  'audioAudit',
+  'personaAudit',
   'scripts',
   'entry',
   'viewports',
@@ -210,6 +250,7 @@ function resolveValidatedSubAction(
       {
         ...(opts.expectedSchema ? { expectedSchema: opts.expectedSchema } : {}),
         ...(opts.allowedValues ? { availableActions: [...opts.allowedValues] } : {}),
+        retrySafe: true,
       },
     );
   }
@@ -217,31 +258,6 @@ function resolveValidatedSubAction(
   return { value: resolved, rest };
 }
 
-function sliceUtf8TextFile(file: { path: string; content: string }, offset?: number, length?: number) {
-  if (offset === undefined && length === undefined) return file;
-  const buf = Buffer.from(file.content, 'utf8');
-  const start = offset ?? 0;
-  const maxBytes = length ?? 65536;
-  if (start > buf.length) {
-    throw new ToolInputError(`INVALID_FILE_OFFSET: offset ${start} exceeds file length ${buf.length}`, 'offset', 'out_of_range');
-  }
-  if (start < buf.length && (buf[start] & 0xc0) === 0x80) {
-    throw new ToolInputError(`INVALID_UTF8_OFFSET: offset ${start} splits a multi-byte UTF-8 sequence`, 'offset', 'invalid_format');
-  }
-  let end = Math.min(buf.length, start + maxBytes);
-  while (end < buf.length && end > start && (buf[end] & 0xc0) === 0x80) end--;
-  if (end === start && start < buf.length) {
-    throw new ToolInputError('READ_WINDOW_TOO_SMALL: length is smaller than one UTF-8 character', 'length', 'out_of_range');
-  }
-  return {
-    path: file.path,
-    content: new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(start, end)),
-    offset: start,
-    bytes: end - start,
-    totalBytes: buf.length,
-    nextOffset: end < buf.length ? end : null,
-  };
-}
 
 export async function dispatchKernelTool(
   phase1: Phase1Service,
@@ -252,8 +268,41 @@ export async function dispatchKernelTool(
   const definition = getKernelTool(name);
   if (!definition) throw new Error('MCP_TOOL_NOT_EXPOSED: ' + name);
 
-  const normalized = normalizeToolInput(definition.inputSchema, rawArgs ?? {});
-  validateInput(definition.inputSchema, normalized);
+  const preNormalized = normalizeGameKernelArgs(name, rawArgs ?? {});
+  const normalized = normalizeToolInput(definition.inputSchema, preNormalized);
+  try {
+    validateInput(definition.inputSchema, normalized);
+  } catch (error) {
+    if (error instanceof ToolInputError) {
+      const rec = normalized && typeof normalized === 'object' ? (normalized as Record<string, unknown>) : undefined;
+      const studio = typeof rec?.studio === 'string' ? getStudioSpec(rec.studio) : undefined;
+      let expectedSchema: unknown = definition.inputSchema;
+      let availableActions: string[] | undefined;
+      if (name === 'opendesign_studio_action' && studio) {
+        const actionName = typeof rec?.action === 'string' ? rec.action : '';
+        const opSpec = studio.actions[actionName];
+        if (opSpec) {
+          expectedSchema = opSpec.inputSchema;
+        } else {
+          availableActions = Object.keys(studio.actions);
+        }
+      } else if (name === 'opendesign_verify' && studio) {
+        const verifierName = typeof rec?.verifier === 'string' ? rec.verifier : '';
+        const verifierSpec = studio.verifiers[verifierName];
+        if (verifierSpec) {
+          expectedSchema = verifierSpec.inputSchema;
+        } else {
+          availableActions = Object.keys(studio.verifiers);
+        }
+      }
+      Object.assign(error, {
+        expectedSchema,
+        ...(availableActions ? { availableActions } : {}),
+        retrySafe: true,
+      });
+    }
+    throw error;
+  }
   const args = (normalized && typeof normalized === 'object' ? normalized : {}) as Record<string, any>;
 
   const store = phase1.store;
@@ -304,12 +353,14 @@ export async function dispatchKernelTool(
             ...(args.options ? { options: args.options } : {}),
             ...(args.parameters ? { parameters: args.parameters } : {}),
             ...(args.model ? { model: args.model } : {}),
+            ...(args.referenceCount !== undefined ? { referenceCount: args.referenceCount } : {}),
             ...(args.includeComingSoon !== undefined ? { includeComingSoon: args.includeComingSoon } : {}),
           },
           tracking,
           channel,
           host,
           mcpChannel,
+          { catalogChannel: 'mcp' },
         );
       }
       if (target === 'providers') {
@@ -387,27 +438,43 @@ export async function dispatchKernelTool(
     case 'opendesign_project_read': {
       const action = args.action as 'list' | 'get' | 'versions';
       if (action === 'list') {
+        const listLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
+          ? Math.floor(args.limit)
+          : undefined;
+        const sliceArray = <T>(items: T[]): T[] => (listLimit ? items.slice(0, listLimit) : items);
         if (args.studio === 'game') {
           const catalog = await gameProjectsFor(store.directory).catalog();
-          return { studio: 'game', dataDirectory: store.directory, games: catalog.games };
+          return { studio: 'game', dataDirectory: store.directory, games: sliceArray(catalog.games ?? []) };
         }
         if (args.studio === 'design') {
-          return dispatchDesignTool('motion_design_project', { action: 'list', trashed: args.trashed }, store.directory, origin);
+          const res = await dispatchDesignTool('motion_design_project', { action: 'list', trashed: args.trashed }, store.directory, origin) as Record<string, any>;
+          if (listLimit && Array.isArray(res?.projects)) {
+            return { ...res, projects: sliceArray(res.projects) };
+          }
+          return res;
         }
         if (args.studio === 'motion') {
-          return phase1.motion.listProjects({ sessionId: args.sessionId, trashed: args.trashed, cursor: args.cursor });
+          const res = await phase1.motion.listProjects({ sessionId: args.sessionId, trashed: args.trashed, cursor: args.cursor }) as Record<string, any>;
+          if (listLimit && Array.isArray(res?.projects)) {
+            return { ...res, projects: sliceArray(res.projects) };
+          }
+          return res;
         }
         const [gameCat, designProjects, motionProjects] = await Promise.all([
           gameProjectsFor(store.directory).catalog(),
-          dispatchDesignTool('motion_design_project', { action: 'list', trashed: args.trashed }, store.directory, origin),
-          phase1.motion.listProjects({ sessionId: args.sessionId, trashed: args.trashed, cursor: args.cursor }),
+          dispatchDesignTool('motion_design_project', { action: 'list', trashed: args.trashed }, store.directory, origin) as Promise<Record<string, any>>,
+          phase1.motion.listProjects({ sessionId: args.sessionId, trashed: args.trashed, cursor: args.cursor }) as Promise<Record<string, any>>,
         ]);
         return {
           dataDirectory: store.directory,
           studios: {
-            game: { games: (gameCat.games ?? []).filter((g: any) => g.source !== 'template') },
-            design: designProjects,
-            motion: motionProjects,
+            game: { games: sliceArray((gameCat.games ?? []).filter((g: any) => g.source !== 'template')) },
+            design: listLimit && Array.isArray(designProjects?.projects)
+              ? { ...designProjects, projects: sliceArray(designProjects.projects) }
+              : designProjects,
+            motion: listLimit && Array.isArray(motionProjects?.projects)
+              ? { ...motionProjects, projects: sliceArray(motionProjects.projects) }
+              : motionProjects,
           },
         };
       }
@@ -430,7 +497,15 @@ export async function dispatchKernelTool(
 
       // action === 'get'
       if (studio === 'game') {
-        const result = await dispatchGameTool('motion_game_get', { id: args.projectId }, store.directory, phase1.runtimeRoot);
+        const result = await dispatchGameTool(
+          'motion_game_get',
+          {
+            id: args.projectId,
+            ...(args.includeAssetManifest === true ? { includeAssetManifest: true } : {}),
+          },
+          store.directory,
+          phase1.runtimeRoot,
+        );
         return { ...(result as Record<string, unknown>), studio: 'game', filePolicy: spec.filePolicy };
       }
       if (studio === 'design') {
@@ -503,6 +578,7 @@ export async function dispatchKernelTool(
           ...(args.assetId ? { assetId: args.assetId } : {}),
           ...(args.versionId ? { versionId: args.versionId } : {}),
           ...(args.modality ? { modality: args.modality } : {}),
+          ...(args.source ? { source: args.source } : {}),
           ...(args.query ? { query: args.query } : {}),
           ...(args.timestamps ? { timestamps: args.timestamps } : {}),
           ...(args.offset !== undefined ? { offset: args.offset } : {}),
@@ -534,16 +610,54 @@ export async function dispatchKernelTool(
       const params: Record<string, unknown> = { ...nestedParams, ...flatParams };
       if (studio === 'game') {
         if (verifier === 'validate') return dispatchGameTool('motion_game_validate', { id: args.projectId }, store.directory, phase1.runtimeRoot);
-        if (verifier === 'simulate') return dispatchGameTool('motion_game_simulate', { id: args.projectId, ...params }, store.directory, phase1.runtimeRoot);
-        return dispatchGameTool('motion_game_playtest', { id: args.projectId, ...params }, store.directory, phase1.runtimeRoot);
+        const singleParticipant = (params.clients === undefined || params.clients === 1)
+          && (params.players === undefined || params.players === 1);
+        if (verifier === 'compliance') {
+          return dispatchGameTool('motion_game_compliance_audit', { id: args.projectId, ...params }, store.directory, phase1.runtimeRoot);
+        }
+        if (verifier === 'simulate') {
+          if (
+            singleParticipant
+            && args.scripts === undefined
+            && Array.isArray(params.scripts)
+            && params.scripts.length > 0
+            && params.scripts.every(item => item !== null && typeof item === 'object' && !Array.isArray(item))
+          ) {
+            params.scripts = [params.scripts];
+          }
+          try {
+            return await dispatchGameTool('motion_game_simulate', { id: args.projectId, ...params }, store.directory, phase1.runtimeRoot);
+          } catch (error) {
+            if (error && typeof error === 'object' && !('expectedSchema' in error)) {
+              Object.assign(error, { expectedSchema: op.inputSchema, retrySafe: true });
+            }
+            throw error;
+          }
+        }
+        if (args.scripts === undefined && params.scripts !== undefined) {
+          params.scripts = normalizePlaytestScripts(params.scripts, singleParticipant);
+        }
+        try {
+          return await dispatchGameTool(
+            'motion_game_playtest',
+            { id: args.projectId, ...params },
+            store.directory,
+            phase1.runtimeRoot,
+            options.readOnly ? { persistVerification: false } : undefined,
+          );
+        } catch (error) {
+          if (error && typeof error === 'object' && !('expectedSchema' in error)) {
+            Object.assign(error, { expectedSchema: op.inputSchema, retrySafe: true });
+          }
+          throw error;
+        }
       }
       if (studio === 'motion') {
         return phase1.motion.verifyProject(args.projectId, verifier as 'lint' | 'info');
       }
       // studio === 'design': verifier="verify" (or verifier="check" with headless/PPTX options) runs full headless verification.
       const hasDesignVerifyOptions =
-        params.entry !== undefined
-        || params.viewports !== undefined
+        params.viewports !== undefined
         || params.steps !== undefined
         || params.checkExportedPptx !== undefined
         || params.exportId !== undefined;
@@ -553,6 +667,9 @@ export async function dispatchKernelTool(
           { projectId: args.projectId, ...params },
           store.directory,
           origin,
+          undefined,
+          undefined,
+          options.readOnly ? { persistVerification: false } : undefined,
         );
         return {
           ...(result as Record<string, unknown>),
@@ -560,20 +677,15 @@ export async function dispatchKernelTool(
           verifier,
         };
       }
-      // Fast static design check
-      const detail: any = await dispatchDesignTool('motion_design_project', { action: 'get', projectId: args.projectId }, store.directory, origin);
-      const files: Array<{ path: string }> = detail.files ?? detail.project?.files ?? [];
-      const entry = detail.project?.entry ?? 'index.html';
-      const hasEntry = files.some(f => f.path === entry);
+      // Fast static design check (entry integrity + deterministic design system audit)
+      const checkResult = await designProjectsFor(store.directory).check(
+        args.projectId,
+        typeof params.entry === 'string' ? { entry: params.entry } : {},
+      );
       return {
         studio: 'design',
-        projectId: args.projectId,
         verifier: 'check',
-        ok: hasEntry,
-        entry,
-        fileCount: files.length,
-        revision: detail.revision ?? detail.project?.revision,
-        ...(hasEntry ? {} : { errors: [`Entry file "${entry}" is missing`] }),
+        ...checkResult,
       };
     }
 
@@ -582,6 +694,7 @@ export async function dispatchKernelTool(
       if (action === 'delete') {
         throw schemaRecoveryError('Hard delete is disallowed via MCP; use reversible action="archive" instead.', 'DESTRUCTIVE_DELETE_NOT_ALLOWED');
       }
+      assertProjectWriteMetaFieldScope(args);
       const params = (args.params && typeof args.params === 'object' ? args.params : {}) as Record<string, any>;
 
       if (action === 'create') {
@@ -605,16 +718,10 @@ export async function dispatchKernelTool(
         }
         if (studio === 'game') {
           return phase1.runSerialized(async () => {
-            const created: any = await dispatchGameTool('motion_game_create', merged, store.directory, phase1.runtimeRoot);
-            const createdId = created?.id ?? created?.game?.id;
-            const requestedTitle = typeof args.title === 'string' ? args.title : typeof params.title === 'string' ? params.title : '';
-            if (requestedTitle.trim() && createdId) {
-              const trimmed = requestedTitle.trim();
-              await dispatchGameTool('motion_game_update_meta', { id: createdId, title: trimmed }, store.directory, phase1.runtimeRoot);
-              if (created.game && typeof created.game === 'object') created.game.title = trimmed;
-              created.title = trimmed;
-            }
-            return { ...(created as Record<string, unknown>), studio: 'game', filePolicy: spec.filePolicy };
+            const { title, ...brief } = merged;
+            const games = gameProjectsFor(store.directory, phase1.runtimeRoot);
+            const created = await createSinglePlayerGame(games, { ...brief, requestId: args.requestId }, title);
+            return { ...created, ...(title?.trim() ? { title: created.game.title } : {}), studio: 'game', filePolicy: spec.filePolicy };
           });
         }
         if (studio === 'design') {
@@ -645,14 +752,37 @@ export async function dispatchKernelTool(
 
       if (action === 'set_status') {
         if (studio !== 'game') throw schemaRecoveryError(`set_status is only supported for game studio (got "${studio}")`, 'INVALID_ARGUMENT');
-        if (!args.status) throw new ToolInputError('status is required for set_status', 'status', 'missing');
+        rejectControlParams(params, 'opendesign_project_write(action=set_status, studio=game)');
+        if (params.status !== undefined && args.status !== undefined && params.status !== args.status) {
+          throw schemaRecoveryError(
+            `Contradictory status values on opendesign_project_write(action=set_status): status="${String(args.status)}" vs params.status="${String(params.status)}".`,
+            'INVALID_ARGUMENT',
+            {
+              availableActions: ['building', 'ready', 'failed'],
+              expectedSchema: { status: { enum: ['building', 'ready', 'failed'] } },
+              retrySafe: true,
+            },
+          );
+        }
+        if (!args.status) {
+          throw schemaRecoveryError(
+            'status ("building" | "ready" | "failed") is required for set_status.',
+            'INVALID_ARGUMENT',
+            {
+              availableActions: ['building', 'ready', 'failed'],
+              expectedSchema: { status: { enum: ['building', 'ready', 'failed'] } },
+              retrySafe: true,
+            },
+          );
+        }
         return phase1.runSerialized(() => dispatchGameTool('motion_game_set_status', { id: args.projectId, status: args.status }, store.directory, phase1.runtimeRoot));
       }
 
       if (action === 'update_meta') {
         if (studio === 'game') {
           const safeParams = rejectControlParams(params, 'opendesign_project_write(action=update_meta, studio=game)');
-          return phase1.runSerialized(() => dispatchGameTool('motion_game_update_meta', {
+          const gameUpdateMetaSchema = gameTools.find(tool => tool.name === 'openmotion_game_update_meta')!.inputSchema;
+          const mergedMeta = normalizeToolInput(gameUpdateMetaSchema, {
             ...safeParams,
             id: args.projectId,
             ...(args.title !== undefined ? { title: args.title } : {}),
@@ -661,7 +791,8 @@ export async function dispatchKernelTool(
             ...(args.setting !== undefined ? { setting: args.setting } : {}),
             ...(args.orientation !== undefined ? { orientation: args.orientation } : {}),
             ...(args.playableAd !== undefined ? { playableAd: args.playableAd } : {}),
-          }, store.directory, phase1.runtimeRoot));
+          });
+          return phase1.runSerialized(() => dispatchGameTool('motion_game_update_meta', mergedMeta, store.directory, phase1.runtimeRoot));
         }
         if (studio === 'design') {
           return phase1.runSerialized(() => dispatchDesignTool('motion_design_project', { action: 'rename', projectId: args.projectId, requestId: args.requestId, title: args.title ?? params.title, expectedTitle: params.expectedTitle }, store.directory, origin));
@@ -671,7 +802,13 @@ export async function dispatchKernelTool(
 
       if (action === 'duplicate') {
         if (studio === 'game') {
-          return phase1.runSerialized(() => gameProjectsFor(store.directory).remix(args.projectId, params));
+          if (args.requestId !== undefined && params.requestId !== undefined && args.requestId !== params.requestId) {
+            throw schemaRecoveryError('Conflicting requestId values for game duplication.', 'INVALID_ARGUMENT');
+          }
+          const games = gameProjectsFor(store.directory, phase1.runtimeRoot);
+          return phase1.runSerialized(() => games.remix(args.projectId, {
+            ...params, requestId: args.requestId ?? params.requestId,
+          }));
         }
         if (studio === 'design') {
           return phase1.runSerialized(() => dispatchDesignTool('motion_design_project', { action: 'duplicate', projectId: args.projectId, requestId: args.requestId, title: args.title ?? params.title }, store.directory, origin));
@@ -748,17 +885,34 @@ export async function dispatchKernelTool(
           );
         }
         if (studio === 'game') {
+          const safeParams = rejectControlParams(params, 'opendesign_file_write(action=write, studio=game)');
+          const writeFiles = Array.isArray(args.files) ? args.files : [];
+          const hasDeletes = Array.isArray(safeParams.deletePaths) && safeParams.deletePaths.length > 0;
+          if (writeFiles.length === 0 && !hasDeletes) {
+            throw schemaRecoveryError(
+              'Provide a non-empty files array (or params.deletePaths) for studio="game" opendesign_file_write(action="write").',
+              'INVALID_ARGUMENT',
+              {
+                expectedSchema: {
+                  files: { type: 'array', minItems: 1, items: { path: 'string', content: 'string' } },
+                  params: { deletePaths: 'string[] (optional)', replaceAll: 'boolean (optional)' },
+                },
+                retrySafe: true,
+              },
+            );
+          }
           return phase1.runSerialized(async () => {
             const res = await dispatchGameTool(
               'motion_game_write_files',
               {
                 id: args.projectId,
-                files: args.files,
-                ...(params.deletePaths !== undefined ? { deletePaths: params.deletePaths } : {}),
-                ...(params.replaceAll !== undefined ? { replaceAll: params.replaceAll } : {}),
+                files: writeFiles,
+                ...(safeParams.deletePaths !== undefined ? { deletePaths: safeParams.deletePaths } : {}),
+                ...(safeParams.replaceAll !== undefined ? { replaceAll: safeParams.replaceAll } : {}),
               },
               store.directory,
               phase1.runtimeRoot,
+              { requireSelfTests: options.requireGameSelfTests },
             );
             return { ...(res as Record<string, unknown>), studio: 'game', filePolicy: spec.filePolicy };
           });
@@ -872,13 +1026,80 @@ export async function dispatchKernelTool(
       }
       if (args.action === 'acquire_catalog') {
         const safeParams = rejectControlParams(params, 'opendesign_asset_write(action=acquire_catalog)');
+        const catalogId = args.catalogId ?? params.catalogId ?? safeParams.id;
+        const gameKitRequest = resolveAcquireGameKitRequest(catalogId, safeParams);
+        if (gameKitRequest) {
+          const gameId =
+            typeof safeParams.projectId === 'string' && safeParams.projectId.trim()
+              ? safeParams.projectId.trim()
+              : typeof safeParams.gameId === 'string' && safeParams.gameId.trim()
+                ? safeParams.gameId.trim()
+                : undefined;
+          if (!gameId) {
+            throw new ToolInputError(
+              'Pass the target game project as params.projectId to install a built-in game-kit runtime kit.',
+              'params',
+              'missing',
+            );
+          }
+          return phase1.runSerialized(() =>
+            gameProjectsFor(store.directory, phase1.runtimeRoot).installRuntimeKits(gameId, gameKitRequest.kitIds),
+          );
+        }
+        if (typeof catalogId === 'string' && catalogId.trim().startsWith('design-system:')) {
+          const trimmed = catalogId.trim();
+          const designSystemId = trimmed.slice('design-system:'.length).trim();
+          if (!isDesignCatalogId(designSystemId)) {
+            throw new ToolInputError(
+              `Invalid design system catalogId "${trimmed}". Use "design-system:<id>".`,
+              'catalogId',
+              'invalid_format',
+            );
+          }
+          const projectId =
+            typeof safeParams.projectId === 'string' && safeParams.projectId.trim()
+              ? safeParams.projectId.trim()
+              : undefined;
+          if (!projectId) {
+            throw new ToolInputError(
+              'Pass the target Design project as params.projectId to apply a design system.',
+              'params',
+              'missing',
+            );
+          }
+          const expectedRevision =
+            typeof safeParams.expectedRevision === 'string' && safeParams.expectedRevision.trim()
+              ? safeParams.expectedRevision.trim()
+              : undefined;
+          return phase1.runSerialized(async () => {
+            const applied = await designProjectsFor(store.directory).applyDesignSystem(
+              projectId,
+              designSystemId,
+              {
+                ...(args.requestId ? { requestId: args.requestId } : {}),
+                ...(expectedRevision ? { expectedRevision } : {}),
+                source: 'agent',
+              },
+              origin,
+            );
+            return {
+              catalogId: `design-system:${applied.designSystemId}`,
+              projectId: applied.project.id,
+              designSystemId: applied.designSystemId,
+              files: applied.files,
+              linkedEntry: applied.linkedEntry,
+              revision: applied.revision,
+            };
+          });
+        }
         return phase1.runSerialized(() => assetManage(
           store,
           {
             ...safeParams,
             action: 'acquire_model',
             requestId: args.requestId,
-            catalogId: args.catalogId ?? params.catalogId,
+            id: catalogId,
+            catalogId,
             dimension: args.dimension ?? params.dimension,
           },
           (input, opts) => phase1.motion.importAssets(input, opts),
@@ -920,6 +1141,10 @@ export async function dispatchKernelTool(
       }
 
       if (studio === 'game') {
+        if (action === 'customize') {
+          validateInput(opSpec.inputSchema, params);
+          return phase1.runSerialized(() => dispatchGameTool('motion_game_customize', { ...params, id: args.projectId }, store.directory, phase1.runtimeRoot));
+        }
         if (action === 'capture_cover') {
           const safeParams = rejectControlParams(params, 'opendesign_studio_action(studio=game, action=capture_cover)');
           return phase1.runSerialized(() => dispatchGameTool('motion_game_capture_cover', { ...safeParams, id: args.projectId }, store.directory, phase1.runtimeRoot));
@@ -936,20 +1161,79 @@ export async function dispatchKernelTool(
         if (action === 'export') {
           if (!args.projectId) throw new ToolInputError('projectId is required for game export', 'projectId', 'missing');
           const safeParams = rejectControlParams(params, 'opendesign_studio_action(studio=game, action=export)');
+          const supportedFormats = [...GAME_CHANNEL_EXPORT_FORMATS];
+          if (safeParams.format !== undefined && !(GAME_CHANNEL_EXPORT_FORMATS as readonly string[]).includes(String(safeParams.format))) {
+            throw schemaRecoveryError(
+              `Unsupported export format "${String(safeParams.format)}". Use ${supportedFormats.join(', ')}.`,
+              'INVALID_ARGUMENT',
+              {
+                expectedSchema: opSpec.inputSchema,
+                availableActions: supportedFormats,
+                retrySafe: true,
+              },
+            );
+          }
           return phase1.runSerialized(async () => {
-            const exported = await gameProjectsFor(store.directory, phase1.runtimeRoot).exportChannel(args.projectId, safeParams as any);
-            const { data: _rawBytes, ...summary } = exported;
-            return { ...summary, studio: 'game' };
+            try {
+              const exported = await gameProjectsFor(store.directory, phase1.runtimeRoot).exportChannel(args.projectId, safeParams as any);
+              const { data: _rawBytes, ...summary } = exported;
+              return { ...summary, studio: 'game' };
+            } catch (error) {
+              const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+                ? String((error as { code: string }).code)
+                : '';
+              if (code === 'GAME_EXPORT_INVALID') {
+                throw schemaRecoveryError(
+                  error instanceof Error ? error.message : String(error),
+                  code,
+                  {
+                    expectedSchema: opSpec.inputSchema,
+                    availableActions: supportedFormats,
+                    retrySafe: true,
+                  },
+                );
+              }
+              throw error;
+            }
           });
         }
         if (action === 'tune') {
+          const tuneSubActions = ['get', 'apply_draft', 'propose_presets', 'commit', 'reset', 'mechanic', 'mechanic_verify'];
+          const inferredSub = inferGameTuneSubAction(params);
           const { value: sub, rest } = resolveValidatedSubAction(params, {
             allowedKeys: ['subAction', 'action'],
-            allowedValues: new Set(['get', 'apply_draft', 'propose_presets', 'commit', 'reset']),
+            allowedValues: new Set(tuneSubActions),
+            ...(inferredSub ? { defaultValue: inferredSub } : {}),
             context: 'opendesign_studio_action(studio=game, action=tune)',
             expectedSchema: opSpec.inputSchema,
           });
-          return phase1.runSerialized(() => dispatchGameTool('motion_game_tune', { ...rest, id: args.projectId, action: sub }, store.directory, phase1.runtimeRoot));
+          const tuneRecoveryCodes = new Set([
+            'GAME_TUNING_INVALID_INPUT',
+            'GAME_TUNING_INVALID_PRESETS',
+            'GAME_TUNING_PRESET_NOT_FOUND',
+            'GAME_TUNING_UNKNOWN_ACTION',
+          ]);
+          return phase1.runSerialized(async () => {
+            try {
+              return await dispatchGameTool('motion_game_tune', { ...rest, id: args.projectId, action: sub }, store.directory, phase1.runtimeRoot);
+            } catch (error) {
+              const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+                ? String((error as { code: string }).code)
+                : '';
+              if (tuneRecoveryCodes.has(code)) {
+                throw schemaRecoveryError(
+                  error instanceof Error ? error.message : String(error),
+                  code,
+                  {
+                    expectedSchema: opSpec.inputSchema,
+                    availableActions: tuneSubActions,
+                    retrySafe: true,
+                  },
+                );
+              }
+              throw error;
+            }
+          });
         }
       }
 
@@ -1075,16 +1359,78 @@ export async function dispatchKernelTool(
         (err as unknown as Record<string, unknown>).retrySafe = true;
         throw err;
       }
+      const workspaceDir = (store.workspaceStore ?? store).directory;
+      const weightInfo = !isDryRun ? compute3dSpendWeight(args) : { units: 0, operation: '', capabilityId: '' };
+      let reserved3d: { scopeId: string; requestId: string; owned: boolean } | undefined;
+      let resolved3dScopeId: string | undefined;
+      let resolved3dCapUnits: number | undefined;
+      if (!isDryRun && weightInfo.units > 0) {
+        resolved3dScopeId = resolve3dBudgetScopeId(args, options) ?? 'session:default';
+        resolved3dCapUnits = resolve3dBudgetCapUnits(options.budget3dCapUnits);
+        const slot = await reserve3dSpendSlotAsync({
+          workspaceDir,
+          scopeId: resolved3dScopeId,
+          requestId: args.requestId,
+          units: weightInfo.units,
+          capUnits: resolved3dCapUnits,
+          operation: weightInfo.operation,
+          capabilityId: weightInfo.capabilityId,
+        });
+        if (!slot.allowed) {
+          return build3dBudgetCapResponse({
+            capabilityId: weightInfo.capabilityId,
+            operation: weightInfo.operation,
+            usedUnits: slot.usedUnits,
+            requestedUnits: slot.requestedUnits,
+            projectedUnits: slot.projectedUnits,
+            capUnits: slot.capUnits,
+            remainingUnits: slot.remainingUnits,
+            scopeId: slot.scopeId,
+          });
+        }
+        reserved3d = {
+          scopeId: resolved3dScopeId,
+          requestId: args.requestId,
+          owned: slot.owned || options.preReserved3dSlot === true,
+        };
+      }
       const executor = options.capabilityRunExecutor ?? capabilityRun;
       try {
-        return await executor(
+        const res = await executor(
           store,
           { ...args, action: 'run' },
           tracking,
           'mcp',
           host,
+          resolved3dScopeId
+            ? {
+                budgetScopeId: resolved3dScopeId,
+                budget3dCapUnits: resolved3dCapUnits,
+                enforce3dBudget: true,
+                preReserved: reserved3d?.owned === true,
+              }
+            : undefined,
         );
+        const isBudgetCapResponse = Boolean(
+          res && typeof res === 'object' && (res as { code?: unknown }).code === 'BUDGET_3D_CAP_REACHED',
+        );
+        if (reserved3d && options.capabilityRunExecutor && !isBudgetCapResponse) {
+          await commit3dSpendSlotAsync(workspaceDir, reserved3d.scopeId, reserved3d.requestId).catch(err => {
+            console.warn('[budget3d] kernel commit failed:', err instanceof Error ? err.message : String(err));
+            return false;
+          });
+        }
+        return res;
       } catch (error) {
+        if (reserved3d?.owned) {
+          const committed = await is3dSpendSlotCommittedAsync(workspaceDir, reserved3d.scopeId, reserved3d.requestId).catch(() => false);
+          if (!committed && (!options.capabilityRunExecutor || isRetrySafeCapabilityError(isDryRun, error))) {
+            await rollback3dSpendSlotAsync(workspaceDir, reserved3d.scopeId, reserved3d.requestId).catch(err => {
+              console.warn('[budget3d] kernel rollback failed:', err instanceof Error ? err.message : String(err));
+              return false;
+            });
+          }
+        }
         if (error && typeof error === 'object') {
           (error as Record<string, unknown>).retrySafe = isRetrySafeCapabilityError(isDryRun, error);
         }
@@ -1148,6 +1494,7 @@ export async function dispatchKernelTool(
         host,
         mcpChannel,
         emitUpgradeLinkResult,
+        options.signal,
       );
     }
 
@@ -1204,6 +1551,7 @@ export async function dispatchKernelTool(
         host,
         mcpChannel,
         emitUpgradeLinkResult,
+        options.signal,
       );
     }
 
@@ -1373,11 +1721,19 @@ export async function dispatchKernelTool(
       }
       if (studio === 'game') {
         const game: any = await dispatchGameTool('motion_game_get', { id: args.projectId }, store.directory, phase1.runtimeRoot);
+        const visualState = await gameProjectsFor(store.directory, phase1.runtimeRoot).getVisualVerification(args.projectId);
         return {
           studio: 'game',
           projectId: args.projectId,
           game,
           previewUrl: `${origin}/studios/game?game=${encodeURIComponent(args.projectId)}`,
+          ...(visualState?.status === 'degraded'
+            ? {
+                visualVerification: 'degraded' as const,
+                ...(visualState.reason ? { visualVerificationReason: visualState.reason } : {}),
+                visualVerificationHint: DEGRADED_VISUAL_VERIFICATION_INSTRUCTION,
+              }
+            : {}),
         };
       }
       return phase1.runSerialized(() => phase1.motion.openPreviewOrWorkRound({
