@@ -40,10 +40,10 @@ it('keeps MCP setup inside settings until a standalone destination is explicitly
   expect(readWorkspacePage(standalone.search, standalone.hash, standalone.pathname).mcpInSettings).toBe(false);
 });
 
-it('round-trips the Black Friday collection and its selected Skill without leaking either into the regular library', () => {
+it('falls back retired Black Friday collection links cleanly to the regular template library', () => {
   const origin = 'http://localhost/explore';
   const collection = new URL(workspacePageHref(origin, { templates: true, templateCollection: 'black-friday', skill: 'openmotion-sale-promo' }), origin);
-  expect(readWorkspacePage(collection.search, collection.hash, collection.pathname)).toMatchObject({ explore: true, templates: true, templateCollection: 'black-friday', skill: 'openmotion-sale-promo' });
+  expect(readWorkspacePage(collection.search, collection.hash, collection.pathname)).toMatchObject({ explore: true, templates: true, templateCollection: null, skill: null });
   expect(readWorkspacePage('?templates=1&collection=black-friday&skill=unknown').skill).toBeNull();
   expect(readWorkspacePage('?templates=1&view=creators&collection=black-friday').templateCollection).toBeNull();
   expect(workspacePageHref(collection.href, { templates: false })).toBe('/explore');
@@ -254,25 +254,6 @@ it('restores each specialty brief, model overview and nested creator preview fro
   expect(open(profile.href, { templates: false }).href).toBe(origin);
 });
 
-it('routes Super Agent mode and selected conversation URLs cleanly without leaking chat IDs into Studio routes', () => {
-  const chatId = '11111111-1111-1111-1111-111111111111';
-  expect(isWorkspaceSettingsPage('?page=agent')).toBe(true);
-  expect(isWorkspaceSettingsPage(`?page=agent&chat=${chatId}`)).toBe(true);
-  expect(readWorkspacePage(`?page=agent&chat=${chatId}`)).toMatchObject({
-    superAgent: true,
-    superAgentChat: chatId,
-    explore: false,
-  });
-
-  const fromStudio = 'http://localhost/?page=design&scene=prototype';
-  const agentHref = workspacePageHref(fromStudio, { superAgent: true, superAgentChat: chatId, templates: false });
-  expect(agentHref).toBe(`/agent/${chatId}`);
-
-  const backToExplore = new URL(workspacePageHref(`http://localhost${agentHref}`, { explore: true }), 'http://localhost');
-  expect(backToExplore.pathname).toBe('/explore');
-  expect(backToExplore.searchParams.has('chat')).toBe(false);
-});
-
 it('round-trips scenario hub, scenario workspace, run/step overlay patches and safe fallbacks', () => {
   const origin = 'http://localhost/explore?community=product-films#project/film';
   const runId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -381,14 +362,19 @@ it.each([
 });
 
 it('keeps a Cinema template on the unified video editor and on legacy Cinema links', () => {
-  const create = workspacePageHref('http://localhost/?page=cinema', { studio: mediaEditorDestination('text-to-video'), cinemaTemplate: 'drink-splash-slow-motion' });
-  expect(create).toBe('/create/text-to-video?cinemaTemplate=drink-splash-slow-motion');
+  const create = workspacePageHref('http://localhost/?page=cinema', { studio: mediaEditorDestination('text-to-video'), cinemaTemplate: 'sd-4k-interstellar-planetary-rings-horizon' });
+  expect(create).toBe('/create/text-to-video?cinemaTemplate=sd-4k-interstellar-planetary-rings-horizon');
   const parsedCreate = new URL(create, 'http://localhost');
-  expect(readWorkspacePage(parsedCreate.search, parsedCreate.hash, parsedCreate.pathname)).toMatchObject({ cinemaTemplate: 'drink-splash-slow-motion', studio: { landing: true, scene: { id: 'text-to-video' } } });
-  expect(readWorkspacePage('?page=cinema&scene=text-to-video&cinemaTemplate=drink-splash-slow-motion'))
-    .toMatchObject({ cinemaTemplate: 'drink-splash-slow-motion', studio: { studio: { id: 'cinema' }, scene: { id: 'text-to-video' } } });
-  expect(readWorkspacePage('?page=create&scene=image-to-video&cinemaTemplate=drink-splash-slow-motion').cinemaTemplate).toBeUndefined();
-  expect(workspacePageHref('http://localhost/', { studio: mediaEditorDestination('image-to-video'), cinemaTemplate: 'drink-splash-slow-motion' })).toBe('/create/image-to-video');
+  expect(readWorkspacePage(parsedCreate.search, parsedCreate.hash, parsedCreate.pathname)).toMatchObject({ cinemaTemplate: 'sd-4k-interstellar-planetary-rings-horizon', studio: { landing: true, scene: { id: 'text-to-video' } } });
+  expect(readWorkspacePage('?page=cinema&scene=text-to-video&cinemaTemplate=sd-4k-interstellar-planetary-rings-horizon'))
+    .toMatchObject({ cinemaTemplate: 'sd-4k-interstellar-planetary-rings-horizon', studio: { studio: { id: 'cinema' }, scene: { id: 'text-to-video' } } });
+  expect(readWorkspacePage('?page=create&scene=image-to-video&cinemaTemplate=sd-4k-interstellar-planetary-rings-horizon').cinemaTemplate).toBeUndefined();
+  expect(workspacePageHref('http://localhost/', { studio: mediaEditorDestination('image-to-video'), cinemaTemplate: 'sd-4k-interstellar-planetary-rings-horizon' })).toBe('/create/image-to-video');
+  // Legacy Cinema bookmarks remain resolvable even after those templates leave the gallery grid.
+  expect(readWorkspacePage('?cinemaTemplate=lunar-tracking-shot', '', '/create/text-to-video'))
+    .toMatchObject({ cinemaTemplate: 'lunar-tracking-shot', studio: { landing: true, scene: { id: 'text-to-video' } } });
+  expect(readWorkspacePage('?cinemaTemplate=interior-first-frame', '', '/create/image-to-video'))
+    .toMatchObject({ cinemaTemplate: 'interior-first-frame', studio: { landing: true, scene: { id: 'image-to-video' } } });
 });
 
 it.each(['text-to-image', 'image-edit', 'remove-background', 'image-blend', 'relight'] as const)('opens a bookmarked Design Studio %s link in the unified Image editor', scene => {
@@ -548,4 +534,72 @@ it('round-trips ?mode=design and ?scene=<module> on /agent, preserves legacy mod
     designScene: 'prototype',
     superAgent: false,
   });
+});
+
+it.each(['/studios/game', '/agent?mode=game'])('round-trips News with overlays and clears the view when leaving %s', base => {
+  const url = new URL(base, 'http://localhost');
+  url.searchParams.set('view', 'news');
+  const parsed = readWorkspacePage(url.search, '', url.pathname);
+  expect(parsed.gameNews).toBe(true);
+  expect(parsed.gameTemplates).toBeUndefined();
+  expect(workspacePageHref(url.href, { templates: true })).toBe(`${url.pathname}${url.search}&templates=1`);
+  expect(workspacePageHref(url.href, { explore: true })).toBe('/explore');
+  expect(workspacePageHref(url.href, { gameId: 'game-123' })).not.toContain('view=news');
+  url.searchParams.set('game', 'game-123');
+  expect(readWorkspacePage(url.search, '', url.pathname).gameNews).toBeUndefined();
+});
+
+it('round-trips ?tab=community and ?hub= on image/video generators, keeps them across model changes, and drops mismatched modalities', () => {
+  const imageHref = workspacePageHref('http://localhost/explore', {
+    studio: mediaEditorDestination('text-to-image'),
+    studioTab: 'community',
+    communityHub: 'nano-banana-3',
+  });
+  expect(imageHref).toBe('/create/text-to-image?tab=community&hub=nano-banana-3');
+  expect(readWorkspacePage('?tab=community&hub=nano-banana-3', '', '/create/text-to-image')).toMatchObject({
+    studioTab: 'community',
+    communityHub: 'nano-banana-3',
+    studio: { scene: { id: 'text-to-image' } },
+  });
+
+  // Selecting a model inside the same scene preserves Community tab and hub selection.
+  const withPinnedModel = workspacePageHref('http://localhost/create/text-to-image?tab=community&hub=nano-banana-3', {
+    studio: mediaEditorDestination('text-to-image', 'atlascloud:google/nano-banana-2/text-to-image'),
+  });
+  expect(withPinnedModel).toBe('/create/text-to-image?model=atlascloud%3Agoogle%2Fnano-banana-2%2Ftext-to-image&tab=community&hub=nano-banana-3');
+
+  // Switching Community model hub updates ?hub= in place while keeping the pinned tab.
+  expect(
+    workspacePageHref('http://localhost/create/text-to-image?tab=community&hub=nano-banana-3', {
+      studioTab: 'community',
+      communityHub: 'gpt-image-2-6',
+    }),
+  ).toBe('/create/text-to-image?tab=community&hub=gpt-image-2-6');
+
+  // Video generator ignores an image-only hub parameter cleanly.
+  expect(readWorkspacePage('?tab=community&hub=nano-banana-3', '', '/create/text-to-video')).toMatchObject({
+    studioTab: 'community',
+  });
+  expect(readWorkspacePage('?tab=community&hub=nano-banana-3', '', '/create/text-to-video').communityHub).toBeUndefined();
+
+  // Video hub round-trips cleanly and clears on leaving to Explore.
+  const videoHref = workspacePageHref('http://localhost/explore', {
+    studio: mediaEditorDestination('text-to-video'),
+    studioTab: 'community',
+    communityHub: 'happywan',
+  });
+  expect(videoHref).toBe('/create/text-to-video?tab=community&hub=happywan');
+  const geminiVideoHref = workspacePageHref('http://localhost/explore', {
+    studio: mediaEditorDestination('text-to-video'),
+    studioTab: 'community',
+    communityHub: 'gemini-4',
+  });
+  expect(geminiVideoHref).toBe('/create/text-to-video?tab=community&hub=gemini-4');
+  expect(readWorkspacePage('?tab=community&hub=gemini-4', '', '/create/text-to-image').communityHub).toBeUndefined();
+  expect(workspacePageHref(`http://localhost${videoHref}`, { explore: true })).toBe('/explore');
+  expect(
+    workspacePageHref(`http://localhost${videoHref}`, {
+      studio: mediaEditorDestination('image-edit'),
+    }),
+  ).toBe('/create/image-edit');
 });

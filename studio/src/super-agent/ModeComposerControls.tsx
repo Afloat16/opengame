@@ -14,13 +14,16 @@ import {
   type GameSetting,
   type GameStyle,
 } from '../../../shared/game-contract';
+import { formatResolutionLabel } from '../../../shared/generation-options';
 import { isModelRunnableOnProvider, type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
 import type { SuperAgentContextTag, SuperAgentResourceAttachment } from '../../../shared/super-agent';
+import { cn } from '../components/ui/cn';
 import { Popover } from '../components/ui/Popover';
 import { Tooltip } from '../components/ui/Tooltip';
 import { PlayableAdPreview } from './PlayableAdPreview';
-import { useI18n } from '../i18n/I18n';
+import { useI18n, type Translate } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
+import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
 import {
   genreFigures,
   genreLabels,
@@ -32,6 +35,7 @@ import {
 } from '../motion/game/gameCatalog';
 import { providerRank, providerReady } from '../motion/imageMenuModels';
 import { ModelAvatar } from '../motion/settingsPrimitives';
+import { findPreferredTemplateModel } from '../motion/creationModels';
 import { useMediaCatalog } from '../motion/useMediaCatalog';
 import { Toggle } from '../ui';
 import {
@@ -42,11 +46,11 @@ import {
   preferredVideoModelFilter,
   resolveEffectiveMediaModel,
   resolveSubmittedMediaParameters,
-  resolveSuperAgentModelSchema,
   type ModelFilter,
 } from './modelParams';
 import { ModelParameterPills, type ModelParamMenuKey } from './ModelParameterPills';
 import type { SuperAgentCreationModeId, SuperAgentModeSpec } from './ModeResourceShowcase';
+import { DESIGN_DECK_ITEMS, DesignDeckArtwork } from './DesignModuleDeck';
 import type { ResourceCategoryTab } from './ResourcePickerDialog';
 
 export type DesignModeFormat = 'html' | 'image';
@@ -57,7 +61,6 @@ export type ImageDesignLighting = 'auto' | 'studio' | 'natural' | 'dramatic' | '
 export type ImageDesignBackground = 'auto' | 'transparent' | 'solid';
 export type HtmlDesignStyle = 'auto' | 'minimal' | 'editorial' | 'saas' | 'bento' | 'brutalist';
 export type HtmlDesignTheme = 'auto' | 'light' | 'dark' | 'both';
-export type HtmlDesignInteraction = 'single' | 'multi-screen' | 'interactive';
 export type HtmlDesignMotion = 'subtle' | 'expressive';
 export type DocPaperFormat = 'a4' | 'letter' | 'report';
 export type WebCloneFidelity = 'faithful' | 'brand-remix' | 'responsive-refresh';
@@ -70,14 +73,19 @@ export type VisualizationType = 'dashboard' | 'chart' | 'infographic' | 'diagram
 export type VisualizationEngine = 'html-svg' | 'd3' | 'webgl';
 export type VisualizationStyle = 'editorial' | 'minimal' | 'dark-terminal' | 'bento';
 
+const MOTION_DURATIONS = ['5s', '8s', '10s', '12s', '15s', '20s', '30s'] as const;
+
+export type MotionPresetOptions = Partial<Pick<ModeComposerOptions, 'motionAspect' | 'motionDuration'>>;
+
 export type ModeComposerOptions = {
+  /** GUI choices confirmed by the user, including choices equal to their defaults. */
+  explicitOptionKeys?: string[];
   // Design Studio (unified Image design + HTML Design)
   designFormat: DesignModeFormat;
   designScenario: DesignScenarioId;
   designViewport: DesignViewportTarget;
   designStyle: HtmlDesignStyle;
   designTheme: HtmlDesignTheme;
-  designInteraction: HtmlDesignInteraction;
   designMotion: HtmlDesignMotion;
   deckSpeakerNotes: boolean;
   docPaper: DocPaperFormat;
@@ -126,7 +134,7 @@ export type ModeComposerOptions = {
   // Motion Video (also supports switching directly to AI Video models like Seedance)
   motionEngine: 'motion' | 'video-model';
   motionAspect: '16:9' | '9:16' | '1:1' | '4:5';
-  motionDuration: '10s' | '15s' | '20s' | '30s';
+  motionDuration: typeof MOTION_DURATIONS[number];
   motionFps: '30fps' | '60fps';
   motionStyle: 'kinetic' | 'product' | 'editorial' | 'minimal';
 
@@ -153,6 +161,32 @@ export type ModeComposerOptions = {
   codingFocus: 'general' | 'debug' | 'refactor' | 'test' | 'review';
 };
 
+/** Preserve direct choices until a dependent control replaces or clears their value. */
+export function applyModeOptionPatch(
+  previous: ModeComposerOptions,
+  patch: Partial<ModeComposerOptions>,
+  explicitKeys: readonly string[],
+): ModeComposerOptions {
+  const next = { ...previous, ...patch };
+  const selected = new Set(previous.explicitOptionKeys);
+  for (const key of selected) {
+    const group = key.split('.', 1)[0] as keyof ModeComposerOptions;
+    if (!(group in patch)) continue;
+    if (group === 'imageParams' || group === 'videoParams' || group === 'audioParams') {
+      const field = key.slice(group.length + 1);
+      if (!Object.is(previous[group][field], next[group][field])) selected.delete(key);
+    } else if (previous[group] !== next[group]) {
+      selected.delete(key);
+    }
+  }
+  for (const key of explicitKeys) {
+    const value = next[key as keyof ModeComposerOptions];
+    if (value === null || value === '') selected.delete(key);
+    else selected.add(key);
+  }
+  return { ...next, explicitOptionKeys: [...selected] };
+}
+
 /** A local template is copied as it is (remix takes only its id), so the ad option cannot apply to it. */
 export function canChoosePlayableAd(options: Partial<Pick<ModeComposerOptions, 'gameTemplate'>>): boolean {
   return !options.gameTemplate || Boolean(options.gameTemplate.external);
@@ -161,9 +195,8 @@ export function canChoosePlayableAd(options: Partial<Pick<ModeComposerOptions, '
 /**
  * A portrait, single-player game brief with the ad option on is built as a playable ad
  * (shown to users as a money-making mini game). New briefs start with the option on and no
- * explicit layout; that unset layout counts as portrait when no template or a community template
- * is attached (the Game Studio switch decides the format), so only remixing a built-in template keeps
- * the template's own layout and format.
+ * explicit layout. An unset layout counts as portrait when the brief starts from scratch or uses a
+ * community template. Built-in template remixes keep the template's layout and format by default.
  */
 export function isPlayableAd(options: Pick<ModeComposerOptions, 'gameOrientation' | 'gamePlayableAd'> & Partial<Pick<ModeComposerOptions, 'gameTemplate'>>): boolean {
   const portrait = options.gameOrientation === 'portrait'
@@ -171,12 +204,21 @@ export function isPlayableAd(options: Pick<ModeComposerOptions, 'gameOrientation
   return portrait && options.gamePlayableAd && canChoosePlayableAd(options);
 }
 
+function gameTypeHint(options: ModeComposerOptions): string {
+  if (!canChoosePlayableAd(options)) return '';
+  const type = options.gamePlayableAd ? 'Ad-revenue game' : 'Viral game';
+  const source = options.explicitOptionKeys?.includes('gamePlayableAd') ? 'user selection' : 'UI default, non-binding';
+  return `Game type: ${type} (${source})`;
+}
+
 /**
  * Follow-up turns (an existing chat or an attached game) keep the game's own layout and format:
  * only an explicit portrait choice turns the playable ad on there, never the new-brief default.
  */
 export function withoutImplicitPlayableAd(options: ModeComposerOptions): ModeComposerOptions {
-  return options.gameOrientation !== 'portrait' && options.gamePlayableAd ? { ...options, gamePlayableAd: false } : options;
+  return options.gameOrientation !== 'portrait' && options.gamePlayableAd && !options.explicitOptionKeys?.includes('gamePlayableAd')
+    ? { ...options, gamePlayableAd: false }
+    : options;
 }
 
 /** The layout a brief is built with: a playable ad is always portrait even before a layout is picked. */
@@ -190,7 +232,6 @@ export const DEFAULT_MODE_COMPOSER_OPTIONS: ModeComposerOptions = {
   designViewport: 'responsive',
   designStyle: 'auto',
   designTheme: 'auto',
-  designInteraction: 'interactive',
   designMotion: 'subtle',
   deckSpeakerNotes: true,
   docPaper: 'a4',
@@ -247,7 +288,7 @@ export const DEFAULT_MODE_COMPOSER_OPTIONS: ModeComposerOptions = {
   gameStyle: null,
   gameSetting: null,
   gameOrientation: null,
-  // New game briefs start as a money-making mini game (playable ad); users can switch it off.
+  // New game briefs default to the money-making mini-game format.
   gamePlayableAd: true,
   gameTemplate: null,
 
@@ -309,7 +350,7 @@ export const IMAGE_SCENE_CHOICES: readonly {
 }[] = [
   { id: 'text-to-image', label: 'Text to image', icon: 'image-line', description: 'Generate original posters, hero visuals & artwork' },
   { id: 'image-edit', label: 'Image edit', icon: 'edit-line', description: 'Modify, restyle, or refine an attached reference image' },
-  { id: 'remove-background', label: 'Remove background', icon: 'scissors-line', description: 'Isolate a crisp subject with transparent or clean backdrop' },
+  { id: 'remove-background', label: 'Remove background', icon: 'remove-background-line', description: 'Isolate a crisp subject with transparent or clean backdrop' },
   { id: 'relight', label: 'Relight', icon: 'flashlight-line', description: 'Change lighting mood, direction & atmosphere cleanly' },
   { id: 'image-blend', label: 'Image blend', icon: 'group-line', description: 'Blend subjects, props, and references into one cohesive scene' },
 ];
@@ -353,12 +394,6 @@ const HTML_DESIGN_THEME_LABELS: Record<HtmlDesignTheme, string> = {
   light: 'Light',
   dark: 'Dark',
   both: 'Light & Dark',
-};
-
-const HTML_DESIGN_INTERACTION_LABELS: Record<HtmlDesignInteraction, string> = {
-  single: 'Single view',
-  'multi-screen': 'Multi-screen',
-  interactive: 'Interactive app',
 };
 
 const HTML_DESIGN_MOTION_LABELS: Record<HtmlDesignMotion, string> = {
@@ -502,6 +537,34 @@ export const DESIGN_VIEWPORT_CHOICES: readonly {
   },
 ];
 
+function cloneReferenceHost(value: string): string {
+  const url = value.trim();
+  if (!url || /\s/.test(url)) return '';
+  try {
+    const hasProtocol = /^https?:\/\//i.test(url);
+    const { hostname } = new URL(hasProtocol ? url : 'https://' + url);
+    return hasProtocol || hostname.includes('.') || hostname === 'localhost' || hostname.startsWith('[')
+      ? hostname
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+export function designReferenceUrl(options: ModeComposerOptions): string {
+  if (options.designFormat !== 'html' || options.designScenario !== 'web-clone') return '';
+  const url = options.webReferenceUrl.trim();
+  return cloneReferenceHost(url) ? url : '';
+}
+
+function hasDesignViewportPicker(scenario: DesignScenarioId): boolean {
+  return scenario === 'web-clone' || scenario === 'live-artifact' || scenario === 'webgl';
+}
+
+function hasDesignMotion(scenario: DesignScenarioId): boolean {
+  return scenario === 'prototype' || scenario === 'mobile-app';
+}
+
 export function designScenarioOptionsPatch(scenario: DesignScenarioId): Partial<ModeComposerOptions> {
   if (scenario === 'mobile-app') {
     return { designFormat: 'html', designScenario: scenario, designViewport: 'mobile' };
@@ -582,12 +645,11 @@ export function buildDesignHiddenDirective(
     });
   }
 
-  const refUrl = options.webReferenceUrl.trim();
+  const refUrl = designReferenceUrl(options);
   const detailNotes: string[] = [];
   if (options.designStyle !== 'auto') detailNotes.push(`style=${HTML_DESIGN_STYLE_LABELS[options.designStyle]}`);
   if (options.designTheme !== 'auto') detailNotes.push(`theme=${HTML_DESIGN_THEME_LABELS[options.designTheme]}`);
-  if (options.designScenario === 'prototype' || options.designScenario === 'mobile-app') {
-    detailNotes.push(`scope=${HTML_DESIGN_INTERACTION_LABELS[options.designInteraction]}`);
+  if (hasDesignMotion(options.designScenario)) {
     detailNotes.push(`motion=${HTML_DESIGN_MOTION_LABELS[options.designMotion]}`);
   } else if (options.designScenario === 'deck') {
     detailNotes.push(options.deckSpeakerNotes ? 'include speaker notes' : 'omit speaker notes');
@@ -601,7 +663,7 @@ export function buildDesignHiddenDirective(
     detailNotes.push(`webglScene=${WEBGL_SCENE_LABELS[options.webglScene]}`);
     detailNotes.push(`interaction=${WEBGL_INTERACTION_LABELS[options.webglInteraction]}`);
   }
-  return `Design Studio HTML mode (scenario="${options.designScenario}"): read openmotion://workflow/design/start and the scenario guide via openmotion_design_catalog if needed; if a design-project is already attached or open in this conversation, edit that existing project directly with openmotion_design_edit(action="write") instead of creating a duplicate, otherwise create via openmotion_design_project(action="create", scenario="${options.designScenario}") and openmotion_design_edit(action="write")${detailNotes.length ? ` (${detailNotes.join(', ')})` : ''}${refUrl ? `, inspect reference URL ${refUrl} when adapting layout/brand` : ''}, and ensure openmotion_present_artifact(kind="design-project", projectId=...) is presented so it stays live in the Artifact Viewer.`;
+  return `Design Studio HTML mode (scenario="${options.designScenario}"): read opendesign://workflow/design/start and the scenario guide via opendesign_catalog(kind="workflows"|"skills", studio="design") if needed; if a design-project is already attached or open in this conversation, edit that existing project directly with opendesign_file_write(action="write", studio="design") instead of creating a duplicate, otherwise create via opendesign_project_write(action="create", studio="design", scenario="${options.designScenario}") and opendesign_file_write(action="write", studio="design")${detailNotes.length ? ` (${detailNotes.join(', ')})` : ''}${refUrl ? `, inspect reference URL ${refUrl} when adapting layout/brand` : ''}, and ensure opendesign_present(target="artifact", studio="design", projectId=...) is presented so it stays live in the Artifact Viewer.`;
 }
 
 export function buildModeHiddenDirective(
@@ -621,16 +683,16 @@ export function buildModeHiddenDirective(
       : options.researchFormat === 'deck'
         ? 'frontend-slides'
         : 'data-report';
-    return `Research a topic mode (deliverable="${options.researchFormat}", depth="${options.researchDepth}", scenario="${scenario}"): gather and verify facts from available tools, workspace files, or URLs without fabricating citations; inspect "${skillHint}" and the "${scenario}" guide via openmotion_design_catalog; build a clean, editorial-grade HTML artifact using openmotion_design_project(action="create", scenario="${scenario}") and openmotion_design_edit(action="write") (${options.researchVisuals ? 'include comparison matrices and data visualizations' : 'focus on crisp structured prose'}, ${options.researchCitations ? 'include explicit source attributions and confidence notes' : 'concise synthesis'}${refUrl ? `, incorporate reference URL ${refUrl}` : ''}); finish by calling openmotion_present_artifact(kind="design-project", projectId=...) so it opens in the Artifact Viewer.`;
+    return `Research a topic mode (deliverable="${options.researchFormat}", depth="${options.researchDepth}", scenario="${scenario}"): gather and verify facts from available tools, workspace files, or URLs without fabricating citations; inspect "${skillHint}" and the "${scenario}" guide via opendesign_catalog(kind="skills", studio="design"); build a clean, editorial-grade HTML artifact using opendesign_project_write(action="create", studio="design", scenario="${scenario}") and opendesign_file_write(action="write", studio="design") (${options.researchVisuals ? 'include comparison matrices and data visualizations' : 'focus on crisp structured prose'}, ${options.researchCitations ? 'include explicit source attributions and confidence notes' : 'concise synthesis'}${refUrl ? `, incorporate reference URL ${refUrl}` : ''}); finish by calling opendesign_present(target="artifact", studio="design", projectId=...) so it opens in the Artifact Viewer.`;
   }
   if (mode.id === 'visualization') {
     const scenario = visualizationDesignScenario(options.vizType);
     const refUrl = options.webReferenceUrl.trim();
     const skillHint = options.vizEngine === 'd3' ? 'd3-visualization' : 'frame-data-chart-nyt';
-    return `Visualization mode (type="${options.vizType}", engine="${options.vizEngine}", style="${VIZ_STYLE_LABELS[options.vizStyle]}", scenario="${scenario}"): consult "${skillHint}" and the "${scenario}" guide via openmotion_design_catalog; author a publication-grade interactive visualization using openmotion_design_project(action="create", scenario="${scenario}") and openmotion_design_edit(action="write") with clear typography, color-coded legends, interactive tooltips/filters${options.vizLiveData ? ', and a structured data.json file backing the charts' : ''}${refUrl ? `, grounded on reference URL ${refUrl}` : ''}; finish by calling openmotion_present_artifact(kind="design-project", projectId=...) so it opens in the Artifact Viewer.`;
+    return `Visualization mode (type="${options.vizType}", engine="${options.vizEngine}", style="${VIZ_STYLE_LABELS[options.vizStyle]}", scenario="${scenario}"): consult "${skillHint}" and the "${scenario}" guide via opendesign_catalog(kind="skills", studio="design"); author a publication-grade interactive visualization using opendesign_project_write(action="create", studio="design", scenario="${scenario}") and opendesign_file_write(action="write", studio="design") with clear typography, color-coded legends, interactive tooltips/filters${options.vizLiveData ? ', and a structured data.json file backing the charts' : ''}${refUrl ? `, grounded on reference URL ${refUrl}` : ''}; finish by calling opendesign_present(target="artifact", studio="design", projectId=...) so it opens in the Artifact Viewer.`;
   }
   if ((mode.id === 'motion' && options.motionEngine !== 'video-model') || (mode.id === 'media' && options.mediaSubMode === 'motion')) {
-    return `Editable Motion graphics mode (aspect="${options.motionAspect}", duration="${options.motionDuration}", fps="${options.motionFps}", style="${MOTION_STYLE_LABELS[options.motionStyle]}"): read openmotion://workflow/production/start via openmotion_read_workflow if needed; if a motion-project is already attached or open in this conversation, inspect and edit that existing project directly via openmotion_edit_project instead of creating a duplicate, otherwise create via openmotion_create_project and edit HTML/CSS/GSAP files with openmotion_edit_project, and ensure openmotion_present_artifact(kind="motion-project", projectId=...) (or openmotion_open_preview) is presented so the Motion Studio Editor updates live in the Artifact Viewer.`;
+    return `Editable Motion graphics mode (aspect="${options.motionAspect}", duration="${options.motionDuration}", fps="${options.motionFps}", style="${MOTION_STYLE_LABELS[options.motionStyle]}"): read opendesign://workflow/motion/start via opendesign_catalog(kind="workflows", action="get", id="motion/start") if needed; if a motion-project is already attached or open in this conversation, inspect and edit that existing project directly via opendesign_file_write(action="write", studio="motion") instead of creating a duplicate, otherwise create via opendesign_project_write(action="create", studio="motion") and edit HTML/CSS/GSAP files with opendesign_file_write(action="write", studio="motion"), and ensure opendesign_present(target="artifact", studio="motion", projectId=...) is presented so the Motion Studio Editor updates live in the Artifact Viewer.`;
   }
   if (mode.id === 'game') {
     const layout = effectiveGameOrientation(options);
@@ -639,11 +701,9 @@ export function buildModeHiddenDirective(
       options.gameStyle ? `style="${options.gameStyle}"` : '',
       options.gameSetting ? `setting="${options.gameSetting}"` : '',
       layout ? `orientation="${layout}"` : '',
-      isPlayableAd(options)
-        ? 'formatHint="playable-ad (UI default, non-binding)"'
-        : 'goal=publishable mini-game with monetization potential',
+      gameTypeHint(options),
     ].filter(Boolean);
-    return `Game Studio mode${details.length ? ` (${details.join(', ')})` : ''}: prioritize the user's explicit request over neutral UI composer metadata—if the user is asking a question, comparing templates, inspecting local code, or asking to align before building, answer or inspect first without creating a game project. When building a new game (and no game-project is already attached), read openmotion://workflow/game/start via openmotion_read_workflow, create the workspace game via openmotion_game_create, write and verify its files, and finish by calling openmotion_present_artifact(kind="game-project", projectId=...) so the playable game opens in the Browser Artifact Viewer; if a game-project is already attached or open in this conversation, edit that existing game directly instead of creating a duplicate.`;
+    return `Game Studio mode${details.length ? ` (${details.join(', ')})` : ''}: prioritize the user's explicit request over neutral UI composer metadata—if the user is asking a question, comparing templates or named games, inspecting local code, or asking to align before building, answer or inspect first without creating a game project: for named games or template/genre references, search opendesign_catalog(kind="templates", action="search", studio="game") and inspect matches via action="get", referencePath="original" for original-game questions before answering from memory (retry 0 hits once with split/alternate English/Chinese terms, fetch paged candidates before summarizing, use official localized titles, never fabricate unverified tech stacks or suggest APK unpacking, and mention single-player or paid-generation limits only when multiplayer or paid generation is asked). When building a new game (and no game-project is already attached), read opendesign://workflow/game/start via opendesign_catalog(kind="workflows", action="get", id="game/start"), create the workspace game via opendesign_project_write(action="create", studio="game"), write and verify its files, and finish by calling opendesign_present(target="artifact", studio="game", projectId=...) so the playable game opens in the Browser Artifact Viewer; if a game-project is already attached or open in this conversation, edit that existing game directly instead of creating a duplicate.`;
   }
   if (mode.id === 'image') {
     const imageFilter = preferredImageModelFilters(options.imageScene, Boolean(extra?.hasInputImage));
@@ -761,8 +821,12 @@ export function getModeComposerPlaceholder(
         return t('Describe the slide deck topic, key narrative, and slide count…');
       case 'document':
         return t('Describe the document, resume, or visual report you want to create…');
+      case 'poster':
+        return t('Describe the promotional poster, key visual, or social card layout you want to design…');
       case 'web-clone':
-        return t('Paste a website URL or describe the page layout you want to rebuild in editable HTML…');
+        return designReferenceUrl(options)
+          ? t('Describe any changes you want to make (optional)…')
+          : t('Paste a website URL or describe the page layout you want to rebuild in editable HTML…');
       case 'live-artifact':
         return t('Describe the live data dashboard, metrics, and interactive filters driven by data.json…');
       case 'webgl':
@@ -831,8 +895,7 @@ export function formatModePromptPrefix(
       preferredFilter,
       extra?.providers,
     );
-    const modelLabel = findModelLabel(selectedId)
-      ?? (effectiveModel ? `${effectiveModel.label} (${effectiveModel.id})` : null);
+    const modelLabel = effectiveModel ? `${effectiveModel.label} (${effectiveModel.id})` : findModelLabel(selectedId);
     const labelKey = modality === 'image' ? 'Image Model' : modality === 'video' ? 'Video Model' : 'Audio Model';
     if (modelLabel) parts.push(`${labelKey}: ${modelLabel}`);
 
@@ -892,9 +955,11 @@ export function formatModePromptPrefix(
         parts.push(`Format: ${DOC_PAPER_LABELS[options.docPaper]}`);
         parts.push(`Density: ${DECK_DENSITY_LABELS[options.deckDensity]}`);
       } else {
-        parts.push(`Viewport: ${DESIGN_VIEWPORT_LABELS[options.designViewport]}`);
-        if (scenario.id === 'prototype' || scenario.id === 'mobile-app') {
-          parts.push(`Scope: ${HTML_DESIGN_INTERACTION_LABELS[options.designInteraction]}`);
+        if (scenario.id === 'mobile-app' || hasDesignViewportPicker(scenario.id)) {
+          const viewport = scenario.id === 'mobile-app' ? 'mobile' : options.designViewport;
+          parts.push(`Viewport: ${DESIGN_VIEWPORT_LABELS[viewport]}`);
+        }
+        if (hasDesignMotion(scenario.id)) {
           parts.push(`Motion: ${HTML_DESIGN_MOTION_LABELS[options.designMotion]}`);
         } else if (scenario.id === 'web-clone') {
           parts.push(`Rebuild: ${CLONE_FIDELITY_LABELS[options.cloneFidelity]}`);
@@ -907,7 +972,8 @@ export function formatModePromptPrefix(
       }
       if (options.designStyle !== 'auto') parts.push(`Style: ${HTML_DESIGN_STYLE_LABELS[options.designStyle]}`);
       if (options.designTheme !== 'auto') parts.push(`Theme: ${HTML_DESIGN_THEME_LABELS[options.designTheme]}`);
-      if (options.webReferenceUrl.trim()) parts.push(`Reference URL: ${options.webReferenceUrl.trim()}`);
+      const refUrl = designReferenceUrl(options);
+      if (refUrl) parts.push(`Reference URL: ${refUrl}`);
     }
   } else if (mode.id === 'research') {
     const fmtMeta = RESEARCH_FORMAT_CHOICES.find(item => item.id === options.researchFormat) ?? RESEARCH_FORMAT_CHOICES[0];
@@ -984,11 +1050,9 @@ export function formatModePromptPrefix(
     if (layout) {
       parts.push(`Layout: ${layout === 'portrait' ? 'Portrait (9:16)' : 'Landscape (16:9)'}`);
     }
-    parts.push('Players: Single player');
-    if (isPlayableAd(options)) parts.push('Format hint: Playable ad (UI default, non-binding)');
-    else if (layout === 'landscape' && options.gamePlayableAd && canChoosePlayableAd(options)) {
-      parts.push('Goal: Publishable mini-game with monetization potential (UI preference, non-binding)');
-    }
+    parts.push('Players: Single player (UI default, non-binding)');
+    const typeHint = gameTypeHint(options);
+    if (typeHint) parts.push(typeHint);
     if (options.gameTemplate) parts.push(`Template: ${options.gameTemplate.title}`);
   } else {
     parts.push(`Mode: ${mode.label}`);
@@ -1001,211 +1065,155 @@ export function buildModeContextTags(
   mode: SuperAgentModeSpec,
   options: ModeComposerOptions,
   mediaModels: Model[],
-  t: (text: string) => string,
+  t: Translate,
   locale = 'en',
   extra?: MediaPromptExtra,
 ): SuperAgentContextTag[] {
-  const findModelLabel = (id: string) => {
-    if (!id || id === 'auto') return null;
-    const found = mediaModels.find(item => item.id === id);
-    return found ? found.label : id;
+  const selected = new Set(options.explicitOptionKeys);
+  const source = (key: string): 'explicit' | 'default' => selected.has(key) ? 'explicit' : 'default';
+  const useVideoModel = (mode.id === 'media' && options.mediaSubMode === 'video')
+    || (mode.id === 'motion' && options.motionEngine === 'video-model');
+  const videoEntry = mode.id === 'motion' || mode.id === 'media';
+  const modeLabels: Partial<Record<SuperAgentCreationModeId, string>> = {
+    game: 'Game', research: 'Research a topic', image: 'Image', audio: 'Audio',
   };
-  const tags: SuperAgentContextTag[] = [];
-  const appendMediaContextTags = (
-    modality: Modality,
-    selectedId: string,
-    rawValues: Record<string, unknown>,
+  const tags: SuperAgentContextTag[] = [{
+    kind: 'mode', optionKey: 'mode', source: source('mode'),
+    label: t(videoEntry ? (useVideoModel ? 'Video' : 'Motion') : modeLabels[mode.id] ?? mode.label),
+    icon: videoEntry ? (useVideoModel ? 'clapperboard-line' : 'movie-line') : mode.icon,
+    tone: mode.tone,
+    ...(mode.id === 'design' && options.designFormat === 'html' ? { designScenario: options.designScenario } : {}),
+  }];
+  const add = (optionKey: string, label: string) => {
+    if (label) tags.push({ kind: 'param', optionKey, label, source: source(optionKey) });
+  };
+  const addChoice = (key: keyof ModeComposerOptions, label: string) => {
+    if (options[key] !== 'auto' || selected.has(key)) add(key, t(label));
+  };
+  const addReference = () => add('webReferenceUrl', options.webReferenceUrl.trim());
+  const addMedia = (
+    modality: 'image' | 'video' | 'audio',
     preferredFilter?: ModelFilter | readonly ModelFilter[],
-    audioType?: 'music' | 'voiceover' | 'sfx',
   ) => {
-    const effectiveModel = resolveEffectiveMediaModel(
-      mediaModels,
-      extra?.routes,
-      modality,
-      selectedId,
-      preferredFilter,
-      extra?.providers,
-    );
-    const modelLabel = findModelLabel(selectedId) ?? effectiveModel?.label;
-    if (modelLabel) tags.push({ kind: 'param', label: modelLabel });
-
+    const modelKey = `${modality}ModelId` as const;
+    const paramsKey = `${modality}Params` as const;
+    const modelId = options[modelKey];
+    const effective = resolveEffectiveMediaModel(mediaModels, extra?.routes, modality, modelId, preferredFilter, extra?.providers);
+    if (modelId === 'auto' && selected.has(modelKey)) {
+      add(modelKey, t('Auto'));
+    } else {
+      const label = modelId === 'auto' ? effective?.label : mediaModels.find(model => model.id === modelId)?.label ?? modelId;
+      if (label) add(modelKey, label);
+    }
     const submitted = resolveSubmittedMediaParameters(
-      effectiveModel,
-      rawValues,
-      modality,
-      Boolean(extra?.hasInputImage),
-      audioType,
+      effective, options[paramsKey], modality, Boolean(extra?.hasInputImage), modality === 'audio' ? options.audioType : undefined,
     );
-    if (submitted.schema.inputImageRatioLocked) {
-      tags.push({ kind: 'param', label: t('Follows first frame') });
+    if (submitted.schema.inputImageRatioLocked) add(`${paramsKey}.inputImageRatioLocked`, t('Follows first frame'));
+    for (const entry of submitted.entries) {
+      const key = `${paramsKey}.${entry.key}`;
+      if (!entry.isOverride && entry.tier !== 'primary' && !selected.has(key)) continue;
+      const value = ['Auto', 'On', 'Off', 'Custom'].includes(entry.displayValue) ? t(entry.displayValue) : entry.displayValue;
+      const label = entry.standardKey === 'count' ? `${entry.value}×`
+        : typeof entry.value === 'boolean' || entry.tier === 'advanced' ? `${t(entry.label)}: ${value}` : value;
+      add(key, label);
     }
-    const ordered = [
-      ...submitted.entries.filter(entry => entry.isOverride),
-      ...submitted.entries.filter(entry => !entry.isOverride && entry.tier === 'primary'),
-    ];
-    let added = 0;
-    for (const entry of ordered) {
-      if (added >= 4) break;
-      const valText = ['Auto', 'On', 'Off', 'Custom'].includes(entry.displayValue)
-        ? t(entry.displayValue)
-        : entry.displayValue;
-      const compactLabel = entry.standardKey === 'count'
-        ? `${entry.value}×`
-        : typeof entry.value === 'boolean' || entry.tier === 'advanced'
-          ? `${t(entry.label)}: ${valText}`
-          : valText;
-      tags.push({ kind: 'param', label: compactLabel });
-      added += 1;
-    }
+    return submitted.schema;
   };
 
   if (mode.id === 'game') {
-    tags.push({ kind: 'mode', label: t('Game'), icon: 'gamepad-line', tone: 'agent' });
-    if (options.gameGenre) tags.push({ kind: 'param', label: t(genreLabels[options.gameGenre]) });
-    if (options.gameStyle) tags.push({ kind: 'param', label: t(styleLabels[options.gameStyle]) });
-    if (options.gameSetting) tags.push({ kind: 'param', label: t(worldSettingLabels[options.gameSetting]) });
+    if (options.gameGenre) add('gameGenre', t(genreLabels[options.gameGenre]));
+    if (options.gameStyle) add('gameStyle', t(styleLabels[options.gameStyle]));
+    if (options.gameSetting) add('gameSetting', t(worldSettingLabels[options.gameSetting]));
     const layout = effectiveGameOrientation(options);
-    if (layout) {
-      tags.push({ kind: 'param', label: layout === 'portrait' ? '9:16' : '16:9' });
-    }
-    const playableAd = canChoosePlayableAd(options) ? isPlayableAd(options) : options.gameTemplate?.playableAd;
-    tags.push({
-      kind: 'param',
-      label: t(playableAd ? 'Ad-revenue game' : 'Single player'),
-    });
+    if (layout) add('gameOrientation', layout === 'portrait' ? '9:16' : '16:9');
+    if (canChoosePlayableAd(options)) add('gamePlayableAd', t(options.gamePlayableAd ? 'Ad-revenue game' : 'Viral game'));
     if (options.gameTemplate) {
-      const tplTitle = options.gameTemplate.i18n?.[locale]?.title || options.gameTemplate.title;
-      tags.push({ kind: 'param', label: `${t('Remix')} · ${tplTitle}` });
+      const title = options.gameTemplate.i18n?.[locale]?.title || options.gameTemplate.title;
+      add('gameTemplate', `${t('Remix', undefined, 'game')} · ${title}`);
     }
-    return tags;
-  }
-
-  if (mode.id === 'design') {
-    tags.push({
-      kind: 'mode',
-      label: t('Design Studio'),
-      icon: 'palette-line',
-      tone: 'image',
-      ...(options.designFormat === 'html' ? { designScenario: options.designScenario } : {}),
-    });
-    if (options.designFormat === 'image') {
-      tags.push({ kind: 'param', label: t('Image design') });
-      const sceneChoice = IMAGE_SCENE_CHOICES.find(item => item.id === options.imageScene);
-      if (sceneChoice && sceneChoice.id !== 'text-to-image') {
-        tags.push({ kind: 'param', label: t(sceneChoice.label) });
+  } else if (mode.id === 'design' && options.designFormat === 'html') {
+    const scenario = findDesignScenario(options.designScenario);
+    if (selected.has('designFormat')) add('designFormat', t('HTML Design'));
+    if (scenario) add('designScenario', t(scenario.label));
+    if (options.designScenario === 'deck' || options.designScenario === 'document') {
+      if (options.designScenario === 'deck') {
+        addChoice('deckSlides', options.deckSlides);
+        add('deckSpeakerNotes', `${t('Speaker notes')}: ${t(options.deckSpeakerNotes ? 'Included' : 'Off')}`);
+      } else {
+        add('docPaper', t(DOC_PAPER_LABELS[options.docPaper]));
       }
-      appendMediaContextTags(
-        'image',
-        options.imageModelId,
-        options.imageParams,
-        preferredImageModelFilters(options.imageScene, Boolean(extra?.hasInputImage)),
-      );
+      add('deckDensity', t(DECK_DENSITY_LABELS[options.deckDensity]));
     } else {
-      const scenario = findDesignScenario(options.designScenario);
-      if (scenario) tags.push({ kind: 'param', label: t(scenario.label) });
-      if (options.designStyle !== 'auto') {
-        tags.push({ kind: 'param', label: t(HTML_DESIGN_STYLE_LABELS[options.designStyle]) });
+      if (options.designScenario === 'mobile-app' || hasDesignViewportPicker(options.designScenario)) {
+        const viewport = options.designScenario === 'mobile-app' ? 'mobile' : options.designViewport;
+        add('designViewport', t(DESIGN_VIEWPORT_LABELS[viewport]));
       }
-      if (options.designTheme !== 'auto') {
-        tags.push({ kind: 'param', label: t(options.designTheme === 'dark' ? 'Dark' : 'Light') });
+      if (hasDesignMotion(options.designScenario)) {
+        add('designMotion', t(HTML_DESIGN_MOTION_LABELS[options.designMotion]));
+      } else if (options.designScenario === 'web-clone') {
+        add('cloneFidelity', t(CLONE_FIDELITY_LABELS[options.cloneFidelity]));
+      } else if (options.designScenario === 'live-artifact') {
+        add('liveDataView', t(LIVE_DATA_VIEW_LABELS[options.liveDataView]));
+      } else if (options.designScenario === 'webgl') {
+        add('webglScene', t(WEBGL_SCENE_LABELS[options.webglScene]));
+        add('webglInteraction', t(WEBGL_INTERACTION_LABELS[options.webglInteraction]));
       }
     }
-    return tags;
-  }
-
-  if (mode.id === 'research') {
-    const fmtMeta = RESEARCH_FORMAT_CHOICES.find(item => item.id === options.researchFormat) ?? RESEARCH_FORMAT_CHOICES[0];
-    const depthMeta = RESEARCH_DEPTH_CHOICES.find(item => item.id === options.researchDepth) ?? RESEARCH_DEPTH_CHOICES[1];
-    tags.push({ kind: 'mode', label: t('Research a topic'), icon: 'book-open-line', tone: 'agent' });
-    tags.push({ kind: 'param', label: t(fmtMeta.label) });
-    tags.push({ kind: 'param', label: t(depthMeta.label) });
-    return tags;
-  }
-
-  if (mode.id === 'visualization') {
-    const vizMeta = VIZ_TYPE_CHOICES.find(item => item.id === options.vizType) ?? VIZ_TYPE_CHOICES[0];
-    tags.push({ kind: 'mode', label: t('Visualization'), icon: 'bar-chart-box-line', tone: 'coding' });
-    tags.push({ kind: 'param', label: t(vizMeta.label) });
-    tags.push({ kind: 'param', label: t(VIZ_ENGINE_LABELS[options.vizEngine]) });
-    return tags;
-  }
-
-  if (mode.id === 'image') {
-    tags.push({ kind: 'mode', label: t('Image'), icon: 'image-line', tone: 'image' });
-    appendMediaContextTags(
-      'image',
-      options.imageModelId,
-      options.imageParams,
-      preferredImageModelFilters(options.imageScene, Boolean(extra?.hasInputImage)),
-    );
-    return tags;
-  }
-
-  if (mode.id === 'media' || mode.id === 'motion') {
-    const useVideoModel = (mode.id === 'media' && options.mediaSubMode === 'video')
-      || (mode.id === 'motion' && options.motionEngine === 'video-model');
+    addChoice('designStyle', HTML_DESIGN_STYLE_LABELS[options.designStyle]);
+    addChoice('designTheme', HTML_DESIGN_THEME_LABELS[options.designTheme]);
+    add('webReferenceUrl', designReferenceUrl(options));
+  } else if (mode.id === 'design' || mode.id === 'image') {
+    if (mode.id === 'design') add('designFormat', t('Image design'));
+    const scene = IMAGE_SCENE_CHOICES.find(item => item.id === options.imageScene);
+    if (scene) add('imageScene', t(scene.label));
+    const schema = addMedia('image', preferredImageModelFilters(options.imageScene, Boolean(extra?.hasInputImage)));
+    if (mode.id === 'design') {
+      addChoice('imageStyle', IMAGE_STYLE_LABELS[options.imageStyle]);
+      addChoice('imageLighting', IMAGE_LIGHTING_LABELS[options.imageLighting]);
+      if (!schema.fields.some(field => field.standardKey === 'background' || field.key === 'background')) {
+        addChoice('imageBackground', IMAGE_BACKGROUND_LABELS[options.imageBackground]);
+      }
+    }
+  } else if (videoEntry) {
+    add(mode.id === 'media' ? 'mediaSubMode' : 'motionEngine', t(useVideoModel ? 'AI Video' : 'Motion graphics'));
     if (useVideoModel) {
-      tags.push({ kind: 'mode', label: t('Video'), icon: 'clapperboard-line', tone: 'video' });
-      appendMediaContextTags('video', options.videoModelId, options.videoParams, preferredVideoModelFilter(Boolean(extra?.hasInputImage)));
+      addMedia('video', preferredVideoModelFilter(Boolean(extra?.hasInputImage)));
     } else {
-      tags.push({ kind: 'mode', label: t('Motion'), icon: 'movie-line', tone: 'video' });
-      tags.push({ kind: 'param', label: options.motionAspect });
-      tags.push({ kind: 'param', label: options.motionDuration });
-      tags.push({ kind: 'param', label: options.motionFps });
-      tags.push({ kind: 'param', label: t(MOTION_STYLE_LABELS[options.motionStyle]) });
+      add('motionAspect', options.motionAspect);
+      add('motionDuration', options.motionDuration);
+      add('motionFps', options.motionFps);
+      add('motionStyle', t(MOTION_STYLE_LABELS[options.motionStyle]));
     }
-    return tags;
+  } else if (mode.id === 'audio') {
+    add('audioType', t(AUDIO_TYPE_LABELS[options.audioType]));
+    addMedia('audio', preferredAudioModelFilters(options.audioType));
+  } else if (mode.id === 'research') {
+    const format = RESEARCH_FORMAT_CHOICES.find(item => item.id === options.researchFormat);
+    const depth = RESEARCH_DEPTH_CHOICES.find(item => item.id === options.researchDepth);
+    if (format) add('researchFormat', t(format.label));
+    if (depth) add('researchDepth', t(depth.label));
+    add('researchVisuals', t(options.researchVisuals ? 'Charts & matrices' : 'Text focused'));
+    add('researchCitations', `${t('Citations')}: ${t(options.researchCitations ? 'Included' : 'Minimal')}`);
+    addReference();
+  } else if (mode.id === 'visualization') {
+    const type = VIZ_TYPE_CHOICES.find(item => item.id === options.vizType);
+    if (type) add('vizType', t(type.label));
+    add('vizEngine', t(VIZ_ENGINE_LABELS[options.vizEngine]));
+    add('vizStyle', t(VIZ_STYLE_LABELS[options.vizStyle]));
+    add('vizLiveData', `${t('Live data.json')}: ${t(options.vizLiveData ? 'On' : 'Off')}`);
+    addChoice('designTheme', HTML_DESIGN_THEME_LABELS[options.designTheme]);
+    addReference();
+  } else if (mode.id === 'deck') {
+    add('deckFormat', t(DECK_FORMAT_LABELS[options.deckFormat]));
+    addChoice('deckSlides', options.deckSlides);
+    add('deckDensity', t(DECK_DENSITY_LABELS[options.deckDensity]));
+  } else if (mode.id === 'website') {
+    add('webTarget', t(WEB_TARGET_LABELS[options.webTarget]));
+    addReference();
+  } else if (mode.id === 'coding') {
+    add('codingFocus', t(CODING_FOCUS_LABELS[options.codingFocus]));
+    add('codingWorkdir', options.codingWorkdir.trim());
   }
-
-  if (mode.id === 'audio') {
-    tags.push({ kind: 'mode', label: t('Audio'), icon: 'music-2-line', tone: 'audio' });
-    tags.push({ kind: 'param', label: t(AUDIO_TYPE_LABELS[options.audioType]) });
-    appendMediaContextTags(
-      'audio',
-      options.audioModelId,
-      options.audioParams,
-      preferredAudioModelFilters(options.audioType),
-      options.audioType,
-    );
-    return tags;
-  }
-
-  if (mode.id === 'deck') {
-    tags.push({ kind: 'mode', label: t('Slides & Docs'), icon: 'slideshow-line', tone: 'audio' });
-    tags.push({ kind: 'param', label: t(DECK_FORMAT_LABELS[options.deckFormat]) });
-    if (options.deckSlides !== 'auto') tags.push({ kind: 'param', label: options.deckSlides });
-    tags.push({ kind: 'param', label: t(DECK_DENSITY_LABELS[options.deckDensity]) });
-    return tags;
-  }
-
-  if (mode.id === 'website') {
-    tags.push({ kind: 'mode', label: t('Website & App'), icon: 'layout-line', tone: 'agent' });
-    tags.push({ kind: 'param', label: t(WEB_TARGET_LABELS[options.webTarget]) });
-    if (options.webReferenceUrl.trim()) {
-      try {
-        const host = new URL(options.webReferenceUrl.trim()).hostname;
-        if (host) tags.push({ kind: 'param', label: host });
-      } catch {
-        tags.push({ kind: 'param', label: options.webReferenceUrl.trim().slice(0, 40) });
-      }
-    }
-    return tags;
-  }
-
-  if (mode.id === 'coding') {
-    tags.push({ kind: 'mode', label: t('Coding'), icon: 'code-s-slash-line', tone: 'coding' });
-    if (options.codingFocus !== 'general') {
-      tags.push({ kind: 'param', label: t(CODING_FOCUS_LABELS[options.codingFocus]) });
-    }
-    if (options.codingWorkdir.trim()) {
-      const clean = options.codingWorkdir.trim().replace(/[\\/]+$/, '');
-      const base = clean.split(/[\\/]/).pop();
-      if (base) tags.push({ kind: 'param', label: base });
-    }
-    return tags;
-  }
-
-  tags.push({ kind: 'mode', label: t(mode.label), icon: mode.icon, tone: mode.tone });
   return tags;
 }
 
@@ -1231,6 +1239,7 @@ export function ModeComposerTopBar({
   attachments,
   disabled,
   showPlayableAdSwitch = true,
+  designSlot = 'all',
   onChange,
   onCatalogModelsChange,
   onCatalogChange,
@@ -1242,21 +1251,24 @@ export function ModeComposerTopBar({
   options: ModeComposerOptions;
   attachments?: SuperAgentResourceAttachment[];
   disabled?: boolean;
-  /** False while the Game Studio hero, which owns the money-making game switch, is on screen. */
+  /** False on the Game Studio landing screen where new briefs use the default portrait mini-game format; shown inside active conversations. */
   showPlayableAdSwitch?: boolean;
-  onChange: (patch: Partial<ModeComposerOptions>) => void;
+  /** Splits Design Studio controls into top-left inner header pill vs bottom toolbar controls. */
+  designSlot?: 'all' | 'header' | 'footer';
+  onChange: (patch: Partial<ModeComposerOptions>, explicitKeys?: readonly string[]) => void;
   onCatalogModelsChange?: (models: Model[]) => void;
   onCatalogChange?: (catalog: { models: Model[]; routes: GatewayStatus['routes']; providers?: GatewayStatus['providers'] }) => void;
   onOpenResourcePicker: (category: ResourceCategoryTab) => void;
   onOpenModelSettings: () => void;
 }) {
   const { t } = useI18n();
+  const modelProvidersEnabled = useCloudFeatureEnabled('modelProviders');
   const needsMediaCatalog = active && (
     modeId === 'image'
     || modeId === 'media'
     || modeId === 'motion'
     || modeId === 'audio'
-    || (modeId === 'design' && options.designFormat === 'image')
+    || (modeId === 'design' && options.designFormat === 'image' && designSlot !== 'header')
   );
   const { catalog } = useMediaCatalog(needsMediaCatalog);
   const [openMenu, setOpenMenu] = useState<
@@ -1287,12 +1299,13 @@ export function ModeComposerTopBar({
     | ModelParamMenuKey
     | null
   >(null);
+  const isWebClone = modeId === 'design' && options.designFormat === 'html' && options.designScenario === 'web-clone';
   const [urlDraft, setUrlDraft] = useState(options.webReferenceUrl);
   const [workdirDraft, setWorkdirDraft] = useState(options.codingWorkdir);
 
   useEffect(() => {
-    setUrlDraft(options.webReferenceUrl);
-  }, [options.webReferenceUrl]);
+    if (!isWebClone) setUrlDraft(options.webReferenceUrl);
+  }, [isWebClone, options.webReferenceUrl]);
 
   useEffect(() => {
     setWorkdirDraft(options.codingWorkdir);
@@ -1308,7 +1321,7 @@ export function ModeComposerTopBar({
 
   useEffect(() => {
     setOpenMenu(null);
-  }, [options.designFormat]);
+  }, [options.designFormat, options.designScenario]);
 
   useEffect(() => {
     if (catalog?.models) {
@@ -1382,15 +1395,34 @@ export function ModeComposerTopBar({
     imageFilter,
     providers,
   );
-  const effectiveImageSchema = resolveSuperAgentModelSchema(
-    effectiveImageModel,
-    'image',
-    hasInputImage,
-    options.imageParams,
-  );
-  const hasNativeImageBackground = effectiveImageSchema.fields.some(
+  const imageParameters = resolveSubmittedMediaParameters(effectiveImageModel, options.imageParams, 'image', hasInputImage);
+  const hasNativeImageBackground = imageParameters.schema.fields.some(
     field => field.standardKey === 'background' || field.key === 'background',
   );
+
+  // A model change can rename a compatible wire field and fill in required sibling values.
+  const changeMediaSelection = (
+    modality: 'image' | 'video' | 'audio',
+    from: Model | undefined,
+    to: Model | undefined,
+    patch: Partial<ModeComposerOptions>,
+    selectedKey: keyof ModeComposerOptions,
+  ) => {
+    const group = `${modality}Params` as const;
+    const previouslySelected = new Set(options.explicitOptionKeys);
+    const transferred = new Map<string, unknown>();
+    const values = migrateModelParameters(
+      from, to, options[group], modality, modality !== 'audio' && hasInputImage, patch.audioType ?? options.audioType,
+      (oldKey, newKey, value) => {
+        if (previouslySelected.has(`${group}.${oldKey}`)) transferred.set(newKey, value);
+      },
+    );
+    const explicitKeys: string[] = [selectedKey];
+    for (const [key, value] of transferred) {
+      if (values[key] === value) explicitKeys.push(`${group}.${key}`);
+    }
+    onChange({ ...patch, [group]: values }, explicitKeys);
+  };
 
   const renderFloatingModelPill = ({
     menuKey,
@@ -1400,6 +1432,7 @@ export function ModeComposerTopBar({
     preferredFilter,
     fallbackLabel,
     title,
+    imageSettings,
     onSelect,
   }: {
     menuKey: 'video-model' | 'image-model' | 'audio-model';
@@ -1409,6 +1442,7 @@ export function ModeComposerTopBar({
     preferredFilter?: ModelFilter | readonly ModelFilter[];
     fallbackLabel: string;
     title: string;
+    imageSettings?: { summary: string; panel: ReactElement };
     onSelect: (id: string, nextModel?: Model) => void;
   }) => {
     const list = getModelsFor(modality, preferredFilter);
@@ -1420,10 +1454,12 @@ export function ModeComposerTopBar({
       preferredFilter,
       providers,
     );
-    const selectedModel = selectedId !== 'auto' ? list.find(item => item.id === selectedId) : undefined;
+    const selectedModel = selectedId !== 'auto' ? findPreferredTemplateModel(list, selectedId, undefined, providers) : undefined;
     const displayModel = selectedModel ?? defaultRouteModel;
     const label = displayModel?.label ?? fallbackLabel;
-    const autoSelected = modelsActive && selectedId === 'auto';
+    const settingsTitle = imageSettings ? t('Parameter settings') : undefined;
+    const triggerLabel = imageSettings ? `${label} · ${imageSettings.summary || settingsTitle}` : label;
+    const autoSelected = modelsActive && !selectedModel;
 
     return (
       <Popover
@@ -1432,14 +1468,18 @@ export function ModeComposerTopBar({
         side="top"
         align="start"
         initialFocus={false}
-        aria-label={title}
-        className="om-sa-mode-popover om-sa-mode-model-popover"
+        aria-label={settingsTitle ?? title}
+        tooltip={settingsTitle}
+        className={imageSettings
+          ? 'om-sa-mode-popover om-parameter-popover om-sa-creation-settings'
+          : cn('om-sa-mode-popover om-sa-mode-model-popover', modeId === 'design' && 'om-parameter-popover')}
         trigger={
           <Button
             variant="plain"
             type="button"
             className="om-sa-composer-top-pill"
-            data-active
+            aria-label={imageSettings ? [settingsTitle, label, imageSettings.summary].filter(Boolean).join(' · ') : undefined}
+            data-active={!imageSettings || undefined}
             data-open={openMenu === menuKey || undefined}
             disabled={disabled}
           >
@@ -1458,7 +1498,10 @@ export function ModeComposerTopBar({
             ) : (
               <RemixIcon name="add-line" size={13} />
             )}
-            <span className="om-sa-composer-top-pill-label">{label}</span>
+            <span className="om-sa-composer-top-pill-label">{triggerLabel}</span>
+            {imageSettings && imageParameters.activeAdvancedCount > 0 && (
+              <span className="om-sa-param-badge">+{imageParameters.activeAdvancedCount}</span>
+            )}
             <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
           </Button>
         }
@@ -1478,7 +1521,7 @@ export function ModeComposerTopBar({
               className="om-sa-mode-model-row"
               onClick={() => {
                 onSelect('auto', defaultRouteModel);
-                setOpenMenu(null);
+                if (!imageSettings) setOpenMenu(null);
               }}
             >
               <span className="om-sa-mode-model-avatar" aria-hidden="true">
@@ -1492,7 +1535,7 @@ export function ModeComposerTopBar({
             </Button>
 
             {list.map(model => {
-              const isSelected = modelsActive && selectedId === model.id;
+              const isSelected = modelsActive && selectedModel?.id === model.id;
               const ready = isModelRunnableOnProvider(model, providers);
               return (
                 <Button
@@ -1505,7 +1548,7 @@ export function ModeComposerTopBar({
                   className="om-sa-mode-model-row"
                   onClick={() => {
                     onSelect(model.id, model);
-                    setOpenMenu(null);
+                    if (!imageSettings) setOpenMenu(null);
                   }}
                 >
                   <span className="om-sa-mode-model-avatar" aria-hidden="true">
@@ -1525,26 +1568,29 @@ export function ModeComposerTopBar({
 
             {list.length === 0 && (
               <div className="om-sa-model-unavailable">
-                <p className="om-muted">{t('No configured models yet. Connect a provider in Settings.')}</p>
+                <p className="om-muted">{t(modelProvidersEnabled ? 'No configured models yet. Connect a provider in Settings.' : 'No models available')}</p>
               </div>
             )}
           </div>
-          <div className="om-sa-model-menu-foot">
-            <Button
-              variant="plain"
-              type="button"
-              className="om-sa-popover-link-row"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenModelSettings();
-              }}
-            >
-              <RemixIcon name="settings-3-line" size={15} />
-              <span>{t('Manage providers')}</span>
-              <RemixIcon name="arrow-right-up-line" size={14} />
-            </Button>
-          </div>
+          {modelProvidersEnabled && (
+            <div className="om-sa-model-menu-foot">
+              <Button
+                variant="plain"
+                type="button"
+                className="om-sa-popover-link-row"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenModelSettings();
+                }}
+              >
+                <RemixIcon name="settings-3-line" size={15} />
+                <span>{t('Manage providers')}</span>
+                <RemixIcon name="arrow-right-up-line" size={14} />
+              </Button>
+            </div>
+          )}
         </div>
+        {imageSettings?.panel}
       </Popover>
     );
   };
@@ -1559,7 +1605,63 @@ export function ModeComposerTopBar({
   const buildUrlShortLabel = (emptyLabel: string) =>
     hasUrl ? options.webReferenceUrl.trim().replace(/^https?:\/\//, '').slice(0, 26) : emptyLabel;
 
-  const renderReferenceUrlPill = (includeBrandKitLink: boolean, emptyLabel = t('Import from…')) => (
+  const cloneHost = isWebClone ? cloneReferenceHost(options.webReferenceUrl) : '';
+  const renderReferenceUrlField = () => {
+    const applyUrl = (value: string) => {
+      const webReferenceUrl = value.trim();
+      setUrlDraft(webReferenceUrl);
+      onChange({ webReferenceUrl });
+      if (!isWebClone) setOpenMenu(null);
+    };
+    return (
+      <div className="om-sa-mode-field">
+        <span className="om-sa-popover-label">{t('Reference website URL')}</span>
+        <div className="om-sa-mode-url-row">
+          <input
+            type="url"
+            aria-label={t('Reference website URL')}
+            className="om-sa-mode-url-input"
+            aria-invalid={(isWebClone && hasUrl && !cloneHost) || undefined}
+            value={isWebClone ? options.webReferenceUrl : urlDraft}
+            placeholder="https://example.com"
+            onChange={event => {
+              if (isWebClone) onChange({ webReferenceUrl: event.currentTarget.value });
+              else setUrlDraft(event.currentTarget.value);
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                if (!isWebClone) applyUrl(urlDraft);
+              }
+            }}
+          />
+          {!isWebClone && (
+            <Button
+              variant="plain"
+              type="button"
+              className="om-sa-popover-pill"
+              data-active
+              onClick={() => applyUrl(urlDraft)}
+            >
+              {t('Apply')}
+            </Button>
+          )}
+          {hasUrl && (
+            <Button
+              variant="plain"
+              type="button"
+              className="om-sa-popover-pill"
+              onClick={() => applyUrl('')}
+            >
+              {t('Clear')}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderReferenceUrlPill = () => (
     <Popover
       open={openMenu === 'import'}
       onOpenChange={next => setOpenMenu(next ? 'import' : null)}
@@ -1577,73 +1679,14 @@ export function ModeComposerTopBar({
           disabled={disabled}
         >
           <RemixIcon name="global-line" size={13} />
-          <span className="om-sa-composer-top-pill-label">{buildUrlShortLabel(emptyLabel)}</span>
+          <span className="om-sa-composer-top-pill-label">{buildUrlShortLabel(t('Import from…'))}</span>
           <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
         </Button>
       }
     >
       <div className="om-sa-mode-menu">
-        <div className="om-sa-mode-field">
-          <span className="om-sa-popover-label">{t('Reference website URL')}</span>
-          <div className="om-sa-mode-url-row">
-            <input
-              type="url"
-              className="om-sa-mode-url-input"
-              value={urlDraft}
-              placeholder="https://example.com"
-              onChange={event => setUrlDraft(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  onChange({ webReferenceUrl: urlDraft.trim() });
-                  setOpenMenu(null);
-                }
-              }}
-            />
-            <Button
-              variant="plain"
-              type="button"
-              className="om-sa-popover-pill"
-              data-active
-              onClick={() => {
-                onChange({ webReferenceUrl: urlDraft.trim() });
-                setOpenMenu(null);
-              }}
-            >
-              {t('Apply')}
-            </Button>
-            {hasUrl && (
-              <Button
-                variant="plain"
-                type="button"
-                className="om-sa-popover-pill"
-                onClick={() => {
-                  setUrlDraft('');
-                  onChange({ webReferenceUrl: '' });
-                  setOpenMenu(null);
-                }}
-              >
-                {t('Clear')}
-              </Button>
-            )}
-          </div>
-        </div>
+        {renderReferenceUrlField()}
         <div className="om-sa-model-menu-foot">
-          {includeBrandKitLink && (
-            <Button
-              variant="plain"
-              type="button"
-              className="om-sa-popover-link-row"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenResourcePicker('brand-kit');
-              }}
-            >
-              <RemixIcon name="palette-line" size={15} />
-              <span>{t('Attach Brand Kit')}</span>
-              <RemixIcon name="arrow-right-up-line" size={14} />
-            </Button>
-          )}
           <Button
             variant="plain"
             type="button"
@@ -1693,40 +1736,495 @@ export function ModeComposerTopBar({
   );
 
   if (modeId === 'design') {
+    const settingsClass = 'om-sa-mode-popover om-parameter-popover om-sa-style-settings';
+    const pickerClass = 'om-sa-mode-popover om-parameter-popover om-sa-game-choice-popover';
     const isHtml = options.designFormat === 'html';
     const activeScenario = findDesignScenario(options.designScenario) ?? designScenarios[0];
+    const showMotion = isHtml && hasDesignMotion(activeScenario.id);
     const activeViewport = DESIGN_VIEWPORT_CHOICES.find(v => v.id === options.designViewport) ?? DESIGN_VIEWPORT_CHOICES[0];
-    const refUrlEmptyLabel = activeScenario.id === 'web-clone' ? t('Reference URL') : t('Import from…');
-    const renderDesignReferenceUrlPill = (includeBrandKitLink: boolean) =>
-      renderReferenceUrlPill(includeBrandKitLink, refUrlEmptyLabel);
+    const hasCustomWebglSettings = activeScenario.id === 'webgl' && (
+      options.webglScene !== DEFAULT_MODE_COMPOSER_OPTIONS.webglScene
+      || options.webglInteraction !== DEFAULT_MODE_COMPOSER_OPTIONS.webglInteraction
+    );
 
     const slidesLabel = options.deckSlides === 'auto' ? t('Auto') : options.deckSlides;
     const docFormatLabel = DOC_PAPER_LABELS[options.docPaper];
     const activeImageScene = IMAGE_SCENE_CHOICES.find(item => item.id === options.imageScene) ?? IMAGE_SCENE_CHOICES[0];
-    const imageMoodParts = [
+    const styleMenuKey = isHtml ? 'design-style' : 'design-image-style';
+    const styleTitle = isHtml ? t('Style & Theme') : t('Style & Mood');
+    const styleParts = (isHtml ? [
+      options.designStyle !== 'auto' ? t(HTML_DESIGN_STYLE_LABELS[options.designStyle]) : null,
+      options.designTheme !== 'auto' ? t(HTML_DESIGN_THEME_LABELS[options.designTheme]) : null,
+    ] : [
       options.imageStyle !== 'auto' ? t(IMAGE_STYLE_LABELS[options.imageStyle]) : null,
       options.imageLighting !== 'auto' ? t(IMAGE_LIGHTING_LABELS[options.imageLighting]) : null,
       !hasNativeImageBackground && options.imageBackground !== 'auto' ? t(IMAGE_BACKGROUND_LABELS[options.imageBackground]) : null,
-    ].filter(Boolean) as string[];
-    const imageMoodSummary = imageMoodParts.length ? imageMoodParts.slice(0, 2).join(' · ') : t('Style & Mood');
-    const htmlStyleParts = [
-      options.designStyle !== 'auto' ? t(HTML_DESIGN_STYLE_LABELS[options.designStyle]) : null,
-      options.designTheme !== 'auto' ? t(HTML_DESIGN_THEME_LABELS[options.designTheme]) : null,
-    ].filter(Boolean) as string[];
-    const htmlStyleSummary = htmlStyleParts.length ? htmlStyleParts.join(' · ') : t('Style & Theme');
+    ]).filter(Boolean);
+    const styleSummary = styleParts.length ? styleParts.slice(0, 2).join(' · ') : styleTitle;
+    const styleActive = styleParts.length > 0
+      || (showMotion && options.designMotion !== DEFAULT_MODE_COMPOSER_OPTIONS.designMotion);
+
+    const renderStyleField = <Value extends string>(
+      label: string,
+      labels: Record<Value, string>,
+      selected: Value,
+      select: (value: Value) => void,
+      groupClassName?: string,
+    ) => (
+      <div className="om-sa-mode-field">
+        <span className="om-sa-popover-label">{label}</span>
+        <div className={cn('om-sa-popover-pills om-parameter-choices', groupClassName)} role="group" aria-label={label}>
+          {(Object.keys(labels) as Value[]).map(value => (
+            <Button
+              key={value}
+              variant="plain"
+              type="button"
+              className="om-sa-popover-pill"
+              aria-pressed={selected === value}
+              data-active={selected === value || undefined}
+              onClick={() => select(value)}
+            >
+              {t(labels[value])}
+            </Button>
+          ))}
+        </div>
+      </div>
+    );
+
+    const renderMotionField = () => renderStyleField(
+      t('Motion'), HTML_DESIGN_MOTION_LABELS, options.designMotion, designMotion => onChange({ designMotion }),
+      'om-sa-two-column-choices',
+    );
+
+    const renderStyleMenu = () => (
+      <Popover
+        open={openMenu === styleMenuKey}
+        onOpenChange={next => setOpenMenu(next ? styleMenuKey : null)}
+        side="top"
+        align="start"
+        initialFocus={false}
+        aria-label={styleTitle}
+        className={settingsClass}
+        trigger={
+          <Button
+            variant="plain"
+            type="button"
+            className="om-sa-composer-top-pill"
+            aria-label={[styleTitle, ...styleParts].join(' · ')}
+            data-active={styleActive || openMenu === styleMenuKey || undefined}
+            data-open={openMenu === styleMenuKey || undefined}
+            disabled={disabled}
+          >
+            <RemixIcon name="brush-line" size={13} />
+            <span className="om-sa-composer-top-pill-label">{styleSummary}</span>
+            <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
+          </Button>
+        }
+      >
+        <div className="om-sa-mode-menu">
+          {isHtml ? (
+            <>
+              {renderStyleField(
+                t('Visual style'), HTML_DESIGN_STYLE_LABELS, options.designStyle, designStyle => onChange({ designStyle }),
+              )}
+              {renderStyleField(
+                t('Theme'), HTML_DESIGN_THEME_LABELS, options.designTheme, designTheme => onChange({ designTheme }),
+                'om-sa-theme-choices',
+              )}
+              {showMotion && renderMotionField()}
+            </>
+          ) : (
+            <>
+              {renderStyleField(
+                t('Visual style'), IMAGE_STYLE_LABELS, options.imageStyle, imageStyle => onChange({ imageStyle }),
+                'om-sa-image-style-choices',
+              )}
+              {renderStyleField(
+                t('Lighting'), IMAGE_LIGHTING_LABELS, options.imageLighting, imageLighting => onChange({ imageLighting }),
+              )}
+              {!hasNativeImageBackground && renderStyleField(
+                t('Background'), IMAGE_BACKGROUND_LABELS, options.imageBackground, imageBackground => onChange({ imageBackground }),
+              )}
+            </>
+          )}
+        </div>
+      </Popover>
+    );
 
     const htmlModuleOptionsSummary = (() => {
       if (activeScenario.id === 'webgl') {
         return `${t(WEBGL_SCENE_LABELS[options.webglScene])} · ${t(WEBGL_INTERACTION_LABELS[options.webglInteraction])}`;
       }
-      if (activeScenario.id === 'web-clone') {
-        return `${t(CLONE_FIDELITY_LABELS[options.cloneFidelity])} · ${t(activeViewport.label)}`;
-      }
+      if (isWebClone) return t('Clone settings');
       if (activeScenario.id === 'live-artifact') {
         return `${t(LIVE_DATA_VIEW_LABELS[options.liveDataView])} · ${t(activeViewport.label)}`;
       }
       return t(activeViewport.label);
     })();
+
+    const renderViewportMenu = () => hasDesignViewportPicker(activeScenario.id) && (
+      <Popover
+        open={openMenu === 'design-viewport'}
+        onOpenChange={next => setOpenMenu(next ? 'design-viewport' : null)}
+        side="top"
+        align="start"
+        initialFocus={false}
+        aria-label={isWebClone ? t('Clone settings') : t('Viewport & layout')}
+        className={settingsClass}
+        trigger={
+          <Button
+            variant="plain"
+            type="button"
+            className="om-sa-composer-top-pill"
+            data-active={
+              options.designViewport !== DEFAULT_MODE_COMPOSER_OPTIONS.designViewport
+              || (isWebClone && (Boolean(cloneHost) || options.cloneFidelity !== DEFAULT_MODE_COMPOSER_OPTIONS.cloneFidelity))
+              || hasCustomWebglSettings
+              || openMenu === 'design-viewport'
+              || undefined
+            }
+            data-open={openMenu === 'design-viewport' || undefined}
+            disabled={disabled}
+          >
+            <span key={isWebClone ? activeScenario.id : activeViewport.id} className="om-sa-pill-swap">
+              <RemixIcon name={isWebClone ? 'global-line' : activeScenario.id === 'webgl' ? 'sparkling-line' : activeViewport.icon} size={13} />
+              {cloneHost && <span className="max-w-32 truncate">{cloneHost}</span>}
+              <span className={cloneHost ? 'max-w-32 shrink-0 truncate' : 'om-sa-composer-top-pill-label'}>
+                {cloneHost && ' · '}{htmlModuleOptionsSummary}
+              </span>
+            </span>
+            <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
+          </Button>
+        }
+      >
+        <div className="om-sa-mode-menu">
+          {activeScenario.id === 'webgl' && (
+            <>
+              {renderStyleField(
+                t('3D scene'), WEBGL_SCENE_LABELS, options.webglScene, webglScene => onChange({ webglScene }),
+                'om-sa-two-column-choices',
+              )}
+              {renderStyleField(
+                t('Interaction'), WEBGL_INTERACTION_LABELS, options.webglInteraction,
+                webglInteraction => onChange({ webglInteraction }),
+              )}
+            </>
+          )}
+          {isWebClone && (
+            <>
+              {renderReferenceUrlField()}
+              {renderStyleField(
+                t('Rebuild mode'), CLONE_FIDELITY_LABELS, options.cloneFidelity,
+                cloneFidelity => onChange({ cloneFidelity }),
+              )}
+            </>
+          )}
+          {activeScenario.id === 'live-artifact' && renderStyleField(
+            t('Data layout'), LIVE_DATA_VIEW_LABELS, options.liveDataView, liveDataView => onChange({ liveDataView }),
+          )}
+          {renderStyleField(
+            t('Viewport'), DESIGN_VIEWPORT_LABELS, options.designViewport,
+            designViewport => onChange({ designViewport }), 'om-sa-four-column-choices',
+          )}
+        </div>
+      </Popover>
+    );
+
+    const imageSceneMenu = (
+      <Popover
+        open={openMenu === 'design-image-scene'}
+        onOpenChange={next => setOpenMenu(next ? 'design-image-scene' : null)}
+        side="top"
+        align="start"
+        initialFocus={false}
+        aria-label={t('Image scene')}
+        className={pickerClass}
+        trigger={
+          <Button
+            variant="plain"
+            type="button"
+            className="om-sa-composer-top-pill"
+            data-active={options.imageScene !== 'text-to-image' || openMenu === 'design-image-scene' || undefined}
+            data-open={openMenu === 'design-image-scene' || undefined}
+            aria-haspopup="listbox"
+            aria-expanded={openMenu === 'design-image-scene'}
+            disabled={disabled}
+          >
+            <span key={activeImageScene.id} className="om-sa-pill-swap">
+              <RemixIcon name={activeImageScene.icon} size={13} />
+              <span className="om-sa-composer-top-pill-label">{t(activeImageScene.label)}</span>
+            </span>
+            <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
+          </Button>
+        }
+      >
+        <div className="om-sa-mode-menu">
+          <div className="om-sa-mode-menu-head">
+            <span className="om-sa-popover-label">{t('Image scene')}</span>
+          </div>
+          <div className="om-sa-game-choice-list" role="listbox" aria-label={t('Image scene')}>
+            {IMAGE_SCENE_CHOICES.map(sc => {
+              const selected = options.imageScene === sc.id;
+              return (
+                <Button
+                  key={sc.id}
+                  variant="plain"
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  data-active={selected || undefined}
+                  className="om-sa-game-choice-row"
+                  onClick={() => {
+                    const nextFilters = preferredImageModelFilters(sc.id, hasInputImage);
+                    const nextAuto = resolveEffectiveMediaModel(
+                      getModelsFor('image', nextFilters),
+                      catalog?.status.routes,
+                      'image',
+                      'auto',
+                      nextFilters,
+                      providers,
+                    );
+                    const primaryNextFilter = nextFilters[0];
+                    const incompatibleExplicit = options.imageModelId !== 'auto'
+                      && Boolean(primaryNextFilter && effectiveImageModel && !primaryNextFilter(effectiveImageModel))
+                      && Boolean(nextAuto);
+                    const nextModelId = incompatibleExplicit ? 'auto' : options.imageModelId;
+                    const nextModel = nextModelId === 'auto' ? nextAuto : effectiveImageModel;
+                    if (nextModel?.id !== effectiveImageModel?.id || nextModelId !== options.imageModelId) {
+                      changeMediaSelection('image', effectiveImageModel, nextModel, {
+                        imageScene: sc.id,
+                        ...(nextModelId !== options.imageModelId ? { imageModelId: nextModelId } : {}),
+                      }, 'imageScene');
+                    } else {
+                      onChange({ imageScene: sc.id });
+                    }
+                    setOpenMenu(null);
+                  }}
+                >
+                  <span className="om-sa-game-choice-visual" aria-hidden="true">
+                    <RemixIcon name={sc.icon} size={15} />
+                  </span>
+                  <span className="om-sa-game-choice-copy">
+                    <span className="om-sa-game-choice-title">
+                      <strong>{t(sc.label)}</strong>
+                    </span>
+                    <span>{t(sc.description)}</span>
+                  </span>
+                  <span className="om-sa-game-choice-check" aria-hidden="true">
+                    {selected && <RemixIcon name="check-line" size={15} />}
+                  </span>
+                </Button>
+              );
+            })}
+          </div>
+        </div>
+      </Popover>
+    );
+
+    const htmlModuleMenu = (
+      <Popover
+        open={openMenu === 'design-module'}
+        onOpenChange={next => setOpenMenu(next ? 'design-module' : null)}
+        side={designSlot === 'header' ? 'bottom' : 'top'}
+        align="start"
+        initialFocus={false}
+        aria-label={t('Design module')}
+        className={pickerClass}
+        trigger={
+          <Button
+            variant="plain"
+            type="button"
+            className={designSlot === 'header' ? 'om-sa-design-inner-pill' : 'om-sa-composer-top-pill'}
+            data-active={designSlot === 'header' ? (openMenu === 'design-module' || undefined) : true}
+            data-open={openMenu === 'design-module' || undefined}
+            aria-haspopup="listbox"
+            aria-expanded={openMenu === 'design-module'}
+            disabled={disabled}
+          >
+            <span key={isHtml ? activeScenario.id : 'image'} className="om-sa-pill-swap">
+              {designSlot !== 'header' && <RemixIcon name={isHtml ? activeScenario.icon : 'image-line'} size={13} />}
+              <span className="om-sa-composer-top-pill-label">{t(isHtml ? activeScenario.label : 'Image design')}</span>
+            </span>
+            <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
+          </Button>
+        }
+      >
+        <div className="om-sa-mode-menu">
+          <div className="om-sa-mode-menu-head">
+            <span className="om-sa-popover-label">{t('Design module')}</span>
+          </div>
+          <div className="om-sa-game-choice-list" role="listbox" aria-label={t('Design module')}>
+            {DESIGN_DECK_ITEMS.map(sc => {
+              const selected = sc.id === 'image' ? !isHtml : isHtml && activeScenario.id === sc.id;
+              return (
+                <Button
+                  key={sc.id}
+                  variant="plain"
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  data-active={selected || undefined}
+                  className="om-sa-game-choice-row"
+                  onClick={() => {
+                    if (sc.id === 'image') onChange({ designFormat: 'image' });
+                    else onChange(designScenarioOptionsPatch(sc.id), ['designScenario']);
+                    setOpenMenu(null);
+                  }}
+                >
+                  <span className="om-sa-game-choice-visual om-sa-design-choice-art" aria-hidden="true">
+                    <DesignDeckArtwork id={sc.id} />
+                  </span>
+                  <span className="om-sa-game-choice-copy">
+                    <span className="om-sa-game-choice-title">
+                      <strong>{t(sc.label)}</strong>
+                    </span>
+                    <span>{t(sc.hint)}</span>
+                  </span>
+                  <span className="om-sa-game-choice-check" aria-hidden="true">
+                    {selected && <RemixIcon name="check-line" size={15} />}
+                  </span>
+                </Button>
+              );
+            })}
+          </div>
+        </div>
+      </Popover>
+    );
+
+    if (designSlot === 'header') {
+      return (
+        <div className="om-sa-composer-top-bar om-sa-design-inner-head" role="group" aria-label={t('Design options')}>
+          {htmlModuleMenu}
+        </div>
+      );
+    }
+
+    if (designSlot === 'footer') {
+      if (!isHtml) {
+        const summary = imageParameters.entries.flatMap(({ standardKey, displayValue, tier }) => {
+          if (tier !== 'primary') return [];
+          if (standardKey === 'count') return [`x${displayValue}`];
+          if (standardKey === 'resolution') return [formatResolutionLabel(displayValue)];
+          if (standardKey === 'aspectRatio' || standardKey === 'size' || standardKey === 'quality') {
+            return [t(displayValue)];
+          }
+          return [];
+        }).join(' · ');
+        return (
+          <div className="om-sa-design-footer-controls" role="group" aria-label={t('Design options')}>
+            {imageSceneMenu}
+            {renderFloatingModelPill({
+              menuKey: 'image-model',
+              modality: 'image',
+              selectedId: options.imageModelId,
+              modelsActive: true,
+              preferredFilter: imageFilter,
+              fallbackLabel: t('Image model'),
+              title: t('Image model'),
+              imageSettings: {
+                summary,
+                panel: (
+                  <ModelParameterPills
+                    key={effectiveImageModel?.id}
+                    inlineParameters={imageParameters}
+                    modality="image"
+                    model={effectiveImageModel}
+                    values={options.imageParams}
+                    hasInputImage={hasInputImage}
+                    openMenu={openMenu}
+                    disabled={disabled}
+                    onOpenMenuChange={next => setOpenMenu(next)}
+                    onChange={(nextParams, field) => onChange({ imageParams: nextParams }, field ? [`imageParams.${field}`] : [])}
+                  />
+                ),
+              },
+              onSelect: (id, nextModel) => {
+                const resolvedNext = nextModel ?? resolveEffectiveMediaModel(
+                  imageModelsList,
+                  catalog?.status.routes,
+                  'image',
+                  id,
+                  imageFilter,
+                  providers,
+                );
+                changeMediaSelection('image', effectiveImageModel, resolvedNext, {
+                  imageModelId: id,
+                }, 'imageModelId');
+              },
+            })}
+
+            {renderStyleMenu()}
+          </div>
+        );
+      }
+
+      return (
+        <div className="om-sa-design-footer-controls" role="group" aria-label={t('Design options')}>
+          {activeScenario.id === 'deck' || activeScenario.id === 'document' ? (
+            <Popover
+              open={openMenu === 'design-deck'}
+              onOpenChange={next => setOpenMenu(next ? 'design-deck' : null)}
+              side="top"
+              align="start"
+              initialFocus={false}
+              aria-label={t(activeScenario.id === 'deck' ? 'Slides' : 'Document')}
+              className={settingsClass}
+              trigger={
+                <Button
+                  variant="plain"
+                  type="button"
+                  className="om-sa-composer-top-pill"
+                  data-active={openMenu === 'design-deck' || undefined}
+                  data-open={openMenu === 'design-deck' || undefined}
+                  disabled={disabled}
+                >
+                  <RemixIcon name={activeScenario.id === 'deck' ? 'slideshow-line' : 'file-text-line'} size={13} />
+                  <span className="om-sa-composer-top-pill-label">
+                    {activeScenario.id === 'deck'
+                      ? `${t('Slides')} · ${slidesLabel}`
+                      : `${t(docFormatLabel)} · ${t(DECK_DENSITY_LABELS[options.deckDensity])}`}
+                  </span>
+                  <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
+                </Button>
+              }
+            >
+              <div className="om-sa-mode-menu">
+                {activeScenario.id === 'deck' ? (
+                  renderStyleField(
+                    t('Slide count'),
+                    { '5-7': '5–7', '8-12': '8–12', '12-16': '12–16', auto: 'Auto' },
+                    options.deckSlides,
+                    deckSlides => onChange({ deckSlides }),
+                    'om-sa-four-column-choices',
+                  )
+                ) : (
+                  renderStyleField(
+                    t('Page format'), DOC_PAPER_LABELS, options.docPaper,
+                    docPaper => onChange({ docPaper, deckFormat: docPaper === 'report' ? 'report' : 'document' }, ['docPaper']),
+                  )
+                )}
+                {renderStyleField(
+                  t('Density'), DECK_DENSITY_LABELS, options.deckDensity, deckDensity => onChange({ deckDensity }),
+                )}
+                {activeScenario.id === 'deck' && (
+                  <label className="flex min-h-8 cursor-pointer items-center justify-between gap-3">
+                    <span className="om-sa-popover-label">{t('Speaker notes')}</span>
+                    <Toggle
+                      label={t('Speaker notes')}
+                      checked={options.deckSpeakerNotes}
+                      disabled={disabled}
+                      onCommit={deckSpeakerNotes => onChange({ deckSpeakerNotes })}
+                    />
+                  </label>
+                )}
+              </div>
+            </Popover>
+          ) : renderViewportMenu()}
+
+          {renderStyleMenu()}
+        </div>
+      );
+    }
 
     return (
       <div className="om-sa-composer-top-bar" role="group" aria-label={t('Design options')}>
@@ -1738,7 +2236,7 @@ export function ModeComposerTopBar({
           align="start"
           initialFocus={false}
           aria-label={t('Design medium')}
-          className="om-sa-mode-popover om-sa-game-choice-popover"
+          className={pickerClass}
           trigger={
             <Button
               variant="plain"
@@ -1826,7 +2324,7 @@ export function ModeComposerTopBar({
               align="start"
               initialFocus={false}
               aria-label={t('Design module')}
-              className="om-sa-mode-popover om-sa-game-choice-popover"
+              className={pickerClass}
               trigger={
                 <Button
                   variant="plain"
@@ -1863,7 +2361,7 @@ export function ModeComposerTopBar({
                         data-active={selected || undefined}
                         className="om-sa-game-choice-row"
                         onClick={() => {
-                          onChange(designScenarioOptionsPatch(sc.id));
+                          onChange(designScenarioOptionsPatch(sc.id), ['designScenario']);
                           setOpenMenu(null);
                         }}
                       >
@@ -1886,8 +2384,6 @@ export function ModeComposerTopBar({
               </div>
             </Popover>
 
-            {activeScenario.id === 'web-clone' && renderDesignReferenceUrlPill(true)}
-
             {/* Pill 3: Contextual layout / format / module-specific options pill */}
             {activeScenario.id === 'deck' || activeScenario.id === 'document' ? (
               <Popover
@@ -1897,7 +2393,7 @@ export function ModeComposerTopBar({
                 align="start"
                 initialFocus={false}
                 aria-label={t(activeScenario.id === 'deck' ? 'Slides' : 'Document')}
-                className="om-sa-mode-popover"
+                className={settingsClass}
                 trigger={
                   <Button
                     variant="plain"
@@ -1922,7 +2418,7 @@ export function ModeComposerTopBar({
                     <>
                       <div className="om-sa-mode-field">
                         <span className="om-sa-popover-label">{t('Length')}</span>
-                        <div className="om-sa-popover-pills">
+                        <div className="om-sa-popover-pills om-parameter-choices om-sa-four-column-choices">
                           {(['5-7', '8-12', '12-16', 'auto'] as const).map(len => (
                             <Button
                               key={len}
@@ -1940,7 +2436,7 @@ export function ModeComposerTopBar({
                       </div>
                       <div className="om-sa-mode-field">
                         <span className="om-sa-popover-label">{t('Speaker notes')}</span>
-                        <div className="om-sa-popover-pills">
+                        <div className="om-sa-popover-pills om-parameter-choices om-sa-two-column-choices">
                           {([true, false] as const).map(include => (
                             <Button
                               key={String(include)}
@@ -1960,7 +2456,7 @@ export function ModeComposerTopBar({
                   ) : (
                     <div className="om-sa-mode-field">
                       <span className="om-sa-popover-label">{t('Page format')}</span>
-                      <div className="om-sa-popover-pills">
+                      <div className="om-sa-popover-pills om-parameter-choices">
                         {(['a4', 'letter', 'report'] as const).map(paper => (
                           <Button
                             key={paper}
@@ -1969,7 +2465,7 @@ export function ModeComposerTopBar({
                             className="om-sa-popover-pill"
                             aria-pressed={options.docPaper === paper}
                             data-active={options.docPaper === paper || undefined}
-                            onClick={() => onChange({ docPaper: paper, deckFormat: paper === 'report' ? 'report' : 'document' })}
+                            onClick={() => onChange({ docPaper: paper, deckFormat: paper === 'report' ? 'report' : 'document' }, ['docPaper'])}
                           >
                             {t(DOC_PAPER_LABELS[paper])}
                           </Button>
@@ -1979,7 +2475,7 @@ export function ModeComposerTopBar({
                   )}
                   <div className="om-sa-mode-field">
                     <span className="om-sa-popover-label">{t('Density')}</span>
-                    <div className="om-sa-popover-pills">
+                    <div className="om-sa-popover-pills om-parameter-choices">
                       {(['visual', 'balanced', 'detailed'] as const).map(density => (
                         <Button
                           key={density}
@@ -1997,249 +2493,10 @@ export function ModeComposerTopBar({
                   </div>
                 </div>
               </Popover>
-            ) : (
-              <Popover
-                open={openMenu === 'design-viewport'}
-                onOpenChange={next => setOpenMenu(next ? 'design-viewport' : null)}
-                side="top"
-                align="start"
-                initialFocus={false}
-                aria-label={t('Viewport & layout')}
-                className="om-sa-mode-popover"
-                trigger={
-                  <Button
-                    variant="plain"
-                    type="button"
-                    className="om-sa-composer-top-pill"
-                    data-active={
-                      options.designViewport !== 'responsive'
-                      || activeScenario.id === 'webgl'
-                      || openMenu === 'design-viewport'
-                      || undefined
-                    }
-                    data-open={openMenu === 'design-viewport' || undefined}
-                    disabled={disabled}
-                  >
-                    <span key={`${activeScenario.id}-${activeViewport.id}`} className="om-sa-pill-swap">
-                      <RemixIcon name={activeScenario.id === 'webgl' ? 'sparkling-line' : activeViewport.icon} size={13} />
-                      <span className="om-sa-composer-top-pill-label">{htmlModuleOptionsSummary}</span>
-                    </span>
-                    <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
-                  </Button>
-                }
-              >
-                <div className="om-sa-mode-menu">
-                  {activeScenario.id === 'webgl' && (
-                    <>
-                      <div className="om-sa-mode-field">
-                        <span className="om-sa-popover-label">{t('3D scene')}</span>
-                        <div className="om-sa-popover-pills">
-                          {(['particles', 'product-3d', 'shader', 'hero'] as const).map(scene => (
-                            <Button
-                              key={scene}
-                              variant="plain"
-                              type="button"
-                              className="om-sa-popover-pill"
-                              aria-pressed={options.webglScene === scene}
-                              data-active={options.webglScene === scene || undefined}
-                              onClick={() => onChange({ webglScene: scene })}
-                            >
-                              {t(WEBGL_SCENE_LABELS[scene])}
-                            </Button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="om-sa-mode-field">
-                        <span className="om-sa-popover-label">{t('Interaction')}</span>
-                        <div className="om-sa-popover-pills">
-                          {(['pointer', 'orbit', 'scroll'] as const).map(ctrl => (
-                            <Button
-                              key={ctrl}
-                              variant="plain"
-                              type="button"
-                              className="om-sa-popover-pill"
-                              aria-pressed={options.webglInteraction === ctrl}
-                              data-active={options.webglInteraction === ctrl || undefined}
-                              onClick={() => onChange({ webglInteraction: ctrl })}
-                            >
-                              {t(WEBGL_INTERACTION_LABELS[ctrl])}
-                            </Button>
-                          ))}
-                        </div>
-                      </div>
-                    </>
-                  )}
-                  {activeScenario.id === 'web-clone' && (
-                    <div className="om-sa-mode-field">
-                      <span className="om-sa-popover-label">{t('Rebuild mode')}</span>
-                      <div className="om-sa-popover-pills">
-                        {(['faithful', 'brand-remix', 'responsive-refresh'] as const).map(mode => (
-                          <Button
-                            key={mode}
-                            variant="plain"
-                            type="button"
-                            className="om-sa-popover-pill"
-                            aria-pressed={options.cloneFidelity === mode}
-                            data-active={options.cloneFidelity === mode || undefined}
-                            onClick={() => onChange({ cloneFidelity: mode })}
-                          >
-                            {t(CLONE_FIDELITY_LABELS[mode])}
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {activeScenario.id === 'live-artifact' && (
-                    <div className="om-sa-mode-field">
-                      <span className="om-sa-popover-label">{t('Data layout')}</span>
-                      <div className="om-sa-popover-pills">
-                        {(['kpi', 'charts', 'table'] as const).map(view => (
-                          <Button
-                            key={view}
-                            variant="plain"
-                            type="button"
-                            className="om-sa-popover-pill"
-                            aria-pressed={options.liveDataView === view}
-                            data-active={options.liveDataView === view || undefined}
-                            onClick={() => onChange({ liveDataView: view })}
-                          >
-                            {t(LIVE_DATA_VIEW_LABELS[view])}
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  <div className="om-sa-mode-field">
-                    <span className="om-sa-popover-label">{t('Viewport')}</span>
-                    <div className="om-sa-popover-pills">
-                      {DESIGN_VIEWPORT_CHOICES.map(item => (
-                        <Button
-                          key={item.id}
-                          variant="plain"
-                          type="button"
-                          className="om-sa-popover-pill"
-                          aria-pressed={options.designViewport === item.id}
-                          data-active={options.designViewport === item.id || undefined}
-                          onClick={() => onChange({ designViewport: item.id })}
-                        >
-                          {t(item.label)}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                  {(activeScenario.id === 'prototype' || activeScenario.id === 'mobile-app') && (
-                    <>
-                      <div className="om-sa-mode-field">
-                        <span className="om-sa-popover-label">{t('Scope')}</span>
-                        <div className="om-sa-popover-pills">
-                          {(['single', 'multi-screen', 'interactive'] as const).map(scope => (
-                            <Button
-                              key={scope}
-                              variant="plain"
-                              type="button"
-                              className="om-sa-popover-pill"
-                              aria-pressed={options.designInteraction === scope}
-                              data-active={options.designInteraction === scope || undefined}
-                              onClick={() => onChange({ designInteraction: scope })}
-                            >
-                              {t(HTML_DESIGN_INTERACTION_LABELS[scope])}
-                            </Button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="om-sa-mode-field">
-                        <span className="om-sa-popover-label">{t('Motion')}</span>
-                        <div className="om-sa-popover-pills">
-                          {(['subtle', 'expressive'] as const).map(motion => (
-                            <Button
-                              key={motion}
-                              variant="plain"
-                              type="button"
-                              className="om-sa-popover-pill"
-                              aria-pressed={options.designMotion === motion}
-                              data-active={options.designMotion === motion || undefined}
-                              onClick={() => onChange({ designMotion: motion })}
-                            >
-                              {t(HTML_DESIGN_MOTION_LABELS[motion])}
-                            </Button>
-                          ))}
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </Popover>
-            )}
+            ) : renderViewportMenu()}
 
             {/* Pill 4: Visual style & Theme */}
-            <Popover
-              open={openMenu === 'design-style'}
-              onOpenChange={next => setOpenMenu(next ? 'design-style' : null)}
-              side="top"
-              align="start"
-              initialFocus={false}
-              aria-label={t('Style & Theme')}
-              className="om-sa-mode-popover"
-              trigger={
-                <Button
-                  variant="plain"
-                  type="button"
-                  className="om-sa-composer-top-pill"
-                  data-active={htmlStyleParts.length > 0 || openMenu === 'design-style' || undefined}
-                  data-open={openMenu === 'design-style' || undefined}
-                  disabled={disabled}
-                >
-                  <RemixIcon name="brush-line" size={13} />
-                  <span className="om-sa-composer-top-pill-label">{htmlStyleSummary}</span>
-                  <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
-                </Button>
-              }
-            >
-              <div className="om-sa-mode-menu">
-                <div className="om-sa-mode-field">
-                  <span className="om-sa-popover-label">{t('Visual style')}</span>
-                  <div className="om-sa-popover-pills">
-                    {(['auto', 'minimal', 'editorial', 'saas', 'bento', 'brutalist'] as const).map(style => (
-                      <Button
-                        key={style}
-                        variant="plain"
-                        type="button"
-                        className="om-sa-popover-pill"
-                        aria-pressed={options.designStyle === style}
-                        data-active={options.designStyle === style || undefined}
-                        onClick={() => onChange({ designStyle: style })}
-                      >
-                        {t(HTML_DESIGN_STYLE_LABELS[style])}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-                <div className="om-sa-mode-field">
-                  <span className="om-sa-popover-label">{t('Theme')}</span>
-                  <div className="om-sa-popover-pills">
-                    {(['auto', 'light', 'dark', 'both'] as const).map(theme => (
-                      <Button
-                        key={theme}
-                        variant="plain"
-                        type="button"
-                        className="om-sa-popover-pill"
-                        aria-pressed={options.designTheme === theme}
-                        data-active={options.designTheme === theme || undefined}
-                        onClick={() => onChange({ designTheme: theme })}
-                      >
-                        {t(HTML_DESIGN_THEME_LABELS[theme])}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </Popover>
-
-            {/* Pill 5: Brand Kit shortcut pill */}
-            {renderBrandKitPill()}
-
-            {/* Pill 6: Import from… pill (when not already shown as Reference URL) */}
-            {activeScenario.id !== 'web-clone' && renderDesignReferenceUrlPill(false)}
+            {renderStyleMenu()}
           </>
         ) : (
           <>
@@ -2251,7 +2508,7 @@ export function ModeComposerTopBar({
               align="start"
               initialFocus={false}
               aria-label={t('Image scene')}
-              className="om-sa-mode-popover om-sa-game-choice-popover"
+              className={pickerClass}
               trigger={
                 <Button
                   variant="plain"
@@ -2304,17 +2561,10 @@ export function ModeComposerTopBar({
                           const nextModelId = incompatibleExplicit ? 'auto' : options.imageModelId;
                           const nextModel = nextModelId === 'auto' ? nextAuto : effectiveImageModel;
                           if (nextModel?.id !== effectiveImageModel?.id || nextModelId !== options.imageModelId) {
-                            onChange({
+                            changeMediaSelection('image', effectiveImageModel, nextModel, {
                               imageScene: sc.id,
                               ...(nextModelId !== options.imageModelId ? { imageModelId: nextModelId } : {}),
-                              imageParams: migrateModelParameters(
-                                effectiveImageModel,
-                                nextModel,
-                                options.imageParams,
-                                'image',
-                                hasInputImage,
-                              ),
-                            });
+                            }, 'imageScene');
                           } else {
                             onChange({ imageScene: sc.id });
                           }
@@ -2358,120 +2608,29 @@ export function ModeComposerTopBar({
                   imageFilter,
                   providers,
                 );
-                onChange({
+                changeMediaSelection('image', effectiveImageModel, resolvedNext, {
                   imageModelId: id,
-                  imageParams: migrateModelParameters(
-                    effectiveImageModel,
-                    resolvedNext,
-                    options.imageParams,
-                    'image',
-                    hasInputImage,
-                  ),
-                });
+                }, 'imageModelId');
               },
             })}
 
-            {/* Pill 4: Style & Mood (prompt-level art direction; avoids duplicating native SSOT background) */}
-            <Popover
-              open={openMenu === 'design-image-style'}
-              onOpenChange={next => setOpenMenu(next ? 'design-image-style' : null)}
-              side="top"
-              align="start"
-              initialFocus={false}
-              aria-label={t('Style & Mood')}
-              className="om-sa-mode-popover"
-              trigger={
-                <Button
-                  variant="plain"
-                  type="button"
-                  className="om-sa-composer-top-pill"
-                  data-active={imageMoodParts.length > 0 || openMenu === 'design-image-style' || undefined}
-                  data-open={openMenu === 'design-image-style' || undefined}
-                  disabled={disabled}
-                >
-                  <RemixIcon name="brush-line" size={13} />
-                  <span className="om-sa-composer-top-pill-label">{imageMoodSummary}</span>
-                  <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
-                </Button>
-              }
-            >
-              <div className="om-sa-mode-menu">
-                <div className="om-sa-mode-field">
-                  <span className="om-sa-popover-label">{t('Visual style')}</span>
-                  <div className="om-sa-popover-pills">
-                    {(['auto', 'photorealistic', 'editorial', '3d-render', 'illustration', 'poster', 'minimalist'] as const).map(style => (
-                      <Button
-                        key={style}
-                        variant="plain"
-                        type="button"
-                        className="om-sa-popover-pill"
-                        aria-pressed={options.imageStyle === style}
-                        data-active={options.imageStyle === style || undefined}
-                        onClick={() => onChange({ imageStyle: style })}
-                      >
-                        {t(IMAGE_STYLE_LABELS[style])}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-                <div className="om-sa-mode-field">
-                  <span className="om-sa-popover-label">{t('Lighting')}</span>
-                  <div className="om-sa-popover-pills">
-                    {(['auto', 'studio', 'natural', 'dramatic', 'neon', 'warm'] as const).map(light => (
-                      <Button
-                        key={light}
-                        variant="plain"
-                        type="button"
-                        className="om-sa-popover-pill"
-                        aria-pressed={options.imageLighting === light}
-                        data-active={options.imageLighting === light || undefined}
-                        onClick={() => onChange({ imageLighting: light })}
-                      >
-                        {t(IMAGE_LIGHTING_LABELS[light])}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-                {!hasNativeImageBackground && (
-                  <div className="om-sa-mode-field">
-                    <span className="om-sa-popover-label">{t('Background')}</span>
-                    <div className="om-sa-popover-pills">
-                      {(['auto', 'transparent', 'solid'] as const).map(bg => (
-                        <Button
-                          key={bg}
-                          variant="plain"
-                          type="button"
-                          className="om-sa-popover-pill"
-                          aria-pressed={options.imageBackground === bg}
-                          data-active={options.imageBackground === bg || undefined}
-                          onClick={() => onChange({ imageBackground: bg })}
-                        >
-                          {t(IMAGE_BACKGROUND_LABELS[bg])}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </Popover>
+            {renderStyleMenu()}
 
             {/* SSOT variable parameter pills derived from the active image model */}
             <ModelParameterPills
               modality="image"
+              popoverClassName="om-parameter-popover"
               model={effectiveImageModel}
               values={options.imageParams}
               hasInputImage={hasInputImage}
               openMenu={openMenu}
               disabled={disabled}
               onOpenMenuChange={next => setOpenMenu(next)}
-              onChange={nextParams => onChange({ imageParams: nextParams })}
+              onChange={(nextParams, field) => onChange({ imageParams: nextParams }, field ? [`imageParams.${field}`] : [])}
             />
 
             {/* Reference image shortcut pill */}
             {renderReferenceImagePill()}
-
-            {/* Brand Kit shortcut pill */}
-            {renderBrandKitPill()}
           </>
         )}
       </div>
@@ -2676,7 +2835,7 @@ export function ModeComposerTopBar({
         </Popover>
 
         {renderBrandKitPill()}
-        {renderReferenceUrlPill(false, t('Import from…'))}
+        {renderReferenceUrlPill()}
       </div>
     );
   }
@@ -2729,7 +2888,7 @@ export function ModeComposerTopBar({
                     data-active={selected || undefined}
                     className="om-sa-game-choice-row"
                     onClick={() => {
-                      onChange(visualizationOptionsPatch(item.id));
+                      onChange(visualizationOptionsPatch(item.id), ['vizType']);
                       setOpenMenu(null);
                     }}
                   >
@@ -2876,7 +3035,7 @@ export function ModeComposerTopBar({
         </Popover>
 
         {renderBrandKitPill()}
-        {renderReferenceUrlPill(false, t('Import from…'))}
+        {renderReferenceUrlPill()}
       </div>
     );
   }
@@ -2904,7 +3063,7 @@ export function ModeComposerTopBar({
           side="top"
           align="start"
           initialFocus={false}
-          aria-label={t('Engine')}
+          aria-label={t('Generation method')}
           className="om-sa-mode-popover"
           trigger={
             <Button
@@ -2924,13 +3083,10 @@ export function ModeComposerTopBar({
           }
         >
           <div className="om-sa-mode-menu">
-            <div className="om-sa-mode-menu-head">
-              <span className="om-sa-popover-label">{t('Engine')}</span>
-            </div>
-            <div className="om-sa-popover-pills">
+            <div className="om-sa-game-choice-list">
               {([
-                { id: 'video' as const, label: 'AI Video', icon: 'clapperboard-line' },
-                { id: 'motion' as const, label: 'Motion graphics', icon: 'movie-line' },
+                { id: 'video' as const, label: t('AI Video'), description: t('Generate a video clip from your prompt.'), icon: 'clapperboard-line' },
+                { id: 'motion' as const, label: t('Motion graphics'), description: t('Create an editable animation. Adjust text and timing later.'), icon: 'movie-line' },
               ]).map(choice => {
                 const selected = choice.id === 'video' ? isVideoModel : !isVideoModel;
                 return (
@@ -2938,9 +3094,8 @@ export function ModeComposerTopBar({
                     key={choice.id}
                     variant="plain"
                     type="button"
-                    className="om-sa-popover-pill"
+                    className="om-sa-game-choice-row"
                     aria-pressed={selected}
-                    data-active={selected || undefined}
                     onClick={() => {
                       onChange(modeId === 'motion'
                         ? { motionEngine: choice.id === 'video' ? 'video-model' : 'motion' }
@@ -2948,8 +3103,14 @@ export function ModeComposerTopBar({
                       setOpenMenu(null);
                     }}
                   >
-                    <RemixIcon name={choice.icon} size={13} />
-                    <span>{t(choice.label)}</span>
+                    <RemixIcon name={choice.icon} size={13} className="shrink-0" />
+                    <span className="om-sa-game-choice-copy">
+                      <span className="om-sa-game-choice-title"><strong>{choice.label}</strong></span>
+                      <span>{choice.description}</span>
+                    </span>
+                    <span className="inline-flex w-4 shrink-0 justify-center" aria-hidden="true">
+                      {selected && <RemixIcon name="check-line" size={15} />}
+                    </span>
                   </Button>
                 );
               })}
@@ -2976,19 +3137,12 @@ export function ModeComposerTopBar({
                   videoFilter,
                   providers,
                 );
-                onChange({
+                changeMediaSelection('video', effectiveVideoModel, resolvedNext, {
                   ...(modeId === 'motion'
                     ? { motionEngine: 'video-model' as const }
                     : { mediaSubMode: 'video' as const }),
                   videoModelId: id,
-                  videoParams: migrateModelParameters(
-                    effectiveVideoModel,
-                    resolvedNext,
-                    options.videoParams,
-                    'video',
-                    hasInputImage,
-                  ),
-                });
+                }, 'videoModelId');
               },
             })}
 
@@ -3000,7 +3154,7 @@ export function ModeComposerTopBar({
               openMenu={openMenu}
               disabled={disabled}
               onOpenMenuChange={next => setOpenMenu(next)}
-              onChange={nextParams => onChange({ videoParams: nextParams })}
+              onChange={(nextParams, field) => onChange({ videoParams: nextParams }, field ? [`videoParams.${field}`] : [])}
             />
 
             <Button
@@ -3091,19 +3245,10 @@ export function ModeComposerTopBar({
                     const nextModel = keepExplicit
                       ? effectiveAudioModel
                       : resolveEffectiveMediaModel(nextList, catalog?.status.routes, 'audio', 'auto', nextFilters, providers);
-                    const migrated = migrateModelParameters(
-                      effectiveAudioModel,
-                      nextModel,
-                      options.audioParams,
-                      'audio',
-                      false,
-                      kind.id,
-                    );
-                    onChange({
+                    changeMediaSelection('audio', effectiveAudioModel, nextModel, {
                       audioType: kind.id,
                       ...(nextModelId !== options.audioModelId ? { audioModelId: nextModelId } : {}),
-                      audioParams: migrated,
-                    });
+                    }, 'audioType');
                     setOpenMenu(null);
                   }}
                 >
@@ -3131,17 +3276,9 @@ export function ModeComposerTopBar({
               audioFilter,
               providers,
             );
-            onChange({
+            changeMediaSelection('audio', effectiveAudioModel, resolvedNext, {
               audioModelId: id,
-              audioParams: migrateModelParameters(
-                effectiveAudioModel,
-                resolvedNext,
-                options.audioParams,
-                'audio',
-                false,
-                options.audioType,
-              ),
-            });
+            }, 'audioModelId');
           },
         })}
 
@@ -3153,7 +3290,7 @@ export function ModeComposerTopBar({
           openMenu={openMenu}
           disabled={disabled}
           onOpenMenuChange={next => setOpenMenu(next)}
-          onChange={nextParams => onChange({ audioParams: nextParams })}
+          onChange={(nextParams, field) => onChange({ audioParams: nextParams }, field ? [`audioParams.${field}`] : [])}
         />
       </div>
     );
@@ -3178,16 +3315,9 @@ export function ModeComposerTopBar({
               imageFilter,
               providers,
             );
-            onChange({
+            changeMediaSelection('image', effectiveImageModel, resolvedNext, {
               imageModelId: id,
-              imageParams: migrateModelParameters(
-                effectiveImageModel,
-                resolvedNext,
-                options.imageParams,
-                'image',
-                hasInputImage,
-              ),
-            });
+            }, 'imageModelId');
           },
         })}
 
@@ -3199,7 +3329,7 @@ export function ModeComposerTopBar({
           openMenu={openMenu}
           disabled={disabled}
           onOpenMenuChange={next => setOpenMenu(next)}
-          onChange={nextParams => onChange({ imageParams: nextParams })}
+          onChange={(nextParams, field) => onChange({ imageParams: nextParams }, field ? [`imageParams.${field}`] : [])}
         />
 
         {renderReferenceImagePill()}
@@ -3580,7 +3710,7 @@ export function ModeComposerTopBar({
                   type="button"
                   className="om-sa-popover-pill"
                   onClick={() => {
-                    onChange({ gameOrientation: null });
+                    onChange({ gameOrientation: null }, []);
                     setOpenMenu(null);
                   }}
                 >
@@ -3614,7 +3744,7 @@ export function ModeComposerTopBar({
                     data-active={selected || undefined}
                     className="om-sa-game-choice-row"
                     onClick={() => {
-                      if (!selected || !options.gamePlayableAd) onChange({ gameOrientation: selected ? null : item.id });
+                      onChange({ gameOrientation: selected && !options.gamePlayableAd ? null : item.id });
                       setOpenMenu(null);
                     }}
                   >
@@ -3637,8 +3767,6 @@ export function ModeComposerTopBar({
             </div>
           </div>
         </Popover>
-        {/* On a new task the Game Studio hero picks the money-making game option; this switch only
-            shows where the hero is not on screen, such as a conversation already under way. */}
         {showPlayableAdSwitch && canChoosePlayableAd(options) && (
           <Tooltip
             label={t('Create an instantly playable portrait game with “Play again” and “Go to store” buttons added automatically.')}
@@ -3680,7 +3808,7 @@ export function ModeComposerControls({
   modeId: SuperAgentCreationModeId;
   options: ModeComposerOptions;
   disabled?: boolean;
-  onChange: (patch: Partial<ModeComposerOptions>) => void;
+  onChange: (patch: Partial<ModeComposerOptions>, explicitKeys?: readonly string[]) => void;
 }) {
   const { t } = useI18n();
   const [openMenu, setOpenMenu] = useState<'params' | null>(null);
@@ -3753,7 +3881,7 @@ export function ModeComposerControls({
           <div className="om-sa-mode-field">
             <span className="om-sa-popover-label">{t('Duration')}</span>
             <div className="om-sa-popover-pills">
-              {(['10s', '15s', '20s', '30s'] as const).map(dur => (
+              {MOTION_DURATIONS.map(dur => (
                 <Button
                   key={dur}
                   variant="plain"
