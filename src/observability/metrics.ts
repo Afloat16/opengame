@@ -206,8 +206,11 @@ function normalizeDependencyOp(op: string): string {
 // Metric Definitions
 // ---------------------------------------------------------------------------
 
+/** Product prefix for metric names exported by this service. */
+export const METRIC_NAME_PREFIX = 'opengame_';
+
 export const httpRequestsTotal = new Counter({
-  name: 'opengame_http_requests_total',
+  name: `${METRIC_NAME_PREFIX}http_requests_total`,
   help: 'Total HTTP requests served by opengame-api.',
   labelNames: ['method', 'route', 'status'] as const,
   registers: [metricsRegistry],
