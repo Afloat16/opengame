@@ -1,6 +1,7 @@
 import { appendVary, buildCompressedStaticResponse, encodeHtmlResponsePayload } from './static-compression.ts';
 import { cloudDesignStudioEnabled, isolatedPreviewOrigin, normalizeHostForOrigin, resolveApiCorsAllowedOrigins, resolveIncomingRequestHost } from './api-origins.ts';
 import { runCloudScenario, registerScenarioBundleRoutes } from './cloud-scenarios.ts';
+import { createCloudLibraryBridge, createDelegatedScenarioStores, type CloudLibraryBridge } from '../services/cloud-scenario-bridge.ts';
 export { mapScenarioErrorToCloudError } from './cloud-scenarios.ts';
 export { cloudDesignStudioEnabled, isolatedPreviewOrigin, resolveApiCorsAllowedOrigins };
 import { createTrailerDispatch, startTrailerCleanup } from '../services/trailer-dispatch.ts';
@@ -571,14 +572,6 @@ export function registerHttpShutdown(
   shutdown.register('http-server', closeServer);
   if (bridge) shutdown.register('cloud-bridge-drain', async () => (await bridge()).drain());
 }
-/** Shelf media the bridge hands to the library after a turn or a conversation upload (OPEND-6234). */
-type CloudLibraryIndexInput = Omit<Parameters<AssetLibraryService['indexShelfFiles']>[0], 'workspaceId'>;
-type CloudLibraryVersionFile = {
-  filename: string;
-  mimeType: string;
-  sizeBytes: number;
-  shelf: { projectId: string; path: string; revision: string; etag?: string };
-};
 /** What a cloud trailer uses of the api (OPEND-6533); mirrors `CloudTrailerServices` in `gateway/cloud/game-trailer.ts`. */
 interface CloudTrailerServices {
   scopedRecording?: ScopedRecording;
@@ -613,11 +606,8 @@ interface CloudBridgeModule {
       find(workspaceId: string, projectId: string): Promise<{ title: string } | null>;
       list?(workspaceId: string, visibility?: AttachableMotionProjectVisibility): Promise<Array<{ id: string; title: string; templateId?: string }>>;
     };
-    library?: {
-      index(workspaceId: string, input: CloudLibraryIndexInput): Promise<unknown>;
-      queueCancelledOutputs(workspaceId: string, projectId: string): Promise<void>;
-      versionFile(workspaceId: string, assetId: string, versionId: string): Promise<CloudLibraryVersionFile | null>;
-    };
+    library?: CloudLibraryBridge;
+    scenarios?: ScenarioStoresByOwner;
     trackingHooks?: CloudTrackingBridgeHooks;
     resolveTrackingActor?: (owner: CloudDataOwner) => Promise<CloudTrackingBridgeActor | null | undefined>;
     trailerServices?: CloudTrailerServices;
@@ -709,6 +699,8 @@ export function amrPilotPatSession(
  * binds its library here when it is created and the bridge reaches it through this indirection.
  */
 let cloudLibraryIndexer: AssetLibraryService | undefined;
+let cloudScenarioStores: ScenarioStoresByOwner | undefined;
+const delegatedCloudScenarioStores = createDelegatedScenarioStores(() => cloudScenarioStores);
 /** The running app's trailer services, bound like the library when the app is created (OPEND-6533). */
 let cloudTrailerServices: CloudTrailerServices | undefined;
 const boundTrailerServices = (): CloudTrailerServices => {
@@ -852,23 +844,8 @@ export function loadCloudBridge(config: Pick<AppConfig,
           }
         : {}),
       motionCatalog: motionAttachmentCatalog(() => cloudMotionCatalog),
-      library: {
-        index: async (workspaceId, input) => cloudLibraryIndexer?.indexShelfFiles({ workspaceId, ...input }),
-        queueCancelledOutputs: async (workspaceId, projectId) => cloudLibraryIndexer?.queueCancelledOutputs(workspaceId, projectId),
-        versionFile: async (workspaceId, assetId, versionId) => {
-          if (!cloudLibraryIndexer) return null;
-          // A version still in S3 is moved to Shelf here, since Pilot reads attachments from Shelf only.
-          const file = await cloudLibraryIndexer
-            .getAssetVersionShelfFile({ workspaceId }, { assetId, versionId })
-            .catch((error: unknown) => {
-              if (error instanceof CloudError && error.status === 404) return null;
-              throw error;
-            });
-          if (!file) return null;
-          const { projectId, path, revision, etag } = file.location;
-          return { filename: file.filename, mimeType: file.mimeType, sizeBytes: file.sizeBytes, shelf: { projectId, path, revision, ...(etag ? { etag } : {}) } };
-        },
-      },
+      scenarios: delegatedCloudScenarioStores,
+      library: createCloudLibraryBridge(() => cloudLibraryIndexer, config.AUTH_MODE),
     });
   })();
   return cloudBridge;
@@ -3978,6 +3955,7 @@ export function createApiApp(deps: CreateApiAppDeps): {
     : cloudPhase1McpCapabilities;
   const publishApprovals = new PublishApprovals(deps.publishApprovalStore ?? new LocalPublishApprovalStore());
   const scenarioStores = createPgScenarioStores(db, storage);
+  cloudScenarioStores = scenarioStores;
   const designStudioEnabled = isCloudBridgeEnabled(config) && cloudDesignStudioEnabled(config, Boolean(db));
   const mcpDispatcher = new McpToolDispatcher(
     config,
