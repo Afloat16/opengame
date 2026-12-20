@@ -2,13 +2,14 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SuperAgentActionCard, SuperAgentChat } from '../../../shared/super-agent';
+import { APPROVAL_CONNECTION_MESSAGE, type SuperAgentActionCard, type SuperAgentChat } from '../../../shared/super-agent';
 import { I18nProvider } from '../i18n/I18n';
+import * as availability from '../gameHostBoundary/availability';
 import { gatewayRequest } from '../motion/gatewayClient';
 import { closeMonetizationGate, getMonetizationGateSnapshot } from '../motion/monetization/monetizationGateBus';
 import { WorkspaceChromeContext, type WorkspaceChrome } from '../motion/WorkspaceChromeContext';
 import { workspacePageHref } from '../motion/workspacePageRouting';
-import { ExecutionTimeline } from './ExecutionTimeline';
+import { ApprovalCard, ExecutionTimeline } from './ExecutionTimeline';
 
 vi.mock('../motion/gatewayClient', () => ({ gatewayRequest: vi.fn(async () => ({ state: 'signed-out', consoleUrl: '' })) }));
 
@@ -75,27 +76,26 @@ const timelineCallbacks = {
 it.each([
   { code: 'quota_exceeded', canContinue: false, guidance: 'top_up', primary: 'Top up credits', secondary: 'Subscription & usage' },
   { code: 'model_not_entitled', canContinue: false, guidance: 'upgrade', primary: 'Choose model', secondary: 'Upgrade plan' },
-] as const)('renders the $code card with its recovery actions and hides Continue', async ({ primary, secondary, ...pilotFailure }) => {
-  const chat = {
-    ...chatWithCards([]),
-    state: 'failed' as const,
-    error: 'An opaque failure message',
-    pilotFailure,
-  };
+] as const)('shows $code actions only with usable billing and always hides Continue', async ({ primary, secondary, ...pilotFailure }) => {
+  const chat = { ...chatWithCards([]), state: 'failed' as const, error: 'An opaque failure message', pilotFailure };
   const openSubscriptionSettings = vi.fn();
   const onChooseModel = vi.fn();
-  container = document.createElement('div');
-  document.body.appendChild(container);
+  container = document.body.appendChild(document.createElement('div'));
   root = createRoot(container);
-  await act(async () => {
-    root!.render(
-      <I18nProvider initialLocale="en">
-        <WorkspaceChromeContext.Provider value={{ openSubscriptionSettings } as WorkspaceChrome}>
-          <ExecutionTimeline {...timelineCallbacks} chat={chat} busy={false} sending={false} onContinue={vi.fn()} onChooseModel={onChooseModel} />
-        </WorkspaceChromeContext.Provider>
-      </I18nProvider>,
-    );
-  });
+  const render = () => act(async () => root!.render(
+    <I18nProvider initialLocale="en">
+      <WorkspaceChromeContext.Provider value={{ openSubscriptionSettings } as WorkspaceChrome}>
+        <ExecutionTimeline {...timelineCallbacks} chat={chat} busy={false} sending={false} onContinue={vi.fn()} onChooseModel={onChooseModel} />
+      </WorkspaceChromeContext.Provider>
+    </I18nProvider>,
+  ));
+  const billing = vi.spyOn(availability, 'useGameBillingAvailable').mockReturnValue(false);
+  try {
+    await render();
+    expect(container.querySelector('.om-sa-action-card, .om-sa-continue-btn')).toBeNull();
+    expect(container.querySelector('.om-sa-error-card')).toBeTruthy();
+  } finally { billing.mockRestore(); }
+  await render();
   const card = container.querySelector('.om-sa-action-card');
   expect(card?.textContent).toContain('An opaque failure message');
   expect(container.querySelector('.om-sa-error-card')).toBeNull();
@@ -125,6 +125,65 @@ it.each(['An ordinary pause', 'A temporary network error'])('keeps Continue usab
   expect(paused?.textContent).toContain('Conversation paused');
   paused?.querySelector('button')?.click();
   expect(onContinue).toHaveBeenCalledOnce();
+});
+
+it('offers only single-operation decisions for a Pilot media approval', async () => {
+  const onApprove = vi.fn();
+  const approval = {
+    id: 'pilot-approval:one', kind: 'generation' as const, title: 'Generate image', detail: '',
+    target: 'test-model', estimatedCredits: 91, singleUse: true,
+  };
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const renderCard = async (sending: boolean, singleUse = true) => {
+    await act(async () => root!.render(
+      <I18nProvider initialLocale="en">
+        <ApprovalCard approval={{ ...approval, singleUse }} sending={sending} onApprove={onApprove} />
+      </I18nProvider>,
+    ));
+  };
+  await renderCard(false);
+  const buttons = () => Array.from(container!.querySelectorAll('button'));
+  expect(buttons().map(button => button.textContent?.trim())).toEqual(['Approve', 'Decline']);
+  expect(container.textContent).toContain('Generate image');
+  expect(container.textContent).toContain('Estimated cost: 91 credits');
+  await act(async () => buttons()[0].click());
+  await act(async () => buttons()[1].click());
+  expect(onApprove.mock.calls).toEqual([[approval.id, true], [approval.id, false]]);
+  await renderCard(true);
+  expect(buttons().every(button => button.disabled)).toBe(true);
+  await renderCard(false, false);
+  expect(buttons().map(button => button.textContent?.trim())).toEqual(['Approve', 'Always allow', 'Decline']);
+});
+
+it('shows the Pilot approval connection hint and individual terminal receipts', async () => {
+  const chat = chatWithCards([]);
+  chat.intent = 'game';
+  chat.state = 'running';
+  chat.messages = chat.messages.filter(message => message.role === 'user');
+  chat.turnActivity = { phase: 'tool', label: APPROVAL_CONNECTION_MESSAGE, startedAt: chat.createdAt, updatedAt: chat.updatedAt };
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const renderChat = () => act(async () => root!.render(
+    <I18nProvider initialLocale="en">
+      <ExecutionTimeline chat={{ ...chat, messages: [...chat.messages] }} busy={chat.state === 'running'} sending={false}
+        onOpenArtifactId={vi.fn()} onPreviewAttachment={vi.fn()} onCopyText={vi.fn()} onApprove={vi.fn()} />
+    </I18nProvider>,
+  ));
+  await renderChat();
+  expect(container.textContent).toContain(APPROVAL_CONNECTION_MESSAGE);
+  chat.state = 'idle';
+  chat.turnActivity = undefined;
+  for (let i = 0; i < 2; i++) {
+    const id = `pilot-approval:${i}`;
+    chat.messages.push({ id, role: 'tool', text: 'Paid media approved.', createdAt: chat.createdAt + i + 1,
+      toolEvent: { callId: id, tool: 'paid_media_approval', label: 'Paid media approval', status: 'completed',
+        summary: 'Paid media approved.', startedAt: chat.createdAt + i + 1, finishedAt: chat.createdAt + i + 1 } });
+  }
+  await renderChat();
+  expect([...container.querySelectorAll('[role="status"]')].filter(el => el.textContent === 'Paid media approved.')).toHaveLength(2);
 });
 
 it('shows paid media policy denials outside the collapsed work log, without a failed step', async () => {
@@ -1498,7 +1557,7 @@ describe('ExecutionTimeline creator-first progressive disclosure', () => {
     expect(container.querySelectorAll('.om-sa-audio-row')).toHaveLength(1);
     expect(container.querySelector('.om-sa-supporting-assets')?.textContent).toContain('配套素材（2）');
     expect(container.querySelector<HTMLButtonElement>('.om-sa-visual-card-trigger')?.title).toContain('GPT Image 2');
-    expect(container.querySelector<HTMLButtonElement>('.om-sa-audio-main')?.title).toContain('Eleven Music v2');
+    expect(container.querySelector<HTMLButtonElement>('.om-sa-audio-main')?.title).toContain('ElevenLabs Music v2');
     expect(container.textContent).not.toContain('account:');
 
     // Deliverables come BEFORE subtle FilesChangedCard on creative turns

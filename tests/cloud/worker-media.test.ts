@@ -14,6 +14,8 @@ import sharp from 'sharp';
 import { verificationBinaries } from '../../scripts/verify-export.ts';
 import { classifyMonetizationGateError } from '../../shared/monetization-gate.ts';
 import { computeProjectRevision } from '../../shared/project-validation.ts';
+import { createDbHandle } from '../../src/db/client.ts';
+import { runMigrations } from '../../src/db/migrate.ts';
 import { PAT_SCOPES } from '../../src/contracts/auth.ts';
 import { CloudError } from '../../src/contracts/errors.ts';
 import {
@@ -50,7 +52,7 @@ import {
   buildShelfIndexJobId,
   buildWaveformPeaksJobId,
   LIBRARY_COPY_JOB_OPTIONS,
-  type QueueService,
+  QueueService,
   validateMediaIngestPayload,
 } from '../../src/infra/queues.ts';
 import { jobChannel, projectChannel } from '../../src/infra/redis.ts';
@@ -117,13 +119,10 @@ import {
   processMediaIngestJob,
   safePublicHttpsFetchToFile,
 } from '../../src/workers/media-ingest.ts';
+import { createFakeDb, InMemoryStorage, JID_A, PID_A, UID_A, WID_A } from './worker-media-fixtures.ts';
 
 const execFileAsync = promisify(execFile);
 
-const WID_A = '11111111-1111-4111-8111-111111111111';
-const PID_A = '22222222-2222-4222-8222-222222222222';
-const UID_A = '33333333-3333-4333-8333-333333333333';
-const JID_A = '44444444-4444-4444-8444-444444444444';
 const JID_B = '55555555-5555-4555-8555-555555555555';
 const SHA_A = 'a'.repeat(64);
 
@@ -163,185 +162,6 @@ async function buildPngWithSdrGamaChunk(): Promise<Buffer> {
   const gamaChunk = makePngChunk('gAMA', gamaData);
   const insertOffset = 8 + 25;
   return Buffer.concat([basePng.subarray(0, insertOffset), gamaChunk, basePng.subarray(insertOffset)]);
-}
-
-class InMemoryStorage implements StoragePort {
-  readonly objects = new Map<string, { bytes: Buffer; contentType: string }>();
-  readonly trace: string[] = [];
-  failDeleteKey?: string;
-  copyObject?: (sourceKey: string, destinationKey: string, contentType?: string) => Promise<void>;
-
-  async putObject(
-    key: string,
-    body: Buffer | Uint8Array | Readable | string,
-    contentType: string,
-  ): Promise<void> {
-    this.trace.push(`put:${key}`);
-    const bytes = Buffer.isBuffer(body)
-      ? Buffer.from(body)
-      : body instanceof Uint8Array
-        ? Buffer.from(body)
-        : typeof body === 'string'
-          ? Buffer.from(body, 'utf8')
-          : await (async () => {
-              const chunks: Buffer[] = [];
-              for await (const chunk of body) {
-                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
-              }
-              return Buffer.concat(chunks);
-            })();
-    this.objects.set(key, { bytes, contentType });
-  }
-
-  async putBlobIfAbsent(key: string, body: Buffer, contentType: string): Promise<{ uploaded: boolean }> {
-    this.trace.push(`putBlobIfAbsent:${key}`);
-    if (this.objects.has(key)) return { uploaded: false };
-    this.objects.set(key, { bytes: Buffer.from(body), contentType });
-    return { uploaded: true };
-  }
-
-  async getObjectBuffer(key: string): Promise<Buffer> {
-    const item = this.objects.get(key);
-    if (!item) throw new Error(`NoSuchKey: ${key}`);
-    return Buffer.from(item.bytes);
-  }
-
-  async getObjectStream(key: string) {
-    const item = this.objects.get(key);
-    if (!item) throw new Error(`NoSuchKey: ${key}`);
-    return {
-      stream: Readable.from([Buffer.from(item.bytes)]),
-      contentLength: item.bytes.byteLength,
-      contentType: item.contentType,
-    };
-  }
-
-  async headObject(key: string) {
-    const item = this.objects.get(key);
-    if (!item) return null;
-    return { contentLength: item.bytes.byteLength, contentType: item.contentType };
-  }
-
-  async deleteObject(key: string): Promise<void> {
-    this.trace.push(`deleteObject:${key}`);
-    if (this.failDeleteKey === key) {
-      throw new Error(`Simulated S3 delete error for ${key}`);
-    }
-    this.objects.delete(key);
-  }
-
-  async deletePrefix(prefix: string): Promise<number> {
-    this.trace.push(`deletePrefix:${prefix}`);
-    let count = 0;
-    for (const key of [...this.objects.keys()]) {
-      if (key.startsWith(prefix)) {
-        this.objects.delete(key);
-        count += 1;
-      }
-    }
-    return count;
-  }
-
-  async presignPut(key: string): Promise<string> {
-    return `https://s3.test/${key}`;
-  }
-
-  async presignGet(key: string): Promise<string> {
-    return `https://s3.test/${key}`;
-  }
-
-  async ensureBucketAndCors(): Promise<void> {}
-}
-
-function createFakeDb(options: {
-  selectQueue?: unknown[][];
-  onUpdate?: (table: unknown, values: unknown) => unknown[];
-  onInsert?: (table: unknown, values: unknown) => unknown[];
-  trace?: string[];
-}) {
-  const queue = [...(options.selectQueue ?? [])];
-  const trace = options.trace ?? [];
-  const makeSelect = () => {
-    let rows: unknown[] | null = null;
-    const resolve = () => {
-      if (rows === null) rows = queue.shift() ?? [];
-      return Promise.resolve(rows);
-    };
-    const chain: Record<string, unknown> = {
-      from() {
-        return chain;
-      },
-      innerJoin() {
-        return chain;
-      },
-      leftJoin() {
-        return chain;
-      },
-      where() {
-        return chain;
-      },
-      orderBy() {
-        return chain;
-      },
-      limit() {
-        return chain;
-      },
-      for() {
-        return chain;
-      },
-      then(ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) {
-        return resolve().then(ok, err);
-      },
-    };
-    return chain;
-  };
-
-  const exec: Record<string, unknown> = {
-    select: () => makeSelect(),
-    execute: async () => {
-      trace.push('db:execute');
-      return [];
-    },
-    insert: (table: unknown) => ({
-      values(values: unknown) {
-        trace.push(`db:insert`);
-        const run = () => Promise.resolve(options.onInsert ? options.onInsert(table, values) : [values]);
-        const chain: Record<string, unknown> = {
-          onConflictDoUpdate: () => chain,
-          returning: () => run(),
-          then: (ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) => run().then(ok, err),
-        };
-        return chain;
-      },
-    }),
-    update: (table: unknown) => ({
-      set(values: unknown) {
-        trace.push(`db:update`);
-        const run = () => Promise.resolve(options.onUpdate ? options.onUpdate(table, values) : [{ id: JID_A }]);
-        const chain: Record<string, unknown> = {
-          where: () => chain,
-          returning: () => run(),
-          then: (ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) => run().then(ok, err),
-        };
-        return chain;
-      },
-    }),
-    delete: () => {
-      const chain: Record<string, unknown> = {
-        where: () => chain,
-        returning: () => Promise.resolve([]),
-        then: (ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) => Promise.resolve([]).then(ok, err),
-      };
-      return chain;
-    },
-    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
-      trace.push('db:tx:begin');
-      const res = await fn(exec as unknown as Database);
-      trace.push('db:tx:commit');
-      return res;
-    },
-  };
-  return exec as unknown as Database;
 }
 
 describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Reference CAS & /tmp cleanup', () => {
@@ -4682,6 +4502,165 @@ describe('worker-media: shelf_index (OPEND-6234)', () => {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   }
+
+  it('requires a completed skipped result before treating a superseded or duplicate-content job as unavailable', async () => {
+    const skipped = { status: 'skipped', reason: 'superseded' };
+    for (const [state, returnvalue, expected] of [
+      ['waiting', undefined, 'pending'],
+      ['active', skipped, 'pending'],
+      ['completed', undefined, 'pending'],
+      ['completed', { status: 'indexed' }, 'pending'],
+      ['completed', { status: 'skipped', reason: 'unknown' }, 'pending'],
+      ['completed', skipped, 'version_unavailable'],
+      ['completed', { status: 'skipped', reason: 'same_content' }, 'version_unavailable'],
+    ] as const) {
+      const queue = Object.assign(Object.create(QueueService.prototype), {
+        mediaIngest: { getJob: async () => ({ name: 'shelf_index', getState: async () => state, returnvalue }) },
+      }) as QueueService;
+      assert.equal(await queue.shelfIndexState('job'), expected);
+    }
+  });
+
+  const connectionString = process.env.OPENMOTION_TEST_DATABASE_URL;
+  it('confirms a generated output only after PostgreSQL stores the active version', {
+    skip: !connectionString,
+  }, async t => {
+    await runMigrations({ connectionString: connectionString! });
+    const { db, pool, close } = createDbHandle({ connectionString: connectionString! });
+    const workspaceId = randomUUID();
+    const user = randomUUID();
+    const library = new FakeLibraryFileStore();
+    const storage = new InMemoryStorage();
+    const jobs: MediaIngestPayloadMap['shelf_index'][] = [];
+    const retained = new Map<string, { name: string; getState(): Promise<string>; returnvalue?: unknown }>();
+    const queue = Object.assign(Object.create(QueueService.prototype), {
+      mediaIngest: { getJob: async (id: string) => retained.get(id) },
+    }) as QueueService;
+    const queues: Pick<QueueService, 'enqueueMediaIngest' | 'shelfIndexState'> = {
+      shelfIndexState: id => queue.shelfIndexState(id),
+      enqueueMediaIngest: async (name, payload) => {
+        assert.equal(name, 'shelf_index');
+        const job = shelfIndexPayloadSchema.parse(payload);
+        const id = buildShelfIndexJobId(workspaceId, job.projectId, job.path, job.etag, job.revision);
+        assert.ok(!retained.has(id), 'a retained job must not be added twice');
+        retained.set(id, { name, getState: async () => 'waiting' });
+        jobs.push(job);
+        return {} as never;
+      },
+    };
+    const service = new AssetLibraryService({ db, storage, library, queues });
+    try {
+      await pool.query('INSERT INTO users(id,oidc_sub,display_name) VALUES ($1,$2,$2)', [user, user]);
+      await pool.query('INSERT INTO workspaces(id,slug,name,owner_user_id) VALUES ($1,$2,$2,$3)', [workspaceId, workspaceId, user]);
+      // Same deterministic large fixture as the Pilot read test.
+      const pixels = Buffer.alloc(2048 * 1152 * 3);
+      let seed = 6869;
+      for (let i = 0; i < 3_950_000; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        pixels[i] = seed >>> 24;
+      }
+      const png = await sharp(pixels, { raw: { width: 2048, height: 1152, channels: 3 } }).png().toBuffer();
+      const older = await sharp(png).resize(32).png().toBuffer();
+      const oldFile = library.seed('conversation-storage', 'assets/test.png', older, 'image/png');
+      const oldInput = {
+        workspaceId, projectId: oldFile.projectId, revision: oldFile.revision, source: 'generated' as const,
+        files: [{ path: oldFile.path, etag: oldFile.etag!, size: oldFile.size }],
+      };
+      const oldPending = await service.indexShelfFiles(oldInput);
+      const oldReceipt = oldPending.receipts[0];
+      assert.equal(oldReceipt.status, 'pending');
+      const oldCheck = () => service.indexShelfFiles({ ...oldInput, checkJobId: oldReceipt.jobId });
+      const oldJob = jobs.shift()!;
+      // The worker can still read the previous revision after the same path is overwritten.
+      const pinned = new FakeLibraryFileStore();
+      pinned.seed(oldFile.projectId, oldFile.path, older, 'image/png');
+      const file = library.seed('conversation-storage', 'assets/test.png', png, 'image/png');
+      const input = {
+        workspaceId, projectId: file.projectId, revision: file.revision, source: 'generated' as const,
+        files: [{ path: file.path, etag: file.etag!, size: file.size }],
+      };
+      const jobId = buildShelfIndexJobId(workspaceId, file.projectId, file.path, file.etag!, file.revision);
+      const index = () => service.indexShelfFiles(input);
+      const check = () => service.indexShelfFiles({ ...input, checkJobId: jobId });
+      const pending = await index();
+      assert.deepEqual(pending, { queued: 1, receipts: [{ path: file.path, status: 'pending', jobId }] });
+      assert.deepEqual(await check(), { ...pending, queued: 0 });
+      assert.deepEqual(await index(), { ...pending, queued: 0 });
+      for (const other of [
+        { projectId: 'different-project' }, { revision: 'different-revision' }, { workspaceId: randomUUID() },
+        { files: [{ ...input.files[0], path: 'assets/other.png' }] },
+        { files: [{ ...input.files[0], etag: 'changed' }] },
+      ]) {
+        await assert.rejects(service.indexShelfFiles({ ...input, ...other, checkJobId: jobId }),
+          (error: unknown) => error instanceof CloudError && error.status === 400 && error.applied === false);
+      }
+      const shelf: NonNullable<MediaIngestDeps['shelf']> = {
+        getLockState: async () => ({ locked: false }),
+        list: async () => ({ revision: file.revision, entries: [{ kind: 'file', ...input.files[0] }] }),
+        stat: async ({ projectId, path }) => {
+          assert.deepEqual([projectId, path], [file.projectId, file.path]);
+          return input.files[0];
+        },
+      };
+      const deps = { db, storage, library, queues, shelf, eventBus: { publish: async () => 1 }, logger: SILENT_LOGGER, workerId: 'receipt' };
+      const rescan = () => processMediaIngestJob(deps, 'index_chat_outputs', { workspaceId, projectId: file.projectId });
+      await rescan();
+      assert.equal(jobs.length, 1, 'cancel scan shares the retained import job');
+      const versions = async () => (await pool.query('SELECT id, sha256 FROM asset_versions WHERE workspace_id=$1', [workspaceId])).rows;
+      assert.notEqual(oldReceipt.jobId, jobId);
+      const stale = await handleShelfIndexJob({ ...deps, library: pinned }, oldJob);
+      assert.deepEqual(stale, { status: 'skipped', reason: 'superseded' });
+      retained.set(oldReceipt.jobId, { name: 'shelf_index', getState: async () => 'completed', returnvalue: stale });
+      const replaced = { queued: 0, receipts: [{ path: file.path, status: 'failed', reason: 'version_unavailable' }] };
+      assert.deepEqual(await oldCheck(), replaced);
+      assert.deepEqual(await oldCheck(), replaced);
+      assert.deepEqual(await service.indexShelfFiles(oldInput), replaced);
+      assert.deepEqual(await versions(), []);
+      assert.deepEqual(await check(), { ...pending, queued: 0 });
+      const badFile = library.seed(file.projectId, 'assets/invalid.png', 'invalid', 'image/png');
+      const badInput = { ...input, revision: badFile.revision, files: [{ path: badFile.path, etag: badFile.etag!, size: badFile.size }] };
+      const badPending = await service.indexShelfFiles(badInput);
+      const receipt = badPending.receipts[0];
+      assert.equal(receipt.status, 'pending');
+      const badCheck = () => service.indexShelfFiles({ ...badInput, checkJobId: receipt.jobId });
+      const failed = await handleShelfIndexJob(deps, jobs[1]);
+      assert.deepEqual(failed, { status: 'skipped', reason: 'not_media' });
+      retained.set(receipt.jobId, { name: 'shelf_index', getState: async () => 'completed', returnvalue: failed });
+      const rejected = await badCheck();
+      assert.deepEqual(rejected, { queued: 0, receipts: [{ path: badFile.path, status: 'failed', reason: 'not_media' }] });
+      assert.deepEqual(await service.indexShelfFiles(badInput), rejected);
+      retained.set(receipt.jobId, { name: 'shelf_index', getState: async () => 'failed' });
+      assert.deepEqual((await badCheck()).receipts, [{ path: badFile.path, status: 'failed', reason: 'worker_failed' }]);
+      retained.delete(receipt.jobId);
+      assert.deepEqual(await badCheck(), { ...badPending, queued: 0 });
+      assert.deepEqual(await versions(), []);
+      const result = await handleShelfIndexJob(deps, jobs[0]);
+      assert.equal(result.status, 'indexed');
+      assert.deepEqual(await handleShelfIndexJob(deps, jobs[0]), {
+        status: 'skipped', reason: 'unchanged', assetId: result.assetId, versionId: result.versionId,
+      });
+      assert.deepEqual(await versions(), [{ id: result.versionId, sha256: createHash('sha256').update(png).digest('hex') }]);
+      const confirmed = await check();
+      assert.deepEqual(confirmed, { queued: 0, receipts: [
+        { path: file.path, status: 'confirmed', assetId: result.assetId, versionId: result.versionId },
+      ] });
+      assert.deepEqual(await index(), confirmed);
+      assert.deepEqual(await oldCheck(), replaced, 'the new version cannot confirm the superseded input');
+      await rescan();
+      assert.deepEqual(await check(), confirmed, 'cancel scan preserves the active receipt');
+      await pool.query('UPDATE assets SET trashed=true, trashed_at=now() WHERE id=$1', [result.assetId]);
+      const unavailable = await check();
+      t.diagnostic(JSON.stringify({ pending, replaced, badPending, rejected, confirmed, unavailable, versions: await versions() }));
+      assert.deepEqual(unavailable, { queued: 0, receipts: [
+        { path: file.path, status: 'failed', reason: 'version_unavailable' },
+      ] });
+      assert.equal(jobs.length, 2);
+    } finally {
+      await pool.query('DELETE FROM workspaces WHERE id=$1', [workspaceId]);
+      await pool.query('DELETE FROM users WHERE id=$1', [user]);
+      await close();
+    }
+  });
 
   it('lists media the Agent made in a conversation outputs project as generated (OPEND-6755)', async () => {
     assert.equal(shelfIndexPayloadSchema.safeParse({
