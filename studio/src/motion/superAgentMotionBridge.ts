@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import type { BrowserPickedElement } from '../../../shared/browser';
 import type {
   SuperAgentEditorElementSelection,
@@ -6,6 +7,25 @@ import type {
 } from '../../../shared/super-agent';
 
 export const SA_MOTION_REQUEST_ATTACH_EVENT = 'om:sa-motion-request-attach';
+
+// The same-origin editor exposes a slot only while its header is mounted.
+export const SA_MOTION_TOOLBAR_EVENT = 'om:sa-motion-toolbar';
+
+export const motionLayoutPresets = [
+  ['fit', 'Fit timeline to content'],
+  ['preview', 'Focus preview'],
+  ['edit', 'Restore default layout'],
+] as const;
+export type MotionLayoutPreset = typeof motionLayoutPresets[number][0];
+
+export interface MotionToolbarHost {
+  slot: HTMLDivElement;
+  layout: {
+    disabled: boolean;
+    selectedPreset: MotionLayoutPreset;
+    selectPreset: (preset: MotionLayoutPreset) => void;
+  };
+}
 
 export type MotionClipSummary = SuperAgentMotionClipSelection;
 
@@ -92,17 +112,52 @@ export type MotionBridgeParentCommand =
       token: string;
       command: 'sync-theme';
       theme: 'light' | 'dark';
+    }
+  | {
+      type: 'om:sa-motion-command';
+      token: string;
+      command: 'sync-generating';
+      generating: boolean;
     };
+
+let motionBridgeGenerating = false;
+const motionBridgeGeneratingListeners = new Set<() => void>();
+
+export function setMotionBridgeGenerating(next: boolean): void {
+  const normalized = Boolean(next);
+  if (motionBridgeGenerating === normalized) return;
+  motionBridgeGenerating = normalized;
+  for (const listener of motionBridgeGeneratingListeners) listener();
+}
+
+export function getMotionBridgeGenerating(): boolean {
+  return motionBridgeGenerating;
+}
+
+function subscribeMotionBridgeGenerating(listener: () => void): () => void {
+  motionBridgeGeneratingListeners.add(listener);
+  return () => {
+    motionBridgeGeneratingListeners.delete(listener);
+  };
+}
+
+export function useMotionBridgeGenerating(): boolean {
+  return useSyncExternalStore(
+    subscribeMotionBridgeGenerating,
+    getMotionBridgeGenerating,
+    () => false,
+  );
+}
 
 export function getSuperAgentMotionEmbedConfig(
   search = typeof window !== 'undefined' ? window.location.search : '',
-): { enabled: true; token: string } | null {
+): { enabled: true; token: string; projectListInitiallyCollapsed: boolean } | null {
   if (typeof window === 'undefined' || window.parent === window) return null;
   const sp = new URLSearchParams(search);
   if (sp.get('superAgent') !== '1') return null;
   const token = sp.get('saBridge')?.trim() || '';
   if (!token) return null;
-  return { enabled: true, token };
+  return { enabled: true, token, projectListInitiallyCollapsed: sp.get('projectList') === 'collapsed' };
 }
 
 export function postMotionBridgeMessage(message: MotionBridgeIframeMessage): void {
