@@ -109,3 +109,44 @@ test('unreadable timeline storage still requires valid scalar time bounds', () =
   doc.accessors[0].type = 'VEC3';
   assert.throws(() => inspectGlb(pack(doc, binary)), /Unsupported animation time accessor/);
 });
+
+test('bounds cannot replace missing views, buffers or embedded bytes', () => {
+  const { doc, binary, bytes } = fixture('dense');
+  doc.accessors[0].bufferView = 99;
+  assert.throws(() => inspectGlb(pack(doc, binary)), /buffer view/);
+  doc.accessors[0].bufferView = 0;
+  doc.bufferViews[0].buffer = 99;
+  assert.throws(() => inspectGlb(pack(doc, binary)), /animation buffer/);
+  const noBin = bytes.subarray(0, bytes.length - binary.length - 8);
+  noBin.writeUInt32LE(noBin.length, 8);
+  assert.throws(() => inspectGlb(noBin), /embedded buffer/);
+});
+
+test('sparse and meshopt storage must fit the supplied bytes', () => {
+  const { doc, binary } = fixture('sparse');
+  doc.bufferViews[1].byteLength = 2;
+  assert.throws(() => inspectGlb(pack(doc, binary)), /Truncated/);
+  for (const kind of ['EXT_meshopt_compression', 'KHR_meshopt_compression'] as const) {
+    const asset = fixture(kind);
+    asset.doc.bufferViews[0].extensions[kind].byteOffset = asset.binary.length;
+    assert.throws(() => inspectGlb(pack(asset.doc, asset.binary)), /Truncated/);
+  }
+});
+
+test('timeline bounds must agree with the number of keys at float32 precision', () => {
+  for (const kind of ['sparse', 'EXT_meshopt_compression'] as const) {
+    const { doc, binary } = fixture(kind);
+    for (const count of [0, -1, 1.5, 1]) {
+      doc.accessors[0].count = count;
+      assert.throws(() => inspectGlb(pack(doc, binary)), /Unsupported animation time accessor/);
+    }
+    doc.accessors[0].count = 2;
+    doc.accessors[0].min = [2.0000001];
+    assert.throws(() => inspectGlb(pack(doc, binary)), /Unsupported animation time accessor/);
+  }
+  const { doc, binary } = fixture('sparse');
+  binary[0] = 0;
+  doc.accessors[0].count = doc.accessors[1].count = 1;
+  doc.accessors[0].min = [2];
+  assert.deepEqual(inspectGlb(pack(doc, binary)).animations, [{ name: 'translate', duration: 0 }]);
+});
