@@ -184,7 +184,7 @@ export function SoundComposer({
   const hostedPlanUpgrade = cloudWeb && cloudProvider && !selected && !cloudMediaLocked && cloudProvider.mediaEntitlement !== 'included'
     ? upgradePlan(account)
     : undefined;
-  const cloudFreeUpgradeSubmit = Boolean(hostedPlanUpgrade && hasEntitlementModalListeners());
+  const cloudFreeUpgradeSubmit = Boolean(hostedPlanUpgrade && compatible.length > 0 && hasEntitlementModalListeners());
   const entitlementGate = hostedPlanUpgrade
     ? (
       <FreePlanGenerationGate
@@ -828,7 +828,7 @@ export function SoundComposer({
                         className="om-button h-auto"
                         onClick={openModelSettings}
                       >
-                        {t('Model gateway')}
+                        {t('Model settings')}
                       </Button>
                     )}
                   </div>
