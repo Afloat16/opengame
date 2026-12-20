@@ -1,199 +1,50 @@
+import { isAgentQuotaExhausted } from '../shared/agent-quota.ts';
 import { templateEntries } from '../shared/template-attribution.ts';
+import { isPilotModelAuthFailedMessage } from '../shared/pilot-errors.ts';
+import { isGameAssetCatalogKind } from '../shared/registries/types.ts';
 import { uuid } from './core.ts';
 import {
+  extractErrorSource,
+  extractHttpStatus,
+  extractInvalidReason,
+  extractUpstreamErrorCode,
+  safeCapabilityId,
+} from './media-tool-params.ts';
+import {
   actionSets,
-  approvedCapabilityIds,
   assetImportErrorCodes,
   capabilityExecutorKinds,
   invalidFields,
   kernelStudioIds,
-  mcpCallerSurfaces,
-  mediaGenerationAccountPlans,
-  mediaGenerationAspectRatios,
-  mediaGenerationCancelPhases,
-  mediaGenerationInvalidParams,
-  mediaGenerationInvalidReasons,
-  mediaGenerationResolutions,
-  mediaGenerationUpstreamErrorCodes,
   mediaModalities,
   targets,
   toolDimensions,
   toolErrorCodes,
   validationRules,
   type KernelStudioId,
-  type McpCallerSurface,
-  type MediaGenerationAccountPlan,
-  type MediaGenerationAspectRatio,
-  type MediaGenerationCancelPhase,
   type MediaGenerationErrorCategory,
   type MediaGenerationErrorCode,
   type MediaGenerationFailurePhase,
-  type MediaGenerationInvalidParam,
-  type MediaGenerationInvalidReason,
-  type MediaGenerationResolution,
   type MediaGenerationRouteChannel,
-  type MediaGenerationUpstreamErrorCode,
   type SuperAgentErrorCode,
   type SuperAgentErrorDetail,
   type SuperAgentErrorDomain,
 } from './tool-field-enums.ts';
 
 export * from './tool-field-enums.ts';
-
-export function normalizeMcpCallerSurface(raw: unknown): McpCallerSurface | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = raw.trim().toLowerCase();
-  return (mcpCallerSurfaces as readonly string[]).includes(normalized)
-    ? normalized as McpCallerSurface
-    : undefined;
-}
-
-const approvedCapabilityIdSet: ReadonlySet<string> = new Set(approvedCapabilityIds);
-export function safeCapabilityId(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return approvedCapabilityIdSet.has(trimmed) ? trimmed : 'other';
-}
-
-export function normalizeAccountPlan(plan: unknown): MediaGenerationAccountPlan | undefined {
-  if (typeof plan !== 'string') return undefined;
-  const normalized = plan.trim().toLowerCase();
-  if (!normalized) return undefined;
-  return (mediaGenerationAccountPlans as readonly string[]).includes(normalized)
-    ? normalized as MediaGenerationAccountPlan
-    : 'unknown';
-}
-
-export function normalizeCancelPhase(phase: unknown): MediaGenerationCancelPhase {
-  if (typeof phase !== 'string') return 'unknown';
-  const normalized = phase === 'provider-queue'
-    ? 'provider_queue'
-    : phase === 'queued_busy'
-      ? 'queued'
-      : phase;
-  return (mediaGenerationCancelPhases as readonly string[]).includes(normalized)
-    ? normalized as MediaGenerationCancelPhase
-    : 'unknown';
-}
-
-export function normalizeAspectRatio(raw: unknown): MediaGenerationAspectRatio | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return undefined;
-  return (mediaGenerationAspectRatios as readonly string[]).includes(normalized)
-    ? normalized as MediaGenerationAspectRatio
-    : 'other';
-}
-
-export function normalizeResolution(raw: unknown): MediaGenerationResolution | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return undefined;
-  return (mediaGenerationResolutions as readonly string[]).includes(normalized)
-    ? normalized as MediaGenerationResolution
-    : 'other';
-}
-
-export function extractRequestedMediaParams(parameters?: Record<string, unknown>) {
-  if (!parameters || typeof parameters !== 'object') return {};
-  const output = parameters.output && typeof parameters.output === 'object' && !Array.isArray(parameters.output)
-    ? parameters.output as Record<string, unknown>
-    : undefined;
-  const rawDuration = parameters.duration ?? parameters.duration_seconds;
-  const parsedDuration = typeof rawDuration === 'number'
-    ? rawDuration
-    : typeof rawDuration === 'string' && /^\d+(?:\.\d+)?s?$/i.test(rawDuration.trim())
-      ? Number(rawDuration.trim().replace(/s$/i, ''))
-      : undefined;
-  const requested_duration_sec = parsedDuration !== undefined && Number.isFinite(parsedDuration) && parsedDuration >= 0 && parsedDuration <= 600
-    ? Math.round(parsedDuration)
-    : undefined;
-  const requested_aspect_ratio = normalizeAspectRatio(parameters.aspect_ratio ?? parameters.ratio ?? output?.aspect_ratio);
-  const requested_resolution = normalizeResolution(parameters.resolution ?? output?.resolution);
-  const requested_audio = typeof parameters.generate_audio === 'boolean' ? parameters.generate_audio : undefined;
-  return {
-    ...(requested_duration_sec !== undefined ? { requested_duration_sec } : {}),
-    ...(requested_aspect_ratio ? { requested_aspect_ratio } : {}),
-    ...(requested_resolution ? { requested_resolution } : {}),
-    ...(requested_audio !== undefined ? { requested_audio } : {}),
-  };
-}
-
-export function extractHttpStatus(error: unknown): number | undefined {
-  if (!error || typeof error !== 'object') return undefined;
-  const raw = (error as { status?: unknown }).status;
-  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : undefined;
-}
-
-export function extractCodexExitCode(error: unknown): number | undefined {
-  if (!error || typeof error !== 'object') return undefined;
-  const raw = (error as { exitCode?: unknown }).exitCode;
-  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= -2_147_483_648 && raw <= 4_294_967_295
-    ? raw
-    : undefined;
-}
-
-export function extractErrorSource(error: unknown): 'api' | 'storage' | 'download' | 'local' | undefined {
-  if (!error || typeof error !== 'object') return undefined;
-  const raw = (error as { errorSource?: unknown }).errorSource;
-  return raw === 'api' || raw === 'storage' || raw === 'download' || raw === 'local' ? raw : undefined;
-}
-
-const upstreamErrorCodeSet: ReadonlySet<string> = new Set(mediaGenerationUpstreamErrorCodes);
-export function normalizeUpstreamErrorCode(raw: unknown): MediaGenerationUpstreamErrorCode | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return undefined;
-  return upstreamErrorCodeSet.has(normalized) ? normalized as MediaGenerationUpstreamErrorCode : 'other';
-}
-
-export function extractUpstreamErrorCode(error: unknown): MediaGenerationUpstreamErrorCode | undefined {
-  if (!error || typeof error !== 'object') return undefined;
-  const record = error as { upstreamCode?: unknown };
-  // Only read explicit upstreamCode attached by gateway/account error parsers; never read Node/undici errno strings.
-  return normalizeUpstreamErrorCode(record.upstreamCode);
-}
-
-const invalidParamSet: ReadonlySet<string> = new Set(mediaGenerationInvalidParams);
-const invalidReasonSet: ReadonlySet<string> = new Set(mediaGenerationInvalidReasons);
-
-export function normalizeInvalidParam(raw: unknown): MediaGenerationInvalidParam | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return undefined;
-  if (invalidParamSet.has(normalized)) return normalized as MediaGenerationInvalidParam;
-  const firstSegment = normalized.split('.')[0];
-  return firstSegment && invalidParamSet.has(firstSegment)
-    ? firstSegment as MediaGenerationInvalidParam
-    : undefined;
-}
-
-export function extractInvalidParam(error: unknown): MediaGenerationInvalidParam | undefined {
-  if (!error || typeof error !== 'object') return undefined;
-  const direct = normalizeInvalidParam((error as { invalidParam?: unknown }).invalidParam);
-  if (direct) return direct;
-  const wrapped = (error as { cause?: unknown }).cause;
-  return wrapped && typeof wrapped === 'object'
-    ? normalizeInvalidParam((wrapped as { invalidParam?: unknown }).invalidParam)
-    : undefined;
-}
-
-function normalizeInvalidReason(raw: unknown): MediaGenerationInvalidReason | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const normalized = raw.trim().toLowerCase();
-  return invalidReasonSet.has(normalized) ? normalized as MediaGenerationInvalidReason : undefined;
-}
-
-export function extractInvalidReason(error: unknown): MediaGenerationInvalidReason | undefined {
-  if (!error || typeof error !== 'object') return undefined;
-  const direct = normalizeInvalidReason((error as { invalidReason?: unknown }).invalidReason);
-  if (direct) return direct;
-  const wrapped = (error as { cause?: unknown }).cause;
-  return wrapped && typeof wrapped === 'object'
-    ? normalizeInvalidReason((wrapped as { invalidReason?: unknown }).invalidReason)
-    : undefined;
-}
+export {
+  extractCodexExitCode,
+  extractErrorSource,
+  extractHttpStatus,
+  extractInvalidParam,
+  extractInvalidReason,
+  extractRequestedMediaParams,
+  extractUpstreamErrorCode,
+  normalizeAccountPlan,
+  normalizeCancelPhase,
+  normalizeMcpCallerSurface,
+  safeCapabilityId,
+} from './media-tool-params.ts';
 
 
 function normalizeKernelStudio(raw: unknown): KernelStudioId | undefined {
@@ -241,8 +92,8 @@ export function resolveKernelToolStudioId(tool: string, input: unknown, result?:
     return undefined;
   }
   if (tool === 'opendesign_catalog') {
-    if (args.kind === 'models_2d' || args.kind === 'models_3d') return 'media';
-    if (args.kind === 'design_systems') return 'design';
+    if (isGameAssetCatalogKind(args.kind)) return 'media';
+    if (args.kind === 'design_systems' || args.kind === 'scenarios' || args.kind === 'craft') return 'design';
     if (args.kind === 'community') return 'game';
     if (args.kind === 'workflows' && typeof args.id === 'string') {
       const domain = args.id.split('/')[0];
@@ -320,9 +171,9 @@ export function resolveCanonicalMcpToolName(rawTool: string, input: unknown, res
     case 'opendesign_show_templates':
       return 'motion_show_template_recommendations';
     case 'opendesign_catalog': {
-      if (kind === 'design_systems') return 'motion_design_catalog';
+      if (kind === 'design_systems' || kind === 'scenarios' || kind === 'craft') return 'motion_design_catalog';
       if (kind === 'community') return 'motion_game_community';
-      if (kind === 'models_2d' || kind === 'models_3d') return 'motion_asset_manage';
+      if (isGameAssetCatalogKind(kind)) return 'motion_asset_manage';
       if (kind === 'templates') {
         if (studio === 'design') return 'motion_design_catalog';
         if (action === 'get') return 'motion_get_template';
@@ -351,6 +202,7 @@ export function resolveCanonicalMcpToolName(rawTool: string, input: unknown, res
     case 'opendesign_verify': {
       if (studio === 'game') {
         if (verifier === 'validate') return 'motion_game_validate';
+        if (verifier === 'compliance') return 'motion_game_compliance_audit';
         if (verifier === 'playtest') return 'motion_game_playtest';
         if (verifier === 'simulate') return 'motion_game_simulate';
       }
@@ -391,6 +243,7 @@ export function resolveCanonicalMcpToolName(rawTool: string, input: unknown, res
     }
     case 'opendesign_studio_action': {
       if (studio === 'game') {
+        if (action === 'customize') return 'motion_game_customize';
         if (action === 'capture_cover') return 'motion_game_capture_cover';
         if (action === 'trailer') return 'motion_game_trailer';
         if (action === 'tune') return 'motion_game_tune';
@@ -400,7 +253,12 @@ export function resolveCanonicalMcpToolName(rawTool: string, input: unknown, res
         if (action === 'export' || action === 'import' || action === 'open_in') return 'motion_design_project';
       }
       if (studio === 'motion') {
-        if (action === 'export') return 'motion_export_request';
+        if (action === 'export') {
+          const params = args.params && typeof args.params === 'object' && !Array.isArray(args.params)
+            ? args.params as Record<string, unknown>
+            : undefined;
+          return params?.subAction === 'cancel' ? 'motion_export_cancel' : 'motion_export_request';
+        }
         if (action === 'canvas') return 'motion_edit_project';
         if (action === 'work_round') return 'motion_open_preview';
         if (action === 'archive') return 'motion_project_archive';
@@ -435,6 +293,7 @@ export function toolInputFields(tool: string, input: unknown) {
   const args = input && typeof input === 'object' && !Array.isArray(input)
     ? input as {
       action?: unknown;
+      subAction?: unknown;
       verifier?: unknown;
       target?: unknown;
       kind?: unknown;
@@ -467,12 +326,13 @@ export function toolInputFields(tool: string, input: unknown) {
               : tool === 'opendesign_publish' && args.target === 'cloud_web'
                 ? 'publish'
                 : undefined;
+  const inputAction = tool === 'openmotion_game_customize' ? args.subAction : args.action;
   const rawAction =
     tool === 'opendesign_verify'
       ? args.verifier
       : tool === 'opendesign_publish'
         ? (args.action ?? params?.subAction ?? params?.action ?? params?.command ?? defaultAction)
-        : (args.action === undefined ? defaultAction : args.action);
+        : (inputAction === undefined ? defaultAction : inputAction);
   const action = actions.find(value => value === rawAction);
   const target = tool === 'openmotion_open_preview'
     ? targets.find(value => value === (args.target === undefined ? 'project' : args.target))
@@ -566,12 +426,54 @@ function isTerminatedTransportText(lower: string): boolean {
   return trimmed === 'terminated' || /\b(?:stream|connection|socket)\s+terminated\b/.test(trimmed);
 }
 
+function isConnectTimeoutError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur && typeof cur === 'object'; depth++) {
+    const rec = cur as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    if (rec.code === 'UND_ERR_CONNECT_TIMEOUT' || rec.name === 'ConnectTimeoutError') return true;
+    if (typeof rec.message === 'string' && rec.message.toLowerCase().includes('connect timeout')) return true;
+    cur = rec.cause;
+  }
+  return typeof error === 'string' && error.toLowerCase().includes('connect timeout');
+}
+
+function isLowLevelNetworkError(
+  error: unknown,
+  lower: string,
+  causeKind: ReturnType<typeof inspectWrappedCause>,
+): boolean {
+  if (causeKind === 'network') return true;
+  const localCode = error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : '';
+  if (/^(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_TLS_|ERR_SSL_|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET|CLOSED|DESTROYED))/.test(localCode)) {
+    return true;
+  }
+  return lower.includes('fetch failed')
+    || isTerminatedTransportText(lower)
+    || lower.includes('premature close')
+    || lower.includes('other side closed')
+    || lower.includes('econnreset')
+    || lower.includes('etimedout')
+    || lower.includes('enotfound')
+    || lower.includes('econnrefused')
+    || lower.includes('eai_again')
+    || lower.includes('socket hang up')
+    || lower.includes('public dns')
+    || lower.includes('check your connection');
+}
+
 function inspectWrappedCause(error: unknown): 'timeout' | 'worker_interrupted' | 'provider_unavailable' | 'local_storage' | 'network' | undefined {
   let cur: unknown = error && typeof error === 'object' && 'cause' in error ? (error as { cause?: unknown }).cause : undefined;
   for (let depth = 0; depth < 3 && cur && typeof cur === 'object'; depth++) {
     const rec = cur as { name?: unknown; code?: unknown; killed?: unknown; signal?: unknown; message?: unknown; cause?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
     const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
+    if (
+      code === 'UND_ERR_CONNECT_TIMEOUT'
+      || rec.name === 'ConnectTimeoutError'
+      || msg.includes('connect timeout')
+    ) return 'network';
     if (
       rec.name === 'TimeoutError'
       || code === 'ETIMEDOUT'
@@ -696,6 +598,15 @@ export function mediaGenerationError(error: unknown, phase?: string): MediaGener
   if (lower.startsWith('save_not_available:')) return 'SAVE_UNAVAILABLE';
   if (lower.includes('asset_media_runtime_not_ready') || lower.includes('native_runtime_not_ready')) return 'NATIVE_RUNTIME_MISSING';
   if (upstreamCode === 'codex_network_error') return 'NETWORK_ERROR';
+  // Circuit-open messages embed the triggering failure code (e.g. "(timeout)"),
+  // so check the explicit circuit-open signal before loose timeout text matching.
+  if (upstreamCode === 'codex_circuit_open' || lower.startsWith('codex_image_circuit_open:')) {
+    return 'PROVIDER_UNAVAILABLE';
+  }
+  // TCP/TLS connect timeouts (before any HTTP exchange) are local/proxy network errors, not server/generation timeouts.
+  if (status === undefined && !upstreamCode && isConnectTimeoutError(error)) {
+    return 'NETWORK_ERROR';
+  }
   // Timeouts (local deadline, subprocess kill timeout, or remote timeout/expiry) take precedence over generic phase buckets.
   if (
     upstreamCode === 'timeout'
@@ -728,6 +639,9 @@ export function mediaGenerationError(error: unknown, phase?: string): MediaGener
   if (phase === 'uploading' && (source === 'storage' || lower.includes('reference upload storage') || lower.includes('reference image put failed'))) return 'UPLOAD_FAILED';
   if (phase === 'downloading' || source === 'download') {
     if (status === 401 && upstreamCode === 'unauthorized') return 'AUTH_REJECTED';
+    if (status === undefined && !upstreamCode && isLowLevelNetworkError(error, lower, causeKind)) {
+      return 'NETWORK_ERROR';
+    }
     return 'DOWNLOAD_FAILED';
   }
   if (
@@ -768,8 +682,6 @@ export function mediaGenerationError(error: unknown, phase?: string): MediaGener
     || upstreamCode === 'codex_forbidden'
     || upstreamCode === 'codex_tool_unsupported'
     || upstreamCode === 'codex_sandbox_error'
-    || upstreamCode === 'codex_circuit_open'
-    || lower.startsWith('codex_image_circuit_open:')
     || extractInvalidReason(error) === 'model_unavailable'
   ) return 'PROVIDER_UNAVAILABLE';
   if (upstreamCode === 'unauthorized' || upstreamCode === 'codex_proxy_auth_required' || upstreamCode === 'codex_auth_required' || status === 401) return 'AUTH_REJECTED';
@@ -858,7 +770,6 @@ const superAgentClosedModelStream = /stream_closed|stream ended before message_s
 const superAgentIncompatibleCli = /flags? provided but not defined|(?:unknown|unrecognized|unsupported) (?:flag|option)|requires git-bash|needs a cli version that supports/;
 const superAgentSpawnError = /spawn (?:einval|eacces|enoent|eperm|enoexec|enametoolong|unknown)\b|could not start agent process|unsupported cli shim|not a standard npm\/pnpm wrapper/;
 
-const superAgentQuotaExhausted = /usage limit|credit balance|insufficient_quota|insufficient (?:balance|credits?|funds)|out of credits|quota exceeded|exceeded your (?:current )?quota|\b402\b|payment required/;
 const superAgentContextLimit = /context length|context_length|context window|prompt is too long|max_tokens|turn limit|maximum context/;
 // 5xx other than 502/503/504, which stay network/proxy failures.
 const superAgentUpstreamServerError = /(?:api error|status(?: code)?|http(?: status)?)[ :]+5(?:0[015-9]|[1-9][0-9])\b|internal server error/;
@@ -873,9 +784,13 @@ function superAgentErrorProp(reported: Error | undefined, key: 'exitCode' | 'exi
 
 function superAgentErrorFields(error: unknown) {
   const reported = error instanceof Error ? error : undefined;
-  const source = reported?.cause instanceof Error ? reported.cause : reported;
-  const rawCode = source && 'code' in source && typeof source.code === 'string' ? source.code : '';
-  const status = source && 'status' in source && typeof source.status === 'number' ? source.status : undefined;
+  const cause = reported?.cause instanceof Error ? reported.cause : undefined;
+  const rawCode = [reported, cause]
+    .map(item => (item && 'code' in item && typeof item.code === 'string' ? item.code : ''))
+    .find(Boolean) ?? '';
+  const status = [reported, cause]
+    .map(item => (item && 'status' in item && typeof item.status === 'number' ? item.status : undefined))
+    .find(value => value !== undefined);
   const message = reported?.message ?? (typeof error === 'string' ? error : '');
   const exitCodeRaw = superAgentErrorProp(reported, 'exitCode');
   const exitSignalRaw = superAgentErrorProp(reported, 'exitSignal');
@@ -883,7 +798,9 @@ function superAgentErrorFields(error: unknown) {
   const exitCode = Number.isSafeInteger(exitCodeRaw) && exitCodeRaw !== 0 ? exitCodeRaw as number : undefined;
   const exitSignal = typeof exitSignalRaw === 'string' && /^SIG[A-Z0-9]{1,12}$/.test(exitSignalRaw) ? exitSignalRaw : undefined;
   const rpcCode = Number.isSafeInteger(rpcCodeRaw) ? rpcCodeRaw as number : undefined;
-  return { rawCode: rawCode.toUpperCase(), text: message.toLowerCase(), status, exitCode, exitSignal, rpcCode };
+  const text = message.toLowerCase();
+  const quotaExhausted = isAgentQuotaExhausted(text, rawCode, status);
+  return { rawCode: rawCode.toUpperCase(), text, quotaExhausted, status, exitCode, exitSignal, rpcCode };
 }
 
 /**
@@ -906,6 +823,9 @@ export function superAgentErrorSignature(error: unknown): string | undefined {
 
 const superAgentModelUnavailable = /\bmodel\b[^\n]{0,60}\b(?:not found|does not exist|unavailable)\b/i;
 const superAgentModelAccountUnsupported = /\bmodel\b[^\n]{0,160}\bis not supported by the selected account\b/;
+const superAgentModelNotSupported = /\bmodel\b[^\n]{0,160}\b(?:is not supported|not supported|unsupported)\b/;
+const superAgentModelServiceError = /\b(?:model_service_error|model_error|model_not_found|no_model|unknown_model|model_unavailable|model_not_supported)\b/;
+const superAgentUpstreamServiceUnavailable = /\bservice\s+(?:is\s+)?(?:temporarily\s+)?unavailable\b|\btemporarily\s+unavailable\b/;
 
 function isEarlySuperAgentNetworkError(rawCode: string, status: number | undefined, text: string): boolean {
   return rawCode === 'ECONNRESET'
@@ -913,8 +833,12 @@ function isEarlySuperAgentNetworkError(rawCode: string, status: number | undefin
     || rawCode === 'ECONNABORTED'
     || rawCode === 'ENOTFOUND'
     || rawCode === 'EAI_AGAIN'
+    || rawCode === 'NETWORK'
     || rawCode === 'NETWORK_ERROR'
     || rawCode === 'STREAM_CLOSED'
+    || rawCode === 'STREAM_ERROR'
+    || rawCode === 'UPSTREAM_UNAVAILABLE'
+    || rawCode === 'WORKER_RETRY'
     || status === 502 || status === 503 || status === 504
     || /http(?: status)?[ :]+50[234]\b|\b50[234]\s+(?:bad gateway|service unavailable|gateway time-?out)\b/i.test(text)
     || text.includes('econnreset')
@@ -928,17 +852,37 @@ function isEarlySuperAgentNetworkError(rawCode: string, status: number | undefin
 
 export function superAgentError(error: unknown, cancelled = false): SuperAgentErrorCode {
   if (cancelled) return 'ABORTED';
-  const { rawCode, status, text, exitCode, exitSignal, rpcCode } = superAgentErrorFields(error);
+  const { rawCode, status, text, exitCode, exitSignal, rpcCode, quotaExhausted } = superAgentErrorFields(error);
+  if (quotaExhausted) return 'TURN_FAILED';
+  // Pilot model authorization is not a local Agent account sign-in error.
+  if (isPilotModelAuthFailedMessage(text)) return 'TURN_FAILED';
+  if (
+    rawCode === 'MODEL_NOT_ENTITLED'
+    || rawCode === 'MODEL_ERROR'
+    || rawCode === 'MODEL_NOT_FOUND'
+    || rawCode === 'NO_MODEL'
+    || rawCode === 'MODEL_UNAVAILABLE'
+    || rawCode === 'UNKNOWN_MODEL'
+    || rawCode === 'INVALID_MODEL'
+    || rawCode === 'UNSUPPORTED_MODEL'
+    || rawCode === 'MODEL_SERVICE_ERROR'
+    || rawCode === 'BAD_REQUEST'
+  ) return 'MODEL_ERROR';
+  if (
+    rawCode === 'SKILLS_UNAVAILABLE'
+    || rawCode === 'PILOT_UNAVAILABLE'
+    || rawCode === 'RUNTIME_UNAVAILABLE'
+  ) return 'RUNTIME_UNAVAILABLE';
   // JSON-RPC -32000 is a generic implementation-defined server error (agents use it for auth, missing sessions and
   // more), so it is reported only through error_signature and never decides the category on its own.
   // Classify explicit transport/gateway network failures before generic "abort" wording so
   // errors like "ECONNRESET: request aborted" or "HTTP 502: aborted" are not miscounted as user aborts.
   if (isEarlySuperAgentNetworkError(rawCode, status, text)) return 'NETWORK_ERROR';
   if (text.includes('abort') || text.includes('cancel') || text.includes('conversation stopped')) return 'ABORTED';
-  if (text.includes('restart') || text.includes('interrupted')) return 'INTERRUPTED';
-  if (text.includes('timeout') || text.includes('timed out') || rawCode === 'ETIMEDOUT') return 'TIMEOUT';
+  if (text.includes('restart') || text.includes('interrupted') || rawCode === 'INTERRUPTED') return 'INTERRUPTED';
+  if (text.includes('timeout') || text.includes('timed out') || rawCode === 'ETIMEDOUT' || rawCode === 'TIMEOUT') return 'TIMEOUT';
   if (/\b401\b/.test(text) || /\b403\b/.test(text) || text.includes('auth') || text.includes('login') || text.includes('sign in to') || text.includes('please sign in') || text.includes('credential') || text.includes('api key') || text.includes('unauthorized') || text.includes('expired token')) return 'AUTH_ERROR';
-  if (/\b429\b/.test(text) || text.includes('rate limit') || text.includes('too many requests') || text.includes('quota') || text.includes('high demand')) return 'RATE_LIMITED';
+  if (status === 429 || rawCode === 'RATE_LIMITED' || /\b429\b/.test(text) || text.includes('rate limit') || text.includes('too many requests') || text.includes('high demand')) return 'RATE_LIMITED';
   if (/^(?:EINVAL|EACCES|EPERM|ENOEXEC|ENAMETOOLONG)$/.test(rawCode) || superAgentSpawnError.test(text) || superAgentIncompatibleCli.test(text)) return 'SPAWN_FAILED';
   if (
     superAgentMalformedResponse.test(text)
@@ -947,12 +891,25 @@ export function superAgentError(error: unknown, cancelled = false): SuperAgentEr
     || text.includes('model not found')
     || superAgentModelUnavailable.test(text)
     || superAgentModelAccountUnsupported.test(text)
+    || superAgentModelNotSupported.test(text)
+    || superAgentModelServiceError.test(text)
+    || text.includes('invalid model') || text.includes('unsupported model') || text.includes('rejected the selected model')
+    || superAgentContextLimit.test(text)
+    || text.includes('overloaded') || text.includes('invalid_request_error')
   ) return 'MODEL_ERROR';
-  if (superAgentClosedModelStream.test(text) || rawCode === 'STREAM_CLOSED' || text.includes('workspace routing discovery') || rawCode === 'NETWORK_ERROR') return 'NETWORK_ERROR';
+  if (
+    superAgentClosedModelStream.test(text)
+    || text.includes('workspace routing discovery')
+    || /\b50[234]\b/.test(text)
+    || superAgentUpstreamServerError.test(text)
+    || superAgentUpstreamServiceUnavailable.test(text)
+  ) return 'NETWORK_ERROR';
   // Standard JSON-RPC faults (parse error, invalid request, method not found, invalid params); -32603 stays unclassified.
   if (rpcCode !== undefined && rpcCode >= -32_700 && rpcCode <= -32_600 && rpcCode !== -32_603) return 'PROTOCOL_ERROR';
   if (
     rawCode === 'ENOENT'
+    || rawCode === 'RUNTIME_UNAVAILABLE'
+    || rawCode === 'PILOT_UNAVAILABLE'
     || text.includes('bwrap:') || text.includes('bad interpreter')
     || text.includes('bridge') || text.includes('offline') || text.includes('unavailable')
     || text.includes('not installed') || text.includes('not found') || text.includes('no longer installed')
@@ -961,14 +918,7 @@ export function superAgentError(error: unknown, cancelled = false): SuperAgentEr
   if (
     text.includes('network')
     || text.includes('proxy') || text.includes('tls') || text.includes('ssl')
-    || /\b50[234]\b/.test(text)
   ) return 'NETWORK_ERROR';
-  if (
-    text.includes('invalid model') || text.includes('unsupported model') || text.includes('rejected the selected model')
-    || superAgentContextLimit.test(text)
-    || text.includes('overloaded') || text.includes('invalid_request_error')
-  ) return 'MODEL_ERROR';
-  if (superAgentUpstreamServerError.test(text)) return 'NETWORK_ERROR';
   if (
     text.includes('invalid agent protocol') || text.includes('did not return a sessionid')
     || text.includes('json-rpc') || text.includes('parse error') || text.includes('stream output exceeded limit')
@@ -987,7 +937,9 @@ export function superAgentErrorAttribution(error: unknown, cancelled = false): S
   if (cancelled) {
     return { error_code, error_domain: 'user_cancelled', error_detail: 'user_aborted' };
   }
-  const { rawCode, status, text } = superAgentErrorFields(error);
+  const { rawCode, status, text, quotaExhausted } = superAgentErrorFields(error);
+  if (quotaExhausted) return { error_code, error_domain: 'user_env', error_detail: 'quota_exhausted' };
+  if (rawCode === 'MODEL_NOT_ENTITLED') return { error_code, error_domain: 'user_env', error_detail: 'unknown' };
   if (text.includes('agent conversation stopped')) {
     return { error_code, error_domain: 'user_cancelled', error_detail: 'user_aborted' };
   }
@@ -1013,7 +965,7 @@ export function superAgentErrorAttribution(error: unknown, cancelled = false): S
   if (error_code === 'MODEL_ERROR' && superAgentModelAccountUnsupported.test(text)) {
     return { error_code, error_domain: 'user_env', error_detail: 'model_account_unsupported' };
   }
-  if (error_code === 'NETWORK_ERROR' && (rawCode === 'STREAM_CLOSED' || superAgentClosedModelStream.test(text))) {
+  if (error_code === 'NETWORK_ERROR' && (rawCode === 'STREAM_CLOSED' || rawCode === 'STREAM_ERROR' || superAgentClosedModelStream.test(text))) {
     return { error_code, error_domain: 'external_upstream', error_detail: 'model_stream_closed' };
   }
   if (text.includes('ram low') && error_code === 'TURN_FAILED') {
@@ -1025,17 +977,18 @@ export function superAgentErrorAttribution(error: unknown, cancelled = false): S
   if (text.includes('high demand') || text.includes('overloaded')) {
     return { error_code, error_domain: 'external_upstream', error_detail: 'upstream_overloaded' };
   }
-  if ((error_code === 'RATE_LIMITED' || error_code === 'TURN_FAILED' || error_code === 'PROCESS_EXITED') && superAgentQuotaExhausted.test(text)) {
-    // The user's own Agent account ran out of plan usage or credits. error_code stays as classified (billing keeps TURN_FAILED).
-    return { error_code, error_domain: 'user_env', error_detail: 'quota_exhausted' };
-  }
   if (error_code === 'RATE_LIMITED') {
     return { error_code, error_domain: 'external_upstream', error_detail: 'rate_limited' };
   }
   if (error_code === 'MODEL_ERROR' && superAgentContextLimit.test(text)) {
     return { error_code, error_domain: 'client', error_detail: 'model_context_limit' };
   }
-  if (error_code === 'NETWORK_ERROR' && superAgentUpstreamServerError.test(text)) {
+  if (error_code === 'NETWORK_ERROR' && (
+    superAgentUpstreamServerError.test(text)
+    || superAgentUpstreamServiceUnavailable.test(text)
+    || rawCode === 'UPSTREAM_UNAVAILABLE'
+    || rawCode === 'WORKER_RETRY'
+  )) {
     return { error_code, error_domain: 'external_upstream', error_detail: 'upstream_server_error' };
   }
   if (text.includes('already has an active writer')) {
@@ -1155,6 +1108,7 @@ export function gameResultStatusIsLifecycle(tool: string, input?: unknown) {
   if (args.studio !== 'game') return false;
   if (tool === 'opendesign_present' && args.target === 'artifact') return true;
   if (tool === 'opendesign_project_read' && args.action === 'get') return true;
+  if (tool === 'opendesign_file_write' && args.action === 'write') return true;
   if (tool === 'opendesign_project_write' && ['create', 'update_meta', 'set_status', 'duplicate'].includes(String(args.action ?? ''))) {
     return true;
   }

@@ -1,3 +1,4 @@
+import { isDeferredP2Error } from '../motion/p2Deferred';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   findScenario,
@@ -39,7 +40,7 @@ export function countPendingJobs(run: ScenarioRun | null): number {
   let total = 0;
   for (const step of Object.values(run.steps)) {
     for (const iteration of step.iterations) {
-      if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running')) {
+      if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running' || iteration.job.state === 'cancelling')) {
         total += 1;
       }
     }
@@ -51,7 +52,7 @@ export function countStepPendingJobs(state: ScenarioStepState | undefined): numb
   if (!state) return 0;
   let total = 0;
   for (const iteration of state.iterations) {
-    if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running')) {
+    if (iteration.job && (iteration.job.state === 'queued' || iteration.job.state === 'running' || iteration.job.state === 'cancelling')) {
       total += 1;
     }
   }
@@ -80,15 +81,17 @@ export type UseScenarioRunOptions = {
   onToast: Pick<ReturnType<typeof useToast>, 'showToast'>['showToast'];
   onNewPoolItems?: (ids: string[]) => void;
   briefSaveRef?: BriefSaveRef;
+  resumeLatest?: boolean;
 };
 
 export type UseScenarioRunResult = ScenarioRunApi & {
   scenario: ScenarioDefinition;
   run: ScenarioRun | null;
   loading: boolean;
+  deferred: boolean;
   error: string | null;
   pendingJobs: number;
-  startNewRun: () => Promise<ScenarioRun>;
+  startNewRun: (options?: { brief?: Record<string, string> }) => Promise<ScenarioRun>;
   reload: () => void;
 };
 
@@ -111,6 +114,7 @@ export function useScenarioRun({
   onToast,
   onNewPoolItems,
   briefSaveRef,
+  resumeLatest = true,
 }: UseScenarioRunOptions): UseScenarioRunResult {
   const scenario = useMemo(
     () => findScenario(scenarioId) ?? scenarioDefinitions[0],
@@ -118,7 +122,8 @@ export function useScenarioRun({
   );
 
   const [run, setRunState] = useState<ScenarioRun | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(runId) || resumeLatest);
+  const [deferred, setDeferred] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [reloadToken, setReloadToken] = useState(0);
@@ -152,6 +157,12 @@ export function useScenarioRun({
   const applyRun = useCallback((next: ScenarioRun | null, detectNewPool = false) => {
     const prev = runRef.current;
     if (detectNewPool && prev && next && prev.id === next.id) {
+      for (const [stepId, state] of Object.entries(next.steps)) {
+        const current = state.iterations.find(item => item.id === state.activeIterationId) ?? state.iterations.at(-1);
+        if (current?.job?.state !== 'failed') continue;
+        const previous = prev.steps[stepId]?.iterations.find(item => item.id === current.id);
+        if (previous?.job?.state !== 'failed') onToastRef.current(current.job.error || tRef.current('Generation failed.'), 'error', 'feedback');
+      }
       const prevIds = new Set(prev.pool.map(item => item.id));
       const added = next.pool.filter(item => !prevIds.has(item.id)).map(item => item.id);
       if (added.length > 0) {
@@ -191,7 +202,7 @@ export function useScenarioRun({
     ensurePromiseRef.current = null;
   }, [scenarioId]);
 
-  const startNewRun = useCallback((): Promise<ScenarioRun> => {
+  const startNewRun = useCallback((options?: { brief?: Record<string, string> }): Promise<ScenarioRun> => {
     if (newRunPromiseRef.current) return newRunPromiseRef.current;
     const intent = 'create-new-run';
     beginBusy(intent);
@@ -199,6 +210,7 @@ export function useScenarioRun({
       await briefSaveRef?.current?.();
       const res = await scenarioClient.create({
         requestId: makeScenarioRequestId('new'),
+        ...(options?.brief ? { brief: options.brief } : {}),
         scenarioId,
         locale,
       });
@@ -222,6 +234,13 @@ export function useScenarioRun({
 
   // Initial load & runId changes.
   useEffect(() => {
+    if (!runId && !resumeLatest) {
+      applyRun(null, false);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
     let cancelled = false;
 
     // Skip redundant fetch if the requested runId is already loaded for this scenario.
@@ -279,7 +298,14 @@ export function useScenarioRun({
         setLoading(false);
       } catch (err) {
         if (cancelled) return;
+        if (isDeferredP2Error(err)) {
+          setDeferred(true);
+          setError(null);
+          setLoading(false);
+          return;
+        }
         const message = err instanceof Error ? err.message : tRef.current('Could not load workflow');
+        setDeferred(false);
         setError(message);
         setLoading(false);
       }
@@ -289,7 +315,7 @@ export function useScenarioRun({
     return () => {
       cancelled = true;
     };
-  }, [applyRun, reloadToken, runId, scenarioId]);
+  }, [applyRun, reloadToken, resumeLatest, runId, scenarioId]);
 
   const ensureRun = useCallback(async (): Promise<ScenarioRun> => {
     if (runRef.current && runRef.current.scenarioId === scenarioId) {
@@ -318,12 +344,13 @@ export function useScenarioRun({
     return promise;
   }, [applyRun, beginBusy, endBusy, locale, scenarioId]);
 
-  const refresh = useCallback(async (): Promise<void> => {
+  const refresh = useCallback((options?: { throwOnError?: boolean }): Promise<void> => {
     if (refreshPromiseRef.current) {
-      return refreshPromiseRef.current;
+      // fail-open: Passive refresh suppresses background read errors.
+      return options?.throwOnError ? refreshPromiseRef.current : refreshPromiseRef.current.catch(() => {});
     }
     const current = runRef.current;
-    if (!current) return;
+    if (!current) return Promise.resolve();
     const promise = (async () => {
       try {
         const hasPending = countPendingJobs(current) > 0;
@@ -332,14 +359,13 @@ export function useScenarioRun({
         if (runRef.current?.id === res.run.id) {
           applyRun(res.run, true);
         }
-      } catch {
-        // Background refresh failures stay silent; explicit user actions surface errors.
       } finally {
         refreshPromiseRef.current = null;
       }
     })();
     refreshPromiseRef.current = promise;
-    return promise;
+    // fail-open: Passive refresh stays quiet; task reconciliation sets throwOnError to surface failed reads.
+    return options?.throwOnError ? promise : promise.catch(() => {});
   }, [applyRun]);
 
   const mutate = useCallback(
@@ -502,6 +528,7 @@ export function useScenarioRun({
     scenario,
     run,
     loading,
+    deferred,
     error,
     pendingJobs,
     busy,

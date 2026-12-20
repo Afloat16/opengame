@@ -1,4 +1,6 @@
+import { findTechniqueStudio } from './studio-catalog.ts';
 import type { CapabilityDefinition } from './capability-registry.ts';
+import { legacyLocalizedModelHubSlug, parseLocalizedModelHubPath } from './localized-model-hub.ts';
 import { isWorkspaceSettingsPage } from './workspace-url.ts';
 
 /**
@@ -9,6 +11,7 @@ import { isWorkspaceSettingsPage } from './workspace-url.ts';
 export const RESERVED_BACKEND_PREFIXES = [
   '/api',
   '/motion-api',
+  '/cloud-api',
   '/design-api',
   '/mcp',
   '/mcp-ui',
@@ -22,6 +25,8 @@ export const RESERVED_BACKEND_PREFIXES = [
   '/__hyperframes_config',
 ] as const;
 
+export const MOTION_RUNTIME_CONFIG_ROUTE = '/api/motion/runtime-config';
+
 /**
  * Explicit allowlist of Studio SPA route prefixes served with `studio/build/index.html`.
  * Keeping an allowlist (instead of a blind wildcard) guarantees unknown backend routes,
@@ -30,7 +35,6 @@ export const RESERVED_BACKEND_PREFIXES = [
 export const SPA_ROUTE_PREFIXES = [
   '/',
   '/explore',
-  '/agent',
   '/create',
   '/motion',
   '/cinema',
@@ -41,6 +45,7 @@ export const SPA_ROUTE_PREFIXES = [
   '/scenarios',
   '/game',
   '/skills',
+  '/plugins',
   '/models',
   '/model-hub',
   '/assets',
@@ -49,6 +54,8 @@ export const SPA_ROUTE_PREFIXES = [
   '/mcp-setup',
   '/templates',
   '/editor',
+  '/agent',
+  '/404',
 ] as const;
 
 /**
@@ -74,6 +81,89 @@ function decodeSegment(segment: string): string {
   }
 }
 
+const gameHome = '/studios/game';
+
+// Preview, share and asset URLs belong to their services.
+function gameBookmark(pathname: string): { path: string; slug?: string } | null {
+  if (!/^\/(?:studios\/)?game(?:\/|$)/.test(pathname)) return null;
+  const path = normalizePathname(pathname);
+  if (/^\/(?:studios\/)?game(?:\/app)?$/.test(path)) return { path: gameHome };
+  if (/^\/(?:studios\/)?game(?:\/app)?\/explore$/.test(path)) return { path: '/explore' };
+  const match = /^\/(?:studios\/)?game\/(?:(?:app\/)?editor|play)\/([^/]+)$/.exec(path);
+  if (!match) return null;
+  const id = decodeSegment(match[1]);
+  if (!id.trim() || id === '.' || id === '..' || /[\\/%]|^[a-z]:/i.test(id)
+    || Array.from(id).some(char => char.charCodeAt(0) < 32) || NON_SPA_FILE_EXTENSION.test(id)) return null;
+  return path.includes('/play/') ? { path: gameHome, slug: id } : { path: '/editor/' + encodeURIComponent(id) };
+}
+
+export function gameBookmarkRedirect(pathname: string, search: string, hash = ''): string | null {
+  const query = new URLSearchParams(search);
+  const root = pathname === '/' && query.get('page') === 'game';
+  if (root && findTechniqueStudio('game')?.scenes.some(id => id === query.get('scene'))) return null;
+  const bookmark = root ? { path: gameHome, slug: undefined } : gameBookmark(pathname);
+  if (!bookmark) return null;
+  const home = bookmark.path === gameHome;
+  const game = bookmark.slug || query.get('game') || query.get('id');
+  if (pathname === gameHome && !query.has('id') && !query.has('page')) return null;
+  // Retain the original order and encoding of unrelated query fields, including duplicate attribution keys.
+  const fields = search.replace(/^\?/, '').split('&').filter(field => {
+    if (!field) return false;
+    const key = new URLSearchParams(field).keys().next().value;
+    if (key === 'project' && bookmark.path.startsWith('/editor/')) return false;
+    return key !== 'page' && (!home || (key !== 'id' && key !== 'game'));
+  });
+  if (home && game) fields.push(new URLSearchParams({ game }).toString());
+  return bookmark.path + (fields.length ? '?' + fields.join('&') : '') + hash;
+}
+
+// Match gameStudioPath in od-platform/registry/ogsd-game.ts. Other descendants
+// (including the video scenes) are served by the original Studio.
+function isMountedGamePath(pathname: string): boolean {
+  if (!pathname.startsWith(gameHome)) return false;
+  const suffix = pathname.slice(gameHome.length);
+  if (/^(?:\/explore)?\/?$/.test(suffix)) return true;
+  const segment = /^\/(?:editor|play)\/([^/]+)\/?$/.exec(suffix)?.[1];
+  // The gateway only allows escaped spaces and non-ASCII bytes in these IDs.
+  if (!segment || /%(?!20|[89a-f])/i.test(segment)) return false;
+  try {
+    // The mounted Game router also requires object IDs without outer whitespace.
+    const id = decodeURIComponent(segment);
+    return id.trim() === id && /^[\p{L}\p{M}\p{N}_~ -]+$/u.test(id);
+  } catch {
+    // fail-open: leave malformed URL escapes to the original Studio router.
+    return false;
+  }
+}
+
+type GameDestination = Pick<URL, 'pathname' | 'search' | 'hash'>;
+
+function canonicalGameTarget({ pathname, search, hash }: GameDestination): string | null {
+  if (isMountedGamePath(pathname)) return pathname + search + hash;
+  if (pathname !== '/' && !/^\/(?:studios\/game\/app|game)(?:\/|$)/.test(pathname)) return null;
+
+  // Validate legacy bookmarks before handing off their canonical destination.
+  const bookmark = gameBookmarkRedirect(pathname, search, hash);
+  if (!bookmark || pathname === '/') return bookmark;
+  const child = pathname.replace(/^\/(?:studios\/)?game(?:\/app(?=\/|$))?/, '');
+  if (!child || child === '/') return bookmark;
+  const target = gameHome + child;
+  return isMountedGamePath(target) ? target + search + hash : null;
+}
+
+export function mountedGameTarget(destination: GameDestination, relative: string | null = null) {
+  // Public bookmarks take precedence over paths relative to a custom or root mount.
+  let href = canonicalGameTarget(destination);
+  const { pathname, search, hash } = destination;
+  const pageLink = pathname === '/' && new URLSearchParams(search).has('page');
+  if (!href && relative !== null && !pageLink) {
+    href = canonicalGameTarget({ pathname: gameHome + relative, search, hash });
+  }
+  if (!href) return null;
+  const path = href.slice(gameHome.length);
+  return { href, route: path.startsWith('/') ? path : '/' + path };
+}
+
 function matchesPrefix(pathname: string, prefix: string): boolean {
   if (prefix === '/') return pathname === '/';
   return pathname === prefix || pathname.startsWith(prefix + '/');
@@ -89,6 +179,7 @@ export function isSpaRoutePath(pathname: string): boolean {
   if (normalized === '/') return true;
   if (isReservedBackendPath(normalized)) return false;
   if (NON_SPA_FILE_EXTENSION.test(normalized)) return false;
+  if (parseLocalizedModelHubPath(pathname)) return true;
   return SPA_ROUTE_PREFIXES.some(prefix => prefix !== '/' && matchesPrefix(normalized, prefix));
 }
 
@@ -104,18 +195,61 @@ export function isStandaloneSpaPath(
 ): boolean {
   const normalized = normalizePathname(pathname);
   if (normalized === '/') return isWorkspaceSettingsPage(search, hash, capabilities);
+  if (parseLocalizedModelHubPath(pathname)) return true;
   if (matchesPrefix(normalized, '/editor')) return false;
+  const bookmark = gameBookmark(pathname);
+  if (bookmark) return !bookmark.path.startsWith('/editor/');
+  if (/^\/(?:studios\/)?game\//.test(pathname)) {
+    const scene = /^\/studios\/game\/([^/]+)$/.exec(normalized)?.[1];
+    return Boolean(scene && findTechniqueStudio('game')?.scenes.some(id => id === scene));
+  }
   if (!STANDALONE_SPA_PREFIXES.some(prefix => matchesPrefix(normalized, prefix))) return false;
   if (normalized === '/templates') return true;
+  if (normalized.startsWith('/templates/')) return false;
+  if (normalized === '/404') return true;
+  if (normalized.startsWith('/404/')) return false;
   return isWorkspaceSettingsPage(spaPathnameToSearch(normalized, search), hash, capabilities);
 }
 
 /** Extract the project ID from `/editor/:projectId`, if present. */
 export function editorProjectIdFromPath(pathname: string): string | null {
-  const normalized = normalizePathname(pathname);
-  const match = normalized.match(/^\/editor\/([^/]+)$/);
+  const path = gameBookmark(pathname)?.path ?? normalizePathname(pathname);
+  const match = path.match(/^\/editor\/([^/]+)$/);
   if (!match) return null;
   return decodeSegment(match[1]);
+}
+
+/**
+ * True only for routes that explicitly target the Motion project editor (or
+ * legacy root `/` editor and template-overlay URLs). Unrecognized paths return
+ * false so they resolve to the 404 page instead of opening a default project.
+ */
+export function isEditorSpaPath(pathname: string, search = '', hash = ''): boolean {
+  const normalized = normalizePathname(pathname);
+  if (normalized === '/editor' || editorProjectIdFromPath(pathname) !== null) return true;
+  if (normalized !== '/') return false;
+  const query = new URLSearchParams(search);
+  const page = query.get('page');
+  if (page === 'editor') return true;
+  if (page !== null && page !== 'api') return false;
+  return (
+    query.has('project') ||
+    query.has('session') ||
+    hash.startsWith('#project/') ||
+    query.get('templates') === '1' ||
+    query.get('hostChrome') === '1'
+  );
+}
+
+/**
+ * True for `/404`, `/?page=404`, and any unrecognized or incomplete SPA route
+ * that is neither a valid standalone page nor an explicit editor URL.
+ */
+export function isNotFoundSpaPath(pathname: string, search = '', hash = ''): boolean {
+  const normalized = normalizePathname(pathname);
+  if (normalized === '/404') return true;
+  if (normalized === '/' && new URLSearchParams(search).get('page') === '404') return true;
+  return !isStandaloneSpaPath(pathname, search, hash) && !isEditorSpaPath(pathname, search, hash);
 }
 
 /**
@@ -125,10 +259,24 @@ export function editorProjectIdFromPath(pathname: string): string | null {
  * navigation remains backward compatible.
  */
 export function spaPathnameToSearch(pathname: string, search = ''): string {
-  const normalized = normalizePathname(pathname);
+  const bookmark = gameBookmark(pathname);
+  const normalized = bookmark?.path ?? normalizePathname(pathname);
   if (normalized === '/' || !isSpaRoutePath(normalized)) return search;
 
   const query = new URLSearchParams(search);
+  if (bookmark) {
+    query.delete('page');
+    if (bookmark.slug) query.set('game', bookmark.slug);
+    if (bookmark.path.startsWith('/editor/')) query.delete('project');
+  }
+  // The dedicated editorial pathname owns its destination even when old query
+  // selectors are retained verbatim during a redirect.
+  const localizedHub = parseLocalizedModelHubPath(pathname)?.slug ?? legacyLocalizedModelHubSlug(pathname);
+  if (localizedHub) {
+    query.set('page', 'model-hub');
+    query.set('hub', localizedHub);
+    return `?${query.toString()}`;
+  }
   const parts = normalized.slice(1).split('/').map(decodeSegment);
   const [head, second, third] = parts;
 
@@ -137,10 +285,6 @@ export function spaPathnameToSearch(pathname: string, search = ''): string {
       case 'explore':
         query.set('page', 'explore');
         if (second && !query.has('community')) query.set('community', second);
-        break;
-      case 'agent':
-        query.set('page', 'agent');
-        if (second && !query.has('chat')) query.set('chat', second);
         break;
       case 'create':
         query.set('page', 'create');
@@ -175,7 +319,7 @@ export function spaPathnameToSearch(pathname: string, search = ''): string {
         query.set('page', second || 'studios');
         if (second === 'game') {
           const legacyGameId = query.get('id');
-          if (!query.has('game') && legacyGameId) query.set('game', legacyGameId);
+          if (!query.get('game') && legacyGameId) query.set('game', legacyGameId);
           query.delete('id');
         }
         if (second && third && !query.has('scene')) query.set('scene', third);
@@ -192,12 +336,16 @@ export function spaPathnameToSearch(pathname: string, search = ''): string {
       case 'game': {
         query.set('page', 'game');
         const legacyGameId = query.get('id');
-        if (!query.has('game') && legacyGameId) query.set('game', legacyGameId);
+        if (!query.get('game') && legacyGameId) query.set('game', legacyGameId);
         query.delete('id');
         break;
       }
       case 'skills':
         query.set('page', 'skills');
+        if (second && !query.has('skill')) query.set('skill', second);
+        break;
+      case 'plugins':
+        query.set('page', 'plugins');
         if (second && !query.has('skill')) query.set('skill', second);
         break;
       case 'models':
@@ -207,6 +355,8 @@ export function spaPathnameToSearch(pathname: string, search = ''): string {
         } else if (second) {
           query.set('page', 'model');
           if (!query.has('model')) query.set('model', parts.slice(1).join('/'));
+        } else {
+          query.set('page', 'model');
         }
         break;
       case 'model-hub':
@@ -230,11 +380,18 @@ export function spaPathnameToSearch(pathname: string, search = ''): string {
         if (second && !query.has('host')) query.set('host', second);
         break;
       case 'templates':
-        if (!query.has('templates')) query.set('templates', '1');
+        if (!second && !query.has('templates')) query.set('templates', '1');
         break;
       case 'editor':
         query.set('page', 'editor');
         if (second && !query.has('project')) query.set('project', second);
+        break;
+      case 'agent':
+        query.set('page', 'agent');
+        if (second && !query.has('chat')) query.set('chat', second);
+        break;
+      case '404':
+        query.set('page', '404');
         break;
     }
   }

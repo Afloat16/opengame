@@ -1,12 +1,18 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Outlet,
+  useLocation,
+  useNavigationType,
   RouterProvider,
   createBrowserRouter,
   createMemoryRouter,
   type RouteObject,
 } from 'react-router';
+import { gameShellEnabled, gameShellTarget } from '../utils/gameShell';
+import { motionLaneEnabled, motionLaneTarget } from '../utils/motionLane';
 import { registerWorkspaceHistoryBridge, type WorkspaceLocationState } from '../utils/workspaceHistory';
+import { LOCALIZED_MODEL_HUB_SLUGS, MODEL_HUB_LOCALES, localizedModelHubPath } from '../../../shared/localized-model-hub';
+import { LocalizedModelHubRoute } from './LocalizedModelHubRoute';
 import { LegacyQueryRedirect } from './LegacyQueryRedirect';
 import { getRouteDefinition, type WorkspaceRouteId } from './routeRegistry';
 
@@ -42,7 +48,7 @@ export function createAppRouteObjects(shellElement: ReactNode): RouteObject[] {
   return [
     {
       path: '/',
-      element: shellElement,
+      element: gameShellEnabled() ? <GameShellBoundary>{shellElement}</GameShellBoundary> : shellElement,
       children: [
         { index: true, handle: handleFor('agent'), element: <LegacyQueryRedirect /> },
         leaf('explore', 'explore'),
@@ -50,7 +56,7 @@ export function createAppRouteObjects(shellElement: ReactNode): RouteObject[] {
         leaf('agent', 'agent'),
         leaf('agent/:chatId', 'agent'),
         leaf('create/:scene', 'studio'),
-        leaf('motion', 'motion'),
+        ...(motionLaneEnabled() ? [] : [leaf('motion', 'motion')]),
         leaf('cinema', 'cinema'),
         leaf('cinema/:scene', 'studio'),
         leaf('design', 'design'),
@@ -60,14 +66,36 @@ export function createAppRouteObjects(shellElement: ReactNode): RouteObject[] {
         leaf('sound/:tab', 'studio'),
         leaf('audio', 'studio'),
         leaf('audio/:tab', 'studio'),
-        leaf('studios/game', 'game', <LegacyQueryRedirect />),
+        { ...leaf('game', 'game', <LegacyQueryRedirect />), caseSensitive: true },
+        { ...leaf('studios/game', 'game', <LegacyQueryRedirect />), caseSensitive: true },
+        ...['game', 'studios/game'].flatMap(base =>
+          ([
+            [base + '/app', 'game'],
+            [base + '/play/:slug', 'game'],
+            [base + '/app?/explore', 'explore'],
+            [base + '/app?/editor/:projectId', 'editor'],
+          ] as const).map(([path, id]) => ({
+            ...leaf(path, id, <LegacyQueryRedirect />),
+            caseSensitive: true,
+          })),
+        ),
         leaf('studios/:studioId', 'skills'),
         leaf('studios/:studioId/:scene', 'studio'),
         leaf('scenarios', 'scenarios'),
         leaf('scenarios/:id', 'scenario'),
-        leaf('game', 'game', <LegacyQueryRedirect />),
         leaf('skills', 'skills'),
         leaf('skills/:id', 'skills'),
+        leaf('plugins', 'plugins'),
+        leaf('plugins/:skill', 'plugins'),
+        ...LOCALIZED_MODEL_HUB_SLUGS.flatMap(slug => [
+          ...MODEL_HUB_LOCALES.map(locale => ({
+            ...leaf(localizedModelHubPath(locale, slug).slice(1), 'model-hub', <LocalizedModelHubRoute />),
+            caseSensitive: true,
+          })),
+          { ...leaf(`zh/models/${slug}`, 'model-hub', <LocalizedModelHubRoute />), caseSensitive: true },
+          { ...leaf(`model-hub/${slug}`, 'model-hub', <LocalizedModelHubRoute />), caseSensitive: true },
+          { ...leaf(`models/hub/${slug}`, 'model-hub', <LocalizedModelHubRoute />), caseSensitive: true },
+        ]),
         leaf('model-hub', 'model-hub'),
         leaf('model-hub/:id', 'model-hub'),
         leaf('models/hub/:id', 'model-hub'),
@@ -84,7 +112,8 @@ export function createAppRouteObjects(shellElement: ReactNode): RouteObject[] {
         leaf('templates', 'templates'),
         leaf('editor', 'editor'),
         leaf('editor/:projectId', 'editor'),
-        leaf('*', 'explore'),
+        leaf('404', 'not-found'),
+        leaf('*', 'not-found'),
       ],
     },
   ];
@@ -102,10 +131,36 @@ export function createAppRouter(shellElement: ReactNode, options?: AppRouterOpti
     : createBrowserRouter(routes);
 }
 
+function GameShellBoundary({ children }: { children: ReactNode }) {
+  const route = useLocation();
+  const action = useNavigationType();
+  const target = gameShellTarget(route);
+  const initialKey = useRef(route.key);
+  useLayoutEffect(() => {
+    if (!target) return;
+    // An initial document already served here by a misconfigured gateway
+    // must not reload itself. Later navigations have committed a history
+    // entry, so replace that entry to preserve Back and Forward.
+    if (action === 'POP' && route.key === initialKey.current &&
+        target === location.pathname + location.search + location.hash) return;
+    location.replace(target);
+  }, [target, action, route.key]);
+  return target ? null : children;
+}
+
 const ShellSlotContext = createContext<ReactNode>(null);
 
 function ShellSlot() {
   const children = useContext(ShellSlotContext);
+  const route = useLocation();
+  const target = motionLaneEnabled()
+    ? motionLaneTarget(new URL(route.pathname + route.search + route.hash, location.origin), new URL(location.href))
+    : null;
+  useLayoutEffect(() => {
+    // Replace direct bookmarks so Back cannot bounce between the alias and the shell.
+    if (target && target !== location.pathname + location.search + location.hash) location.replace(target);
+  }, [target]);
+  if (target) return null;
   return (
     <>
       {children}
