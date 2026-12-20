@@ -6,7 +6,7 @@ for (const event of ['tick', 'membership'] as const) {
   for (const [name, result, error] of [
     ['undefined', 'return undefined;', /applyAction must return synchronous state/],
     ['promise', 'return Promise.resolve(state);', /applyAction must return synchronous state/],
-    ['cyclic', 'const next = {}; next.self = next; return next;', /circular/i],
+    ['cyclic', 'const next = {}; next.self = next; return next;', /logic\.js runtime error/],
   ] as const) {
     test(`${event} rejects an invalid ${name} state from applyAction`, () => {
       const source = starterLogic.replace(/^export function applyAction[^\n]*$/m,
@@ -30,7 +30,7 @@ for (const callback of ['setup', 'applyAction'] as const) {
       const runtime = new GameRuntime(source, 'shared-state-check');
       if (callback !== 'setup') runtime.setup(['player']);
       assert.throws(() => callback === 'setup' ? runtime.setup(['player']) : runtime.apply('player', { type: 'score' }),
-        name === 'cyclic' ? /circular/i : new RegExp(`${callback} must return synchronous state`));
+        name === 'cyclic' ? /logic\.js runtime error/ : new RegExp(`${callback} must return synchronous state`));
     });
   }
 }

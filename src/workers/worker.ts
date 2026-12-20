@@ -1,9 +1,10 @@
+import { failScopedRecording, pgTrailerJournal, type TrailerJournal } from '../services/trailer-journal.ts';
+import { consumeScopedTrailer } from './scoped-trailer.ts';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import { DelayedError, Worker, type Job } from 'bullmq';
 import { VERSION } from '../../shared/version.ts';
-import { sanitizeV2UpstreamErrorCode } from '../../tracking/v2/contract.ts';
 import { WorkUsableMilestoneService } from '../services/work-usable-milestones.ts';
 import { createCloudTracking, type CloudTrackingHandle } from '../cloud-tracking.ts';
 import {
@@ -34,6 +35,7 @@ import {
   type BullMqQueueCollectorTarget,
 } from '../observability/metrics.ts';
 import {
+  gameTrailerRecordJobId,
   QueueService,
   extractTraceCarrier,
   hasWaitingUserRenderWork,
@@ -42,12 +44,12 @@ import {
   validateMediaIngestPayload,
   validateRenderExportPayload,
 } from '../infra/queues.ts';
-import { GatewayError } from '../services/model-gateway.ts';
 import { RedisPrismPublicationIndex } from '../services/prism-publication-index.ts';
-import { RedisEventBus, createRedisClient } from '../infra/redis.ts';
+import { RedisEventBus, gameTrailerRecordChannel, createRedisClient } from '../infra/redis.ts';
 import { ShutdownCoordinator } from '../infra/shutdown.ts';
 import { StorageService } from '../infra/storage.ts';
 import { RedisCatalogFilmstripBakeState } from '../services/catalog-filmstrip-autobake.ts';
+import { startFeedbackSync } from './feedback-sync.ts';
 import { processBlobGcJob } from './blob-gc.ts';
 import {
   processMediaGenerateJob,
@@ -58,6 +60,7 @@ import {
   type PlatformModelGateway,
 } from './media-generate.ts';
 import { processMediaIngestJob } from './media-ingest.ts';
+import { logMediaWorkerFailure } from './media-worker-logging.ts';
 import { gameShelf } from '../../gateway/cloud/shelf/client.ts';
 import { ShelfLibraryFileStore } from '../services/shelf-asset-store.ts';
 import {
@@ -310,23 +313,7 @@ export interface MediaWorkerDeps {
   readonly shutdown: ShutdownCoordinator;
 }
 
-export function buildMediaWorkerFailureLogFields(
-  queue: string,
-  job: Pick<Job, 'id' | 'name'> | undefined,
-  error: unknown,
-): Record<string, unknown> {
-  const upstreamErrorCode =
-    error instanceof GatewayError && typeof error.upstreamCode === 'string'
-      ? sanitizeV2UpstreamErrorCode(error.upstreamCode)
-      : undefined;
-  return {
-    queue,
-    bullJobId: job?.id,
-    jobName: job?.name,
-    ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
-    error,
-  };
-}
+export { buildMediaWorkerFailureLogFields, logMediaWorkerFailure } from './media-worker-logging.ts';
 
 /**
  * Start BullMQ consumers for `WORKER_ROLE=media`:
@@ -395,14 +382,16 @@ export async function startMediaWorker(deps: MediaWorkerDeps): Promise<Worker[]>
     },
   );
 
+  const MEDIA_GENERATE_REQUEUED = Symbol('media-generate-requeued');
   const mediaGenerateWorker = new Worker(
     QUEUE_NAMES.mediaGenerate,
-    async (job: Job) =>
-      runJobWithLens(QUEUE_NAMES.mediaGenerate, job, () =>
+    async (job: Job, token?: string) => {
+      let scheduledDelay = false;
+      const outcome = await runJobWithLens(QUEUE_NAMES.mediaGenerate, job, () =>
         runWithBullMqJobDuration(QUEUE_NAMES.mediaGenerate, async () => {
           const name = job.name as MediaGenerateJobName;
           const validated = validateMediaGeneratePayload(name, job.data);
-          return processMediaGenerateJob(
+          const result = await processMediaGenerateJob(
             {
               db,
               storage,
@@ -412,12 +401,27 @@ export async function startMediaWorker(deps: MediaWorkerDeps): Promise<Worker[]>
               gateway: modelGateway,
               library,
               cloudTracking,
+              ...(token
+                ? {
+                    delayJob: async (delayMs: number) => {
+                      await job.moveToDelayed(Date.now() + delayMs, token);
+                      scheduledDelay = true;
+                    },
+                  }
+                : {}),
             },
             name,
             validated,
           );
+          return scheduledDelay ? MEDIA_GENERATE_REQUEUED : result;
         }),
-      ),
+      );
+      if (outcome === MEDIA_GENERATE_REQUEUED) {
+        // Throw BullMQ's cooperative yield signal outside `withCarrier` so it is not recorded as an error span.
+        throw new DelayedError();
+      }
+      return outcome;
+    },
     {
       connection: generateConn,
       concurrency,
@@ -454,9 +458,8 @@ export async function startMediaWorker(deps: MediaWorkerDeps): Promise<Worker[]>
   for (const worker of allWorkers) {
     instrumentBullMqWorker(worker.name, worker);
     worker.on('failed', (job, error) => {
-      const logFailure = () => {
-        logger.error('Media worker job failed', buildMediaWorkerFailureLogFields(worker.name, job, error));
-      };
+      if (error instanceof DelayedError) return;
+      const logFailure = () => logMediaWorkerFailure(logger, worker.name, job, error);
       if (lens) {
         lens.withCarrier(extractTraceCarrier(job?.data).carrier, logFailure, {
           requestId: job?.id ? String(job.id) : undefined,
@@ -492,6 +495,7 @@ export async function startMediaWorker(deps: MediaWorkerDeps): Promise<Worker[]>
 }
 
 export interface RenderWorkerDeps {
+  readonly trailerJournal?: Pick<TrailerJournal, 'resolve' | 'update'>;
   readonly config: AppConfig;
   readonly db: Database;
   readonly storage: StoragePort;
@@ -580,11 +584,14 @@ export async function startRenderWorker(deps: RenderWorkerDeps): Promise<{
       const execute = () =>
         runWithBullMqJobDuration(QUEUE_NAMES.renderExport, async () => {
           const name = job.name as RenderExportJobName;
-          const validated = validateRenderExportPayload(name, job.data);
           activeJobs += 1;
           heartbeat.setActiveJobs(activeJobs);
           void heartbeat.pulse().catch(() => {});
           try {
+            if (name === 'game_trailer_scoped') {
+              return await consumeScopedTrailer(validateRenderExportPayload(name, job.data), job.id, token, config.TRAILER_BROKER_ORIGIN);
+            }
+            const validated = validateRenderExportPayload(name, job.data);
             const result = await processRenderExportQueueJob(
               {
                 db,
@@ -642,7 +649,22 @@ export async function startRenderWorker(deps: RenderWorkerDeps): Promise<{
   );
 
   instrumentBullMqWorker(QUEUE_NAMES.renderExport, renderWorker);
+  const pendingFailures = new Set<Promise<void>>();
   renderWorker.on('failed', (job, error) => {
+    // BullMQ also emits failed for retries. Only moveToFinished sets finishedOn.
+    if (job?.name === 'game_trailer_scoped' && job.finishedOn) {
+      const pending = (async () => {
+        const delivery = validateRenderExportPayload('game_trailer_scoped', job.data);
+        if (job.id !== gameTrailerRecordJobId(delivery.runId)) return;
+        if (await failScopedRecording(deps.trailerJournal ?? pgTrailerJournal(db), delivery)) {
+          await eventBus.publish(gameTrailerRecordChannel(delivery.runId), { state: 'failed' });
+        }
+      })().catch(error => {
+        logger.error('Could not finalize scoped recording', { bullJobId: job.id, error });
+      });
+      pendingFailures.add(pending);
+      void pending.finally(() => pendingFailures.delete(pending));
+    }
     const logFailure = () => {
       logger.error('Render worker job failed', {
         queue: QUEUE_NAMES.renderExport,
@@ -669,6 +691,7 @@ export async function startRenderWorker(deps: RenderWorkerDeps): Promise<{
     heartbeat,
     renderWorker,
     closeConnections: async () => {
+      await Promise.allSettled(pendingFailures);
       await Promise.allSettled([renderConn.quit(), bakeStateConn.quit()]);
     },
   });
@@ -834,6 +857,8 @@ export async function startWorkerRuntime(options: StartWorkerRuntimeOptions): Pr
         cloudTracking,
         shutdown,
       });
+      const stopFeedbackSync = startFeedbackSync(config, dbHandle.db, logger);
+      if (stopFeedbackSync) shutdown.register('feedback-sync', stopFeedbackSync);
     } else {
       const started = await startRenderWorker({
         config,
