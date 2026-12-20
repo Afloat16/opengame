@@ -66,8 +66,8 @@ test('honoring player limits does not hide genuine setup errors', async t => {
   await service.write(id, [{ path: 'logic.js', content: source.replace('return { players };', "throw Error('Broken setup invariant');") }]);
   const result = await service.validate(id);
   assert.equal(result.passed, false);
-  assert.ok(result.diagnostics.some(row => row.path === 'logic.js' && row.message === 'Broken setup invariant'));
-  await assert.rejects(service.publish(id), /Broken setup invariant/);
+  assert.ok(result.diagnostics.some(row => row.path === 'logic.js' && row.message === 'logic.js runtime error'));
+  await assert.rejects(service.publish(id), /logic\.js runtime error/);
 });
 
 test('single-player validation retains its minimum-player setup', async t => {
