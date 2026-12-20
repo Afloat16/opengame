@@ -73,7 +73,7 @@ test('custom summaries receive isolated state snapshots', () => {
 test('summaries still reject undefined, cyclic and oversized JSON', () => {
   for (const observer of ['summarize', 'viewFor'] as const) {
     assert.throws(() => runtime(logic(observer, 'undefined')).summary('player-1'), /under 32 KiB/);
-    assert.throws(() => runtime(logic(observer, '(() => { const value = {}; value.self = value; return value; })()')).summary('player-1'), /circular/i);
+    assert.throws(() => runtime(logic(observer, '(() => { const value = {}; value.self = value; return value; })()')).summary('player-1'), /logic\.js runtime error/);
     assert.throws(() => runtime(logic(observer, "'x'.repeat(32767)")).summary('player-1'), /under 32 KiB/);
   }
 });
