@@ -1,8 +1,10 @@
 import { Button } from 'open-design-ui/button';
-import { Fragment, useState, type MouseEvent } from 'react';
+import { Fragment, useEffect, useState, type MouseEvent } from 'react';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import { isDesktopApp } from '../utils/platformHost';
+import { defaultSignupGrantImageModel } from '../../../shared/signup-grant';
+import { useSignupGrantOffer } from './useSignupGrantOffer';
 import { useAccountSummary } from './AccountSettings';
 import {
   campaignPricingHref,
@@ -39,6 +41,11 @@ const STRATEGY_VARIANT = {
 } as const;
 
 const COLLAPSED_STORAGE_KEY = 'openmotion.sidebar-upgrade.collapsed';
+const AUTO_COLLAPSE_DELAY_MS = 60_000;
+
+// The sidebar can remount during navigation. Only a page reload resets this choice.
+type CreateCardMode = 'pending' | 'collapsed' | 'expanded';
+let createCardMode: CreateCardMode = 'pending';
 
 function readCollapsed(): boolean {
   try {
@@ -70,15 +77,19 @@ export function SidebarUpgradeCard({
   trackingPage,
   onCheckout,
   visible = true,
+  isCreatePage = false,
 }: {
   trackingPage: CreativePage;
   onCheckout?: (entryId: string) => void;
+  isCreatePage?: boolean;
   /** False while the docked sidebar holding the card is collapsed (still mounted, but not shown). */
   visible?: boolean;
 }) {
   const { locale, t } = useI18n();
   const [entryId, setEntryId] = useState(newCampaignEntryId);
-  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [manuallyCollapsed, setManuallyCollapsed] = useState(readCollapsed);
+  const [createMode, setCreateMode] = useState(createCardMode);
+  const collapsed = manuallyCollapsed || (isCreatePage && createMode === 'collapsed');
   const markCheckoutReturn = useCheckoutReturnRefresh(trackingPage, 'header_pricing', undefined, { enabled: !onCheckout });
   const campaign = useBlackFridayActive();
   const { account } = useAccountSummary();
@@ -98,9 +109,18 @@ export function SidebarUpgradeCard({
   const isGoOrPlusPlan = isGoOrPlusPlanTier(rawPlan);
   const isPaidPlan = isGoOrPlusPlan || isProPlan || isMaxPlan || isUltraPlan;
 
-  // Hide only for annual Ultra (or Ultra when billing cadence is unreported); monthly Ultra still sees the annual-switch offer.
-  const hidden = isUltraPlan && billingInterval !== 'month';
+  const guestOffer = useSignupGrantOffer(cloudWeb && account?.state === 'signed-out');
+  const hidden = Boolean(defaultSignupGrantImageModel(guestOffer)) || (isUltraPlan && billingInterval !== 'month');
   const isYearEndActive = campaign;
+
+  useEffect(() => {
+    if (!isCreatePage || hidden || manuallyCollapsed || createMode !== 'pending') return;
+    const timer = window.setTimeout(() => {
+      createCardMode = 'collapsed';
+      setCreateMode(createCardMode);
+    }, AUTO_COLLAPSE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [isCreatePage, hidden, manuallyCollapsed, createMode]);
 
   const binding = signedIn ? { requireAuth: true, expectedAppUserId: account.appUserId, expectedExternalWorkspaceId: account.activeWorkspace?.externalWorkspaceId } : undefined;
   const href = handoff
@@ -270,11 +290,12 @@ export function SidebarUpgradeCard({
 
   // Collapsing is a layout preference outside the upgrade funnel, so it is not tracked.
   function toggleCollapsed() {
-    setCollapsed(prev => {
-      const next = !prev;
-      saveCollapsed(next);
-      return next;
-    });
+    if (collapsed && isCreatePage) {
+      createCardMode = 'expanded';
+      setCreateMode(createCardMode);
+    }
+    setManuallyCollapsed(!collapsed);
+    saveCollapsed(!collapsed);
   }
 
   const metaBadge = badgeText ? (

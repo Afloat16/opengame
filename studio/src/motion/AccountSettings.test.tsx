@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { safeLocalStorage } from '../utils/safeStorage';
 import { captureLandingAttribution } from '../../../tracking/browser-attribution';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -13,7 +14,7 @@ import { resetOdSilentSignInAfterSignIn } from './odSilentSignIn';
 import { clearActiveTemplateAttribution, readActiveTemplateAttribution, rememberActiveTemplateAttribution, setPendingAttribution } from './entitlementAttribution';
 import { GITHUB_REPOSITORY } from './githubRepository';
 import { notifyProvidersChanged } from './useProviderDirectory';
-import { trackMotion } from './tracking';
+import { trackMotion, isBrowserTrackingSuppressed } from './tracking';
 import { configureTrackingV2, flushTrackingV2, resetTrackingV2ForTests } from './trackingV2';
 import { buildBrowserTrackingRuntimeConfig } from '../../../shared/tracking-runtime-config.ts';
 import { consumeBillingReturn } from './billingReturn';
@@ -24,7 +25,7 @@ import { setPrivateSwrIdentity } from './swrCache';
 const hooks = vi.hoisted(() => ({ account: undefined as unknown, request: vi.fn() }));
 vi.mock('./gatewayClient', () => ({ gatewayRequest: hooks.request }));
 vi.mock('./useProviderDirectory', () => ({ notifyProvidersChanged: vi.fn() }));
-vi.mock('./tracking', () => ({ trackMotion: vi.fn(async () => 'queued'), isBrowserTrackingSuppressed: () => true }));
+vi.mock('./tracking', () => ({ trackMotion: vi.fn(async () => 'queued'), isBrowserTrackingSuppressed: vi.fn(() => true) }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root | undefined;
 afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ''; vi.clearAllMocks(); });
@@ -45,7 +46,8 @@ const button = (container: HTMLElement, label: string) => [...container.querySel
 const actions = (container: HTMLElement) => [...container.querySelectorAll('.om-settings-actions :is(button, a)')].map(item => item.textContent);
 const uuid = /^[0-9a-f-]{36}$/;
 
-it('opens hosted sign-in from the Account offer with its referring entry and current settings URL', async () => {
+it.each([false, true])('opens hosted sign-in from the Account offer with tracking suppressed=%s', async suppressed => {
+  vi.mocked(isBrowserTrackingSuppressed).mockReturnValue(suppressed);
   const originalUrl = window.location.href;
   const returnTo = '/settings/account?entry=provider#models';
   const entryId = crypto.randomUUID();
@@ -59,9 +61,13 @@ it('opens hosted sign-in from the Account offer with its referring entry and cur
     expect(assign).toHaveBeenCalledTimes(1);
     const login = new URL(String(assign.mock.calls[0]?.[0]), window.location.origin);
     expect(login.pathname).toBe('/auth/login');
-    expect(Object.fromEntries(login.searchParams)).toEqual({ returnTo, surface: 'cloud_web', hook_id: 'onboarding_signin', entry_id: entryId });
+    expect(Object.fromEntries(login.searchParams)).toEqual({
+      returnTo, surface: 'cloud_web',
+      ...(suppressed ? { tracking: 'off' } : { hook_id: 'onboarding_signin', entry_id: entryId, device_id: expect.stringMatching(uuid) }),
+    });
     expect(hooks.request.mock.calls.every(([, method]) => method !== 'POST')).toBe(true);
   } finally {
+    vi.mocked(isBrowserTrackingSuppressed).mockReturnValue(true);
     assign.mockRestore();
     setCachedCloudDisklessMode(null);
     window.history.replaceState(null, '', originalUrl);
@@ -632,6 +638,7 @@ it('signs out via /auth/logout in cloud mode on /settings/account without callin
       method: 'POST',
       credentials: 'same-origin',
     }));
+    expect(safeLocalStorage()?.getItem('ogsd.logoutPending.v1')).toBeNull();
     expect(hooks.request).not.toHaveBeenCalledWith('settings/account/logout', expect.anything(), expect.anything());
     expect(document.body.textContent).not.toContain('Action not completed');
     expect(document.body.textContent).not.toContain('Could not sign out');
@@ -1387,5 +1394,55 @@ it('refreshes billing on a Studio return and keeps previously armed drafts manua
     setCachedCloudDisklessMode(null);
     window.history.replaceState({}, '', original);
     vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  ['0.2000', '$0.20'],
+  ['0.0674', '$0.07'],
+  ['0.005', '$0.01'],
+  ['0.0049', '<$0.01'],
+])('formats signup credit %s like the wallet and keeps billing actions available', async (amount, formatted) => {
+  setCachedCloudDisklessMode(true);
+  resetAccountSummaryCacheForTest();
+  const openFreeImages = vi.fn();
+  const openExternal = vi.spyOn(window, 'open').mockReturnValue(null);
+  try {
+    hooks.request.mockResolvedValue({
+      authenticated: true, authMode: 'oidc', user: { id: 'test-new-user' },
+      billing: {
+        plan: 'free', balanceUsd: amount, signupGrantUsage: {
+          enabled: true, status: 'active', balanceUsd: amount, expiresAt: null, defaultImageModelId: 'image-rule',
+          models: [{ publicModelId: 'image-rule', modelId: 'configured-image', requestKind: 'image_generations' }],
+        },
+      },
+    });
+    const container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<I18nProvider initialLocale="en"><AccountSettings subscription openProviders={() => {}} openFreeImages={openFreeImages} /></I18nProvider>));
+    expect(container.querySelector('.om-account-balance-value')?.textContent).toBe(formatted);
+    expect(container.querySelector('.om-account-bonus-copy')?.textContent).toBe(`Sign-in trial credit granted, ${formatted}`);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="subscription-login-bonus-cta"]')?.click());
+    expect(openFreeImages).toHaveBeenCalledExactlyOnceWith('configured-image');
+    const subscription = container.querySelector('[data-testid="subscription-current-plan"]')!;
+    const balance = container.querySelector('[data-testid="subscription-available-balance"]')!;
+    expect(subscription.compareDocumentPosition(balance) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const upgrade = [...subscription.querySelectorAll('button')].find(item => item.textContent === 'Go to upgrade')!;
+    await act(async () => upgrade.click());
+    expect(new URL(String(openExternal.mock.calls[0]?.[0])).searchParams.get('billing')).toBe('plan');
+    openExternal.mockClear();
+    const recharge = [...balance.querySelectorAll('button')].find(item => item.textContent === 'Go to top up')!;
+    await act(async () => recharge.click());
+    const url = new URL(String(openExternal.mock.calls[0]?.[0]));
+    expect(url.pathname).toBe('/auth/upgrade-handoff');
+    expect(url.searchParams.get('billing')).toBe('recharge');
+    expect(url.searchParams.get('targetPath')).toBe('/dashboard');
+  } finally {
+    await act(async () => root?.unmount());
+    root = undefined;
+    resetAccountSummaryCacheForTest();
+    setCachedCloudDisklessMode(null);
+    openExternal.mockRestore();
   }
 });
