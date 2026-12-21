@@ -295,7 +295,7 @@ import { chatProjectStoreFor } from './chat-project-bindings.ts';
 import { gameShelf } from './cloud/shelf/client.ts';
 import { libraryAccessFor } from './cloud/shelf/library-index.ts';
 import { motionProjectLookupFor } from './cloud/motion-projects.ts';
-import { cloudScenarioDesignStudioEnabled, createCloudWorkflowRunLookup, indexAndWriteBackPilotTurnOutputs, snapshotWorkflowOutputsBeforeTurn, validateWorkflowAttachments } from './cloud/scenario-runs.ts';
+import { cloudScenarioDesignStudioEnabled, createCloudWorkflowRunLookup, indexAndWriteBackPilotTurnOutputs, preserveUnsettledWorkflowOutputsBaseline, snapshotWorkflowOutputsBeforeTurn, validateWorkflowAttachments } from './cloud/scenario-runs.ts';
 import { diskAttachmentStore, type AttachmentLocation, type AttachmentStore } from './super-agent-attachments.ts';
 import { preparePilotAttachments, withMotionTitles, type CatalogKind, type PilotAttachmentSources } from './cloud/pilot/attachments.ts';
 import { designCatalog } from '../shared/design-catalog.ts';
@@ -8315,7 +8315,7 @@ export class SuperAgentConversations {
    */
   private async runPilot(active: ActiveSuperAgentChat, input: SuperAgentTurnInput, runtime: SuperAgentRuntimeContext) {
     active.pilotRequestId = pilotInputRequestId(active.chat.id, input.requestId);
-    await snapshotWorkflowOutputsBeforeTurn(this.store.directory, active.chat, active.turnUserMessageId, active.pilotRequestId);
+    await snapshotWorkflowOutputsBeforeTurn(this.store.directory, active.chat, active.turnUserMessageId, active.pilotRequestId, () => this.persist(active, true));
     const prefs = await this.getPreferences();
     const failFast = input.failFastOnApproval === true || this.resolveFailFastOnApproval(active, prefs);
     const approvalTimeoutMs = this.resolveApprovalTimeoutMs(active, prefs);
@@ -8584,6 +8584,7 @@ export class SuperAgentConversations {
     const failureCode = pilotFailure?.code ?? pilotReason;
     const failure = error !== undefined ? pilotFailureWithCode(error, failureCode) : undefined;
     const pilotTerminalCode = outcome.state === 'failed' ? outcome.terminalCode : undefined;
+    if (outcome.state !== 'idle') preserveUnsettledWorkflowOutputsBaseline(this.store.directory, active.chat, active.turnUserMessageId, active.pilotRequestId);
     await this.stop(active.chat.id, failure, outcome.state, {
       ...stop?.options, pilotAnswered: true, pilotFailure, pilotReason, pilotTerminalCode,
     });
@@ -8666,24 +8667,14 @@ export class SuperAgentConversations {
     });
   }
 
-  /**
-   * Lists the media the Agent saved into the conversation's outputs project in the workspace's library (OPEND-6755),
-   * however the turn ended: a completed turn indexes its committed revision; stopped/failed turns list the latest revision.
-   */
+  /** Indexes conversation `_outputs` media into the library and reconciles cards/workflow state (OPEND-6755). */
   private async indexPilotOutputs(active: ActiveSuperAgentChat, outcome: PilotTurnOutcome, skipWriteback = false): Promise<void> {
     await indexAndWriteBackPilotTurnOutputs({
-      directory: this.store.directory,
-      chat: active.chat,
-      deleted: active.deleted,
-      hasPilotStop: Boolean(active.pilotStop),
-      cancelledOutputs: active.cancelledOutputs,
-      setCancelledOutputs: next => { active.cancelledOutputs = next; },
-      turnStartedAt: active.turnStartedAt,
-      turnUserMessageId: active.turnUserMessageId,
-      turnArtifactIds: active.turnArtifactIds,
-      pilotRequestId: active.pilotRequestId,
-      pilotDelivery: active.pilotDelivery,
-      outcome,
+      directory: this.store.directory, chat: active.chat, deleted: active.deleted, hasPilotStop: Boolean(active.pilotStop),
+      cancelledOutputs: active.cancelledOutputs, setCancelledOutputs: next => { active.cancelledOutputs = next; },
+      turnStartedAt: active.turnStartedAt, turnUserMessageId: active.turnUserMessageId,
+      turnArtifactIds: active.turnArtifactIds, presentedArtifactIds: active.presentedArtifactIds,
+      pilotRequestId: active.pilotRequestId, pilotDelivery: active.pilotDelivery, outcome,
       designProjects: designProjectsFor(this.store.directory),
       skipWriteback,
     });
