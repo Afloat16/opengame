@@ -3,10 +3,11 @@ import { accountPaths, modelPaths, phaseOneCallPath } from '../../gateway/accoun
 import {
   admitWorkspaceMediaGeneration,
   cancelWorkspaceMediaJob,
+  findWorkspaceMediaRequest,
   resumeWorkspaceMediaJob,
   retrySaveWorkspaceMediaJob,
 } from './media-job-lifecycle.ts';
-import { resolveGenerationModeAndModel, serializeJob } from './media-job-response.ts';
+import { resolveGenerationModeAndModel, serializeJob, serializeListedJob } from './media-job-response.ts';
 import { sanitizeTelemetryIdentifier } from '../services/media-job-telemetry.ts';
 import { appendVary, buildCompressedStaticResponse, encodeHtmlResponsePayload } from './static-compression.ts';
 import { cloudDesignStudioEnabled, isolatedPreviewOrigin, normalizeHostForOrigin, resolveApiCorsAllowedOrigins, resolveIncomingRequestHost } from './api-origins.ts';
@@ -1131,8 +1132,15 @@ function createCloudMediaJobsPort(deps: {
         applied: false,
       });
     }
+    const hasRequestId = typeof input.requestId === 'string' && input.requestId.trim() !== '';
+    const requestId = hasRequestId ? validateStableRequestId(input.requestId) : randomUUID();
+    const findExisting = () => findWorkspaceMediaRequest(deps.db, auth.workspaceId, requestId);
+    // A cooldown blocks new submissions, not a lookup of an accepted request.
+    // Keep payload validation below so a reused ID cannot mask a conflict.
+    const blocked = await isMediaBalanceCircuitOpen(auth.workspaceId, { redis: deps.balanceCircuitRedis });
+    const prior = blocked && hasRequestId ? await findExisting() : undefined;
     const actorUserId = auth.appUserId ?? auth.userId;
-    if (await isMediaBalanceCircuitOpen(auth.workspaceId, { redis: deps.balanceCircuitRedis })) {
+    if (blocked && prior?.idempotencyKey !== requestId) {
       const guidance = buildCloudBalanceLowGuidance({
         modality,
         entrySurface: context?.entrySurface ?? (auth.entry === 'mcp' ? 'mcp_assets_use' : 'studio'),
@@ -1176,10 +1184,6 @@ function createCloudMediaJobsPort(deps: {
     }
     const { modelProvider, modelId: telemetryModelId } = splitCloudModelIdentity(rawModel);
 
-    const requestId =
-      typeof input.requestId === 'string' && input.requestId.trim()
-        ? validateStableRequestId(input.requestId)
-        : randomUUID();
     const chatId =
       sanitizeV2EntityId(typeof input.chatId === 'string' ? input.chatId : undefined) ??
       auth.pilotTurn?.chatId;
@@ -1287,19 +1291,7 @@ function createCloudMediaJobsPort(deps: {
       )
       .digest('hex');
 
-    // Check existing idempotency key first
-    const [existing] = await deps.db
-      .select()
-      .from(jobs)
-      .where(
-        and(
-          eq(jobs.workspaceId, auth.workspaceId),
-          eq(jobs.kind, 'media_generate'),
-          eq(jobs.idempotencyKey, requestId),
-        ),
-      )
-      .limit(1);
-
+    const existing = prior ?? await findExisting();
     if (existing) {
       if (existing.requestHash && existing.requestHash !== requestHash) {
         throw new CloudError(
@@ -1659,7 +1651,7 @@ function createCloudMediaJobsPort(deps: {
       .offset(offset);
 
     return {
-      jobs: rows.map(serializeJob),
+      jobs: rows.map(row => serializeListedJob(row, auth)),
       total: rows.length,
       offset,
       limit,
