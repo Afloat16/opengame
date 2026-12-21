@@ -4494,7 +4494,7 @@
       "count": 22
     },
     "od/no-swallowed-catch": {
-      "count": 2
+      "count": 1
     }
   },
   "src/routes/account.ts": {
