@@ -1066,7 +1066,7 @@
   },
   "gateway/cloud/pilot/sessions.ts": {
     "od/no-swallowed-catch": {
-      "count": 2
+      "count": 1
     }
   },
   "gateway/cloud/pilot/settings.ts": {
@@ -4291,7 +4291,7 @@
       "count": 5
     },
     "od/no-swallowed-catch": {
-      "count": 24
+      "count": 23
     },
     "unicorn/no-useless-fallback-in-spread": {
       "count": 1
@@ -12996,7 +12996,7 @@
       "count": 18
     },
     "od/no-raw-fetch": {
-      "count": 8
+      "count": 6
     }
   },
   "tests/cloud-game-shelf.test.ts": {
