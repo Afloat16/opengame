@@ -437,13 +437,13 @@ describe('worker-render Security Boundary: buildRenderSubprocessEnv & Isolated S
       await mkdir(staleFilmstripDir, { recursive: true });
       // So are the game copies and browser profiles of trailer recordings (OPEND-6533).
       // Those names are shared with the api and the desktop, so only ones an hour old go.
-      const staleTrailerDirs = ['opengame-revision-stale', 'openmotion-game-chrome-stale'].map(name => path.join(tmpBase, name));
+      const staleTrailerDirs = ['opengame-revision-stale', 'openmotion-game-chrome-stale', 'openmotion-trailer-frames-Abc123', 'trailer-cover-Abc123', 'om-worker-render-stale'].map(name => path.join(tmpBase, name));
       const activeTrailerDir = path.join(tmpBase, 'opengame-revision-active');
       const hourAgo = new Date(Date.now() - 61 * 60_000);
       for (const dir of staleTrailerDirs) { await mkdir(dir, { recursive: true }); await utimes(dir, hourAgo, hourAgo); }
       await mkdir(activeTrailerDir, { recursive: true });
       const sweptCount = await sweepStaleRenderTempDirs(tmpBase, SILENT_LOGGER);
-      assert.equal(sweptCount, 3);
+      assert.equal(sweptCount, staleTrailerDirs.length + 1);
       await assert.rejects(() => access(staleFilmstripDir));
       for (const dir of staleTrailerDirs) await assert.rejects(() => access(dir));
       await access(activeTrailerDir);
@@ -1684,7 +1684,18 @@ describe('Sub-scene (<template>) Export Expectation, Parity Injection & Settings
               workerId: 'render-test-optout',
               tmpBaseDir: tmpBase,
               cloudTracking: mockCloudTracking as never,
-              runRenderCommand: async () => ({ code: 1, stdout: '', stderr: 'render boom' }),
+              runRenderCommand: async () => ({
+                code: 1,
+                stdout:
+                  '@hf-diagnostic {"version":1,"operation":"render","code":"VIDEO_SOURCE_UNRENDERABLE"}\n',
+                // The error box is longer than the persisted error message tail, so its title and
+                // summary line fall outside that tail.
+                stderr:
+                  '[WARN] [Browser:REQUESTFAILED] GET http://example.test/lib.js error=net::ERR_FAILED\n\n' +
+                  '\u2717  Render failed\n\n' +
+                  '   Video extraction failed for 1 source(s) [VIDEO_SOURCE_UNRENDERABLE; invalid_media=1] (clip.mp4)\n' +
+                  Array.from({ length: 60 }, (_, index) => `   ffprobe: clip.mp4 frame ${index}: invalid data found when processing input\n`).join(''),
+              }),
             },
             {
               jobId: JID_FAIL,
@@ -1706,9 +1717,10 @@ describe('Sub-scene (<template>) Export Expectation, Parity Injection & Settings
       );
       assert.equal(recorded[0].actor.accountId, 'amr_user_fail');
       assert.equal(recorded[0].props.outcome, 'failure');
-      assert.ok(recorded[0].props.failure_stage);
-      assert.ok(recorded[0].props.failure_code);
-      assert.ok(recorded[0].props.failure_category);
+      // The hyperframes failure diagnostic, not the generic worker code, decides the category.
+      assert.equal(recorded[0].props.failure_stage, 'render');
+      assert.equal(recorded[0].props.failure_code, 'missing_assets');
+      assert.equal(recorded[0].props.failure_category, 'product');
 
       // 3. Normal non-opted-out render emits export_finished + work_usable_reached with has_manual_edit boolean.
       recorded.length = 0;

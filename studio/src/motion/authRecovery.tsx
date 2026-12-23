@@ -22,6 +22,7 @@ import {
   type AuthPendingDraft,
   type AuthRecoveryDetail,
 } from './authRecoveryStore';
+import { publicUrl } from '../utils/publicBase';
 
 export * from './authRecoveryStore';
 
@@ -114,13 +115,13 @@ export function AuthRecoveryNotice({
         projectId: pendingDraft?.projectId,
       });
     }
-    const url = buildLoginUrl(targetReturnTo);
+    const url = buildLoginUrl(targetReturnTo, tracking.reportSignInClick('session_expired_401', 'banner'));
     if (onLoginNavigate) {
       onLoginNavigate(url);
     } else if (isDesktopApp()) {
       void startDesktopBrowserLogin({ loginUrl: url, returnTo: targetReturnTo });
     } else {
-      window.location.assign(url);
+      window.location.assign(publicUrl(url));
     }
   }, [recovery, pendingDraft, onLoginNavigate]);
 

@@ -5,7 +5,9 @@ import {
   AMR_VERIFIED_SPEECH_VOICES,
   getAmrVerifiedSpeechVoices,
   getAmrVideoAudioFallback,
-  isAmrFirstFrameRatioModel,
+  hasGenerationImage,
+  usesInputImageRatio,
+  type GenerationImageInput,
 } from './amr-media-contract.ts';
 import type { ParameterTier, StandardParameterKey } from '../packages/multimodal-models/src/schema.ts';
 import {
@@ -167,13 +169,7 @@ export function sanitizeSpeechVoiceParameters(
   return rest;
 }
 
-/** Cloud models that derive first-frame video geometry from the input image (`shared/amr-media-contract.ts`). */
-export function usesInputImageRatio(model: Model, hasInputImage: boolean, parameters: Record<string, unknown> = {}): boolean {
-  const images = { ...model.defaults, ...parameters }.images;
-  const frameImage = Array.isArray(images) && images.some(image => image && typeof image === 'object' && (image.role === 'first_frame' || image.role === 'last_frame'));
-  return (hasInputImage || frameImage) && model.modality === 'video' && ['opendesign', 'account'].includes(model.provider)
-    && isAmrFirstFrameRatioModel(model.modelId);
-}
+export { hasGenerationImage, usesInputImageRatio, type GenerationImageInput };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isOpenDesignMedia = (model: Model) => ['opendesign', 'account'].includes(model.provider);
@@ -263,6 +259,10 @@ function supportsAutoVideoDuration(model: Model): boolean {
   return model.modality === 'video' && model.nativeOptions?.supports_auto_duration === true;
 }
 
+function isFixedSeedreamModel(modelId: string): boolean {
+  return /^seedream-5\.(?:0(?:-(?:flash|pro))?|5)$/.test(modelId);
+}
+
 /** Shared AMR-aligned check for OpenDesign image `size`, using the exact operation's profile envelope without cross-operation fallback. */
 function openDesignImageSizeError(
   model: Model,
@@ -290,7 +290,7 @@ function openDesignImageSizeError(
     if (model.modelId === 'seedream-5.0-flash' && !['1K', '1.5K', '2K'].includes(size)) {
       return `Size ${size} is not supported for ${model.id}. Supported sizes: 1K, 1.5K, 2K.`;
     }
-    if (model.modelId === 'seedream-5.5' && !['1K', '2K'].includes(size)) {
+    if (isFixedSeedreamModel(model.modelId) && model.modelId !== 'seedream-5.0-flash' && !['1K', '2K'].includes(size)) {
       return `Size ${size} is not supported for ${model.id}. Supported sizes: 1K, 2K.`;
     }
   }
@@ -501,7 +501,7 @@ function assertUnsupportedFixedOpenDesignImageParameters(
     }
     return true;
   }
-  if (model.modelId === 'seedream-5.0-flash' || model.modelId === 'seedream-5.5') {
+  if (isFixedSeedreamModel(model.modelId)) {
     const allowsBackground = publishedBackgroundValues(model, hasInputImage) !== undefined;
     const unsupportedKeys = allowsBackground
       ? ['output', 'aspect_ratio', 'resolution', 'image_size', 'ratio']
@@ -558,9 +558,10 @@ function assertOpenDesignImageParameters(
 
 /** Resolve defaults without carrying a text-to-video ratio into a first-frame request,
  * and complete published OpenDesign image (aspect_ratio, resolution) output profile pairs. */
-export function resolveGenerationParameters(model: Model, parameters: Record<string, unknown>, hasInputImage = false): Record<string, unknown> {
+export function resolveGenerationParameters(model: Model, parameters: Record<string, unknown>, input: GenerationImageInput = false): Record<string, unknown> {
+  const hasInputImage = hasGenerationImage(input);
   const resolved = { ...modelDefaults(model), ...parameters };
-  if (usesInputImageRatio(model, hasInputImage, parameters)) {
+  if (usesInputImageRatio(model, input, parameters)) {
     // An explicit fixed ratio is a conflicting instruction, not a default to silently replace.
     if (parameters.ratio !== undefined && parameters.ratio !== 'adaptive') throw new Error('First-frame video follows the input image ratio. Remove parameters.ratio or set it to "adaptive".');
     if (resolved.ratio !== 'adaptive') delete resolved.ratio;
@@ -579,10 +580,17 @@ export function resolveGenerationParameters(model: Model, parameters: Record<str
       }
     }
     const durations = publishedDurations(model.nativeOptions?.durations);
+    const optionDurations = !durations
+      ? model.generationOptions?.fields
+          .find(field => field.key === 'duration' && field.kind === 'choice')
+          ?.choices?.map(choice => choice.value)
+          .filter((value): value is number => typeof value === 'number')
+      : undefined;
+    const allowedDurations = durations?.values ?? (optionDurations?.length ? optionDurations : undefined);
     const autoAllowed = resolved.duration === -1 && supportsAutoVideoDuration(model);
     if (resolved.duration !== undefined && parameters.duration === undefined && !autoAllowed) {
       const validBasic = typeof resolved.duration === 'number' && Number.isInteger(resolved.duration) && resolved.duration > 0;
-      if (!validBasic || (durations && !durations.values.includes(resolved.duration as number))) {
+      if (!validBasic || (allowedDurations && !allowedDurations.includes(resolved.duration as number))) {
         delete resolved.duration;
       }
     }
@@ -802,7 +810,7 @@ function openDesignImageFields(model: Model, hasInputImage = false): GenerationO
       { ...choice('background', 'Background', []), choices: [{ value: 'transparent', label: 'Transparent' }] },
     ];
   }
-  if (model.modelId === 'seedream-5.0-flash' || model.modelId === 'seedream-5.5') {
+  if (isFixedSeedreamModel(model.modelId)) {
     const sizes = seedreamSizes(model);
     const fixed: GenerationOption[] = [choice('size', 'Resolution', sizes.values, sizes.default)];
     if (supportsPublishedTransparentBackground(model, hasInputImage)) {

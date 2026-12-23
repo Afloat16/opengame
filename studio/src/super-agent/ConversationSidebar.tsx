@@ -1,13 +1,14 @@
+import { useStudioPortalContainer } from '../components/ui/PortalContainer';
 import { Dialog } from '@base-ui/react/dialog';
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { describeExternalMcpOrigin } from '../../../shared/external-mcp-origin';
 import { rankSearchResults } from '../../../shared/fuzzy-search';
-import {
-  superAgentIntentMeta,
-  type SuperAgentChatSummary,
-  type SuperAgentExternalTaskSummary,
+import { superAgentIntentMeta } from '../../../shared/super-agent-shell';
+import type {
+  SuperAgentChatSummary,
+  SuperAgentExternalTaskSummary,
 } from '../../../shared/super-agent';
 import { Menu, MenuItem, MenuSeparator } from '../components/ui/Menu';
 import { Skeleton } from '../components/ui/Skeleton';
@@ -165,6 +166,7 @@ export function ConversationSidebar({
   onOpenAgentSettings: () => void;
 }) {
   const { t } = useI18n();
+  const portalContainer = useStudioPortalContainer();
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -474,7 +476,7 @@ export function ConversationSidebar({
             </div>
           ) : !conversations.length && !externalTasks.length ? (
             <p className="om-sa-chat-empty">
-              {t('Start a new conversation to create sites, games, films, or media.')}
+              {t('Your creative tasks will appear here.')}
             </p>
           ) : (
             recentEntries.map(entry => (entry.kind === 'chat' ? renderRow(entry.chat) : renderExternalRow(entry.task)))
@@ -483,7 +485,7 @@ export function ConversationSidebar({
       </div>
 
       <Dialog.Root open={searchOpen} onOpenChange={setSearchOpen}>
-        <Dialog.Portal>
+        <Dialog.Portal container={portalContainer}>
           <Dialog.Backdrop className="om-sa-dialog-backdrop" />
           <Dialog.Popup
             data-feedback-modal

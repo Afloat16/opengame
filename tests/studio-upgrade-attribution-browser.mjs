@@ -65,6 +65,33 @@ test('signed-in Studio preserves landing attribution on upgrade links and API re
       const request = route.request();
       const url = new URL(request.url());
       if (url.origin === storageOrigin) return route.continue();
+      if (url.pathname.startsWith('/resources/f76fe5c9-8406-4024-95ed-2f512d4d11e7/channels/')) {
+        return route.fulfill({
+          status: 200,
+          headers: { 'Access-Control-Allow-Origin': '*' },
+          json: {
+            locale: 'en',
+            generation: 1,
+            content: {
+              topNotices: {
+                rotationMs: 5000,
+                items: [
+                  {
+                    id: 'year-end-2026',
+                    enabled: true,
+                    apps: ['opengame'],
+                    contentHtml: '<span>Year-End Sale up to 60% off!</span>',
+                    countdown: { enabled: true, label: 'Ends in' },
+                    cta: { label: 'Claim now', href: 'https://open-design.ai/pricing/' },
+                    tracking: { campaignId: 'year_end_2026', placementId: 'top_notice', spm: 'c12.d12' },
+                  },
+                ],
+              },
+              modals: { items: [] },
+            },
+          },
+        });
+      }
       if (url.origin !== origin) return route.abort();
       const pathname = url.pathname;
       if (pathname === '/explore' || pathname === '/settings/subscription' || pathname === '/agent' || pathname === '/') {
@@ -102,10 +129,10 @@ test('signed-in Studio preserves landing attribution on upgrade links and API re
     await hero.waitFor({ timeout: 15000 });
     assertAttribution(await hero.getAttribute('href'), origin);
     await page.goto(origin + '/agent');
-    const sidebar = page.locator('a[data-layout="sidebar"]');
+    const pricing = page.locator('[data-testid="stage-topbar-monetization"] a[data-layout="header"]').first();
     const banner = page.locator('a[href*="od_entry_source=bf_banner"]').first();
-    await sidebar.waitFor({ timeout: 15000 });
-    assertAttribution(await sidebar.getAttribute('href'), origin);
+    await pricing.waitFor({ timeout: 15000 });
+    assertAttribution(await pricing.getAttribute('href'), origin);
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
     await banner.waitFor();
     assertAttribution(await banner.getAttribute('href'), origin);

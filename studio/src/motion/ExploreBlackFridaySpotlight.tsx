@@ -6,7 +6,7 @@ import { RemixIcon } from '../icons/RemixIcons';
 import type { StudioDestination } from './creativeStudios';
 import { reportCreativeClick } from './exploreTracking';
 import { postGameAudioState } from './game/gameAudioPref';
-import { coverUrl, genreCovers, prefetchGameFrameUrl, resolveGameFrameUrl } from './game/gameCatalog';
+import { coverUrl, genreCovers, prefetchGameFrameUrl, resolveGameFrameUrl } from './game/gameCatalogRuntime';
 import type { GameGenre } from '../../../shared/game-contract';
 
 const HOVER_PREVIEW_MUTED_AUDIO = { muted: true, volume: 0 } as const;
@@ -398,19 +398,18 @@ export function ExploreBlackFridaySpotlight({
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const onScroll = () => {
-      if (hoverPreview) setHoverPreview(null);
+    const onScroll = ({ target }: Event) => {
+      // Sibling carousels scroll automatically without moving the preview's anchor.
+      if (target !== window && !(target instanceof Node && target.contains(scroller))) return;
+      clearHoverTimers();
+      setHoverPreview(null);
+      if (target !== scroller) return;
       if (scroller.scrollLeft > 12 && !hasScrolled) setHasScrolled(true);
       normalizeLoop();
     };
-    const onWindowScroll = () => { if (hoverPreview) setHoverPreview(null); };
-    scroller.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('scroll', onWindowScroll, { passive: true, capture: true });
-    return () => {
-      scroller.removeEventListener('scroll', onScroll);
-      window.removeEventListener('scroll', onWindowScroll, { capture: true });
-    };
-  }, [hasScrolled, hoverPreview, normalizeLoop]);
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true });
+    return () => window.removeEventListener('scroll', onScroll, { capture: true });
+  }, [clearHoverTimers, hasScrolled, normalizeLoop]);
 
   const scrollByStep = useCallback((direction: 1 | -1) => {
     clearHoverTimers();

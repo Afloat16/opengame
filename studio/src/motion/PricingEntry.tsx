@@ -35,7 +35,7 @@ export function PricingEntry({
   const cloudWeb = useCloudWebMode();
   const handoff = cloudWeb && !isDesktopApp() && account?.authMode !== 'dev';
   const signedIn = account?.state === 'signed-in';
-  const binding = signedIn ? { requireAuth: true, expectedAppUserId: account.appUserId } : undefined;
+  const binding = signedIn ? { requireAuth: true, expectedAppUserId: account.appUserId, expectedExternalWorkspaceId: account.activeWorkspace?.externalWorkspaceId } : undefined;
   const href = campaignPricingHref(locale, productCampaignSource('header_pricing'), entryId, handoff, binding);
   const activePlan = signedIn && !account.billingUnavailable ? account.plan : undefined;
   const isUltra = isUltraPlanTier(activePlan);
@@ -108,8 +108,8 @@ export function PricingEntry({
       </span>
       <span className={styles.label}>{label}</span>
       {showCampaignOffer ? (
-        <span className={styles.badge} aria-hidden="true" lang="en">
-          <span className={styles.badgeText}>-60%</span>
+        <span className={styles.badge} aria-hidden="true">
+          <span className={styles.badgeText}>{t('60% off')}</span>
         </span>
       ) : null}
     </a>

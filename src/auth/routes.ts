@@ -1,3 +1,11 @@
+import {
+  HANDOFF_SILENT_PREFIX, SILENT_SIGNIN_COOKIE_PREFIX, SILENT_SIGNIN_COOKIE_MAX_AGE_SEC,
+  silentSignInCookieName, silentSignInCookie, markHandoffDenial, releaseHandoffGroup, HANDOFF_COOKIE_PREFIX,
+} from './silent-signin.ts';
+import { updateAccountSwitch, type AccountSwitchAction } from '../../shared/account-switch.ts';
+import { redirectWithAccountSwitch, renderAuthPopupCallbackResponse, serializeScriptJson } from './browser-handoff.ts';
+import { isPublicPricingTargetPath, normalizePricingTicket } from './pricing-ticket.ts';
+import { LOCALIZED_PRICING_PREFIXES } from '../../shared/pricing-locales.ts';
 import { LANDING_ATTRIBUTION_KEYS, sanitizeLandingAttributionValue } from '../../tracking/landing-attribution.ts';
 import { createHmac, randomUUID } from 'node:crypto';
 import { Hono, type Context } from 'hono';
@@ -7,19 +15,29 @@ import { V2_COOKIE_NAMES, V2_HEADER_NAMES } from '../../tracking/v2/enums.ts';
 import { normalizeStudio, normalizeWorkType, sanitizeV2EntityId, sanitizeV2ShortText, sanitizeV2Uuid } from '../../tracking/v2/contract.ts';
 import type { AppConfig } from '../infra/config.ts';
 import { createLogger } from '../infra/logger.ts';
-import type { WindowedRateLimiter } from '../infra/request-rate-limit.ts';
+import { resolveTrustedClientIp, type WindowedRateLimiter } from '../infra/request-rate-limit.ts';
 import { recordPilotGrantToken } from '../observability/metrics.ts';
 import { isUuid } from '../../shared/project-validation.ts';
-import {
-  AUTH_POPUP_CHANNEL_NAME,
-  AUTH_POPUP_MESSAGE_TYPE,
-  AUTH_POPUP_STORAGE_KEY,
-  sanitizeAuthPopupAttemptId,
-  type AuthPopupStatus,
-} from '../../shared/auth-popup.ts';
+import { sanitizeAuthPopupAttemptId } from '../../shared/auth-popup.ts';
+import { applyOAuthConsentSecurityHeaders, applyOAuthRedirectSecurityHeaders, storeOAuthConsentToken, verifyAndConsumeOAuthConsentToken } from './oauth-consent-security.ts';
 import { amrPilotAuthFromConfig, type AmrPilotAuthClient } from './amr-pilot-auth.ts';
 import { createEmbeddedAuthRoutes, embeddedAuthConfigured, EMBEDDED_AUTH_COOKIE, revokeEmbeddedAttempt } from './embedded-auth.ts';
-import { isAmrOneTapError, type AmrOneTapAttribution, type AmrOneTapError } from './amr-identity.ts';
+import { isAmrOneTapError, type AmrOneTapAttribution } from './amr-identity.ts';
+import { createAmrSessionFallbackRoutes, grantAmrSessionSyncQuota, revokeAmrSessionSyncQuota } from './amr-session-sync.ts';
+import { mountOneTapSessionRoutes } from './amr-session-sync-routes.ts';
+import {
+  oneTapExplicitChallengeKey,
+  createOneTapRateLimiter,
+  invalidIssuedOneTapBindingResponse,
+  missingOneTapBindingResponse,
+  rememberExplicitOneTapChallenge,
+  rememberIssuedOneTapBinding,
+  parseJsonCookieRecord,
+  sanitizeOneTapAttribution,
+  sanitizeOptionalShortString,
+  sanitizeTouchAttributionRecord,
+  verifyIssuedOneTapBinding,
+} from './one-tap-rate-limit.ts';
 import {
   DESKTOP_OIDC_CTX_TTL_SEC,
   DesktopOidcProvenanceStore,
@@ -27,6 +45,8 @@ import {
   mountDesktopHandoffRoutes,
   parseDesktopStartReturnTo,
 } from './desktop-handoff.ts';
+import { finishOidcProbe, OIDC_PROBE_COOKIE, OidcAttempt } from './oidc-diagnostics.ts';
+import { OIDC_RESTART_TTL_SEC, OIDC_TX_TTL_SEC, type VerifiedOidcTransaction } from './oidc.ts';
 import { createAuthMiddleware, getAuthContext, type AuthEnv, type AuthMiddlewareDeps } from './middleware.ts';
 import {
   buildAuthorizationServerMetadata,
@@ -45,7 +65,12 @@ import {
   type OAuth21Config,
 } from './oauth21.ts';
 import { createPat, listPats, revokePat } from './pat.ts';
-import { authenticatePilotOAuthClient, isPilotOAuthClient, refreshPilotTurnTokens } from './pilot-turn-grants.ts';
+import {
+  authenticatePilotOAuthClient,
+  isPilotOAuthClient,
+  parseBasicClientAuth,
+  refreshPilotTurnTokens,
+} from './pilot-turn-grants.ts';
 import { resolvePreviewTokenSecret } from './preview-token.ts';
 import {
   DEFAULT_SESSION_TTL_SEC,
@@ -80,17 +105,16 @@ import {
   verifyCsrfOrigin,
 } from './session.ts';
 import { assertSafeReturnTo, randomBase64Url, sha256Hex, timingSafeStringEqual } from './store.ts';
+import { mergedSiteOrigins } from '../infra/merged-site.ts';
+import { internalReturnTo, mergedSiteCallbackUrl, publicBillingReturn, publicPageFor, requestAppOrigin } from './merged-site-auth.ts';
+import {
+  buildReproofReturnToPath, isTerminalSessionProofRejection, readReproofStage, REPROOF_QUERY_KEYS, restoreReproofWorkspace,
+} from './upgrade-reproof.ts';
 
+const OIDC_RESTART_COOKIE = 'om_oidc_restart';
 const OAUTH_CONSENT_TTL_SEC = 600;
 const ONETAP_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const UPGRADE_ALLOWED_TARGET_PREFIXES = [
-  '/dashboard',
-  '/cloud/dashboard',
-  '/pricing',
-  '/plans',
-  '/zh/pricing',
-] as const;
-const PUBLIC_PRICING_TARGET_PREFIXES = ['/pricing', '/plans', '/zh/pricing'] as const;
+const UPGRADE_ALLOWED_TARGET_PREFIXES = ['/dashboard', '/cloud/dashboard', '/pricing', '/plans', ...LOCALIZED_PRICING_PREFIXES] as const;
 // Attribution the upgrade handoff may forward to the console. Studio's cloud subscription and plan links emit
 // `od_placement_id`, so the allowlist must carry it or placement attribution survives the direct console URL only.
 const UPGRADE_ATTRIBUTION_QUERY_KEYS = [
@@ -112,142 +136,15 @@ const UPGRADE_ATTRIBUTION_QUERY_KEYS = [
   'od_placement_id',
   'game_id',
   'template_id',
+  // The plan a Studio gate recommends on Pricing; only known plan tiers pass sanitizeUpgradeAttributionValue.
+  'plan',
   ...LANDING_ATTRIBUTION_KEYS,
 ] as const;
 
-function sanitizeOptionalShortString(raw: unknown, maxLength = 256): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > maxLength || ONETAP_CONTROL_CHAR_RE.test(trimmed)) {
-    return undefined;
-  }
-  return trimmed;
-}
 
-
-function sanitizeTouchAttributionRecord(raw: unknown): Record<string, unknown> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of [
-    'utm_source',
-    'utm_medium',
-    'utm_campaign',
-    'utm_content',
-    'utm_term',
-    'landing_path',
-    'referrer_host',
-    'referrer_kind',
-    'utmSource',
-    'utmMedium',
-    'utmCampaign',
-    'utmContent',
-    'utmTerm',
-    'landingPath',
-    'referrerHost',
-    'referrerKind',
-  ] as const) {
-    const val = sanitizeV2ShortText(typeof obj[key] === 'string' ? obj[key] : undefined, 256);
-    if (val) out[key] = val;
-  }
-  for (const key of ['ref_share_id', 'ref_work_id', 'referral_code', 'refShareId', 'refWorkId', 'referralCode'] as const) {
-    const val = sanitizeV2EntityId(typeof obj[key] === 'string' ? obj[key] : undefined);
-    if (val) out[key] = val;
-  }
-  for (const key of ['captured_at', 'capturedAt', 'at'] as const) {
-    const rawTs = sanitizeOptionalShortString(obj[key], 64);
-    if (rawTs && !Number.isNaN(Date.parse(rawTs))) {
-      out[key] = rawTs;
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
-function parseJsonCookieRecord(rawCookieValue: string | undefined): Record<string, unknown> | undefined {
-  if (!rawCookieValue) return undefined;
+function isRechargeTargetPath(targetPath: string): boolean {
   try {
-    const decoded = decodeURIComponent(rawCookieValue);
-    const parsed = JSON.parse(decoded) as unknown;
-    return sanitizeTouchAttributionRecord(parsed);
-  } catch {
-    // Ignore malformed cookies.
-  }
-  return undefined;
-}
-
-/**
- * Allowlists the landing attribution a browser may forward with a One Tap exchange.
- * Legacy unvalidated `odEntry.odDeviceId` / `odEntry.odDeviceIdConsent` fields are stripped;
- * validated v2 UUID `deviceId`, explicit boolean `odDeviceIdConsent`, `hookId`, `entryId`,
- * `refShareId`, `refWorkId`, `firstTouch`, and `lastTouch` are forwarded under the v2 handoff contract.
- */
-function sanitizeOneTapAttribution(raw: unknown): AmrOneTapAttribution | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of ['utmSource', 'utmMedium', 'utmCampaign', 'utmContent', 'utmTerm', 'landingPath'] as const) {
-    const val = sanitizeV2ShortText(typeof obj[key] === 'string' ? obj[key] : undefined, 256);
-    if (val) out[key] = val;
-  }
-  const v2DeviceId = sanitizeV2Uuid(typeof obj.deviceId === 'string' ? obj.deviceId : undefined);
-  if (v2DeviceId) out.deviceId = v2DeviceId;
-  if (typeof obj.odDeviceIdConsent === 'boolean') {
-    out.odDeviceIdConsent = obj.odDeviceIdConsent;
-  }
-  const v2HookId = sanitizeHookId(typeof obj.hookId === 'string' ? obj.hookId : undefined);
-  if (v2HookId) out.hookId = v2HookId;
-  const v2EntryId = sanitizeEntryId(typeof obj.entryId === 'string' ? obj.entryId : undefined);
-  if (v2EntryId) out.entryId = v2EntryId;
-  const v2RefShareId = sanitizeV2EntityId(typeof obj.refShareId === 'string' ? obj.refShareId : undefined);
-  if (v2RefShareId) out.refShareId = v2RefShareId;
-  const v2RefWorkId = sanitizeV2EntityId(typeof obj.refWorkId === 'string' ? obj.refWorkId : undefined);
-  if (v2RefWorkId) out.refWorkId = v2RefWorkId;
-  const sanitizedFirstTouch = sanitizeTouchAttributionRecord(obj.firstTouch);
-  if (sanitizedFirstTouch) {
-    out.firstTouch = sanitizedFirstTouch;
-  }
-  const sanitizedLastTouch = sanitizeTouchAttributionRecord(obj.lastTouch);
-  if (sanitizedLastTouch) {
-    out.lastTouch = sanitizedLastTouch;
-  }
-  if (obj.odEntry && typeof obj.odEntry === 'object' && !Array.isArray(obj.odEntry)) {
-    const rawEntry = obj.odEntry as Record<string, unknown>;
-    if (rawEntry.odDeviceIdConsent === false) {
-      out.odDeviceIdConsent = false;
-    }
-    const sanitizedEntry: Record<string, string> = {};
-    const sourceProduct = sanitizeOptionalShortString(rawEntry.sourceProduct, 64);
-    const entryId = sanitizeOptionalShortString(rawEntry.entryId, 128);
-    const sourceDetail = sanitizeOptionalShortString(rawEntry.sourceDetail, 128);
-    const rawEntryOccurredAt = sanitizeOptionalShortString(rawEntry.entryOccurredAt, 64);
-    const entryOccurredAt =
-      rawEntryOccurredAt && !Number.isNaN(Date.parse(rawEntryOccurredAt))
-        ? rawEntryOccurredAt
-        : undefined;
-    const campaignId = sanitizeOptionalShortString(rawEntry.campaignId, 128);
-    const placementId = sanitizeOptionalShortString(rawEntry.placementId, 128);
-    const conversionSource = sanitizeOptionalShortString(rawEntry.conversionSource, 128);
-    if (sourceProduct) sanitizedEntry.sourceProduct = sourceProduct;
-    if (entryId) sanitizedEntry.entryId = entryId;
-    if (sourceDetail) sanitizedEntry.sourceDetail = sourceDetail;
-    if (entryOccurredAt) sanitizedEntry.entryOccurredAt = entryOccurredAt;
-    if (campaignId) sanitizedEntry.campaignId = campaignId;
-    if (placementId) sanitizedEntry.placementId = placementId;
-    if (conversionSource) sanitizedEntry.conversionSource = conversionSource;
-    if (Object.keys(sanitizedEntry).length > 0) {
-      out.odEntry = sanitizedEntry;
-    }
-  }
-  return Object.keys(out).length > 0 ? (out as AmrOneTapAttribution) : undefined;
-}
-
-function isPublicPricingTargetPath(targetPath: string): boolean {
-  try {
-    const parsed = new URL(targetPath, 'https://example.invalid');
-    const normalized = parsed.pathname.replace(/\/+$/, '') || '/';
-    return PUBLIC_PRICING_TARGET_PREFIXES.some(
-      (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
-    );
+    return new URL(targetPath, 'https://example.invalid').searchParams.get('billing') === 'recharge';
   } catch {
     return false;
   }
@@ -267,7 +164,10 @@ function resolveGuestPricingRedirectUrl(targetPath: string, config: AppConfig): 
   }
 }
 
+const RECOMMENDED_PLAN_VALUES = new Set(['plus', 'pro', 'max']);
+
 function sanitizeUpgradeAttributionValue(key: string, value: string | null): string | undefined {
+  if (key === 'plan') return value && RECOMMENDED_PLAN_VALUES.has(value.trim()) ? value.trim() : undefined;
   const landingKey = LANDING_ATTRIBUTION_KEYS.find(candidate => candidate === key);
   return landingKey ? sanitizeLandingAttributionValue(landingKey, value) : sanitizeOptionalShortString(value, 256);
 }
@@ -289,6 +189,7 @@ function extractUpgradeAttributionParams(reqUrl: string): URLSearchParams {
 function resolveSafeUpgradeTargetPath(
   rawTargetPath: string | undefined,
   attributionParams: URLSearchParams,
+  billingReturn = false,
 ): string {
   let pathname = '/dashboard';
   const merged = new URLSearchParams();
@@ -306,7 +207,7 @@ function resolveSafeUpgradeTargetPath(
       const allowed = UPGRADE_ALLOWED_TARGET_PREFIXES.some(
         (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
       );
-      if (allowed) {
+      if (allowed || (billingReturn && ['/wallet', '/subscription'].includes(parsed.pathname))) {
         pathname = parsed.pathname;
         for (const [key, value] of parsed.searchParams.entries()) {
           if (
@@ -410,12 +311,15 @@ function renderUpgradeHandoffNoticeHtml(options: {
 </html>`;
 }
 
-function htmlNoticeResponse(status: number, html: string, headers?: Headers): Response {
+function htmlNoticeResponse(status: number, html: string, headers?: Headers, script?: string): Response {
   const responseHeaders = new Headers(headers);
   responseHeaders.set('content-type', 'text/html; charset=utf-8');
   responseHeaders.set('cache-control', 'no-store');
   responseHeaders.set('pragma', 'no-cache');
-  responseHeaders.set('content-security-policy', UPGRADE_NOTICE_CSP);
+  responseHeaders.set('referrer-policy', 'no-referrer');
+  const nonce = script ? randomBase64Url(18) : null;
+  responseHeaders.set('content-security-policy', nonce ? `${UPGRADE_NOTICE_CSP}; script-src 'nonce-${nonce}'` : UPGRADE_NOTICE_CSP);
+  if (nonce) html = html.replace('<head>', () => `<head><script nonce="${nonce}">${script}</script>`);
   responseHeaders.set('x-content-type-options', 'nosniff');
   return new Response(html, { status, headers: responseHeaders });
 }
@@ -424,6 +328,13 @@ function htmlNoticeResponse(status: number, html: string, headers?: Headers): Re
 function prefersHtmlResponse(acceptHeader: string | undefined): boolean {
   const accept = (acceptHeader ?? '').toLowerCase();
   return accept.includes('text/html') && !accept.includes('application/json');
+}
+
+function appendLoginEntry(params: URLSearchParams, hook?: string, entry?: string) {
+  const hookId = sanitizeHookId(hook);
+  if (!hookId) return;
+  params.set('hook_id', hookId);
+  params.set('entry_id', sanitizeEntryId(entry) ?? randomUUID());
 }
 
 /**
@@ -435,11 +346,25 @@ function prefersHtmlResponse(acceptHeader: string | undefined): boolean {
  *   sign in again with `prompt=login`: the identity provider shows its sign-in page, so the retry cannot silently return
  *   to the same rejection, the user may pick another account there, and the current session is not revoked.
  */
-function renderSignInFailedHtml(options: { status: number; verified: boolean; returnTo?: string }): string {
+function renderSignInFailedHtml(options: {
+  status: number;
+  verified: VerifiedOidcTransaction | null;
+  restartDestination?: string;
+  trackingSuppressed: boolean;
+}): string {
   const kind = options.status >= 500 ? 'retry' : options.verified ? 'rejected' : 'expired';
   const params = new URLSearchParams();
+  // Only a rejected account forces the identity provider's sign-in page. An expired or unbound attempt restarts like
+  // an ordinary sign-in, so a still-valid OpenDesign session completes it without asking again.
   if (kind === 'rejected') params.set('prompt', 'login');
-  params.set('returnTo', assertSafeReturnTo(options.returnTo));
+  params.set('returnTo', assertSafeReturnTo(options.verified?.returnTo ?? options.restartDestination));
+  // A restart bookmark proves a destination only. Never infer consent from it,
+  // a device cookie, or any callback query parameter.
+  if (!options.verified || options.verified.trackingSuppressed || options.trackingSuppressed) {
+    params.set('tracking', 'off');
+  } else {
+    appendLoginEntry(params, options.verified.hookId ?? 'other_hook', options.verified.entryId);
+  }
   return renderUpgradeHandoffNoticeHtml({
     title: 'Sign in to OpenDesign',
     heading: 'Sign-in did not finish',
@@ -463,33 +388,6 @@ function renderUpgradeHandoffUnavailableHtml(retryPath: string): string {
     primaryHref: retryPath,
     primaryLabel: 'Retry',
   });
-}
-
-/**
- * AMR handoff-ticket rejections that retrying with the same Motion session cannot fix: the stored
- * session proof is invalid, expired or no longer matches the account (401 SESSION_PROOF_INVALID), or
- * the proof's account no longer exists (404 USER_NOT_FOUND).
- */
-function isTerminalSessionProofRejection(error: AmrOneTapError): boolean {
-  return (
-    (error.status === 401 && error.code === 'SESSION_PROOF_INVALID') ||
-    (error.status === 404 && error.code === 'USER_NOT_FOUND')
-  );
-}
-
-function parseBasicClientAuth(header: string | undefined): { clientId: string; clientSecret: string } | null {
-  if (!header || !header.startsWith('Basic ')) return null;
-  try {
-    const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
-    const sep = decoded.indexOf(':');
-    if (sep <= 0) return null;
-    return {
-      clientId: decodeURIComponent(decoded.slice(0, sep)),
-      clientSecret: decodeURIComponent(decoded.slice(sep + 1)),
-    };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -517,6 +415,7 @@ export async function readOAuthTokenRequest(c: Context): Promise<{
 }
 
 export interface AuthRoutesDeps extends AuthMiddlewareDeps {
+  motionLane?: boolean;
   amrPilotAuth?: AmrPilotAuthClient;
   authRateLimiter?: WindowedRateLimiter;
   oauth21?: OAuth21Config;
@@ -537,8 +436,7 @@ const AUTH_ATTR_COOKIE_NAME = 'om_auth_attr';
  *   shared `om_oidc_tx` / `om_auth_attr` cookies, and the callback clears only that cookie.
  */
 const SILENT_SIGNIN_STATE_PREFIX = 's.';
-const SILENT_SIGNIN_COOKIE_PREFIX = 'om_oidc_silent_';
-const SILENT_SIGNIN_COOKIE_MAX_AGE_SEC = 120;
+
 /** Lightweight same-origin landing page for Studio's hidden sync frame. */
 const SILENT_SIGNIN_COMPLETE_PATH = '/auth/silent-complete';
 /** Query flag Studio reads after a silent sign-in found no usable OpenDesign session. */
@@ -548,35 +446,34 @@ function isSilentSignInState(state: string): boolean {
   return state.startsWith(SILENT_SIGNIN_STATE_PREFIX);
 }
 
-function silentSignInCookieName(state: string): string {
-  return `${SILENT_SIGNIN_COOKIE_PREFIX}${sha256Hex(state).slice(0, 16)}`;
-}
-
 interface SilentSignInAttempt {
   txCookieValue: string | null;
-  returnTo: string;
-  attribution: ReturnType<typeof parseAuthAttributionCookie>;
 }
 
 function parseSilentSignInAttempt(raw: string | undefined): SilentSignInAttempt {
-  const fallback: SilentSignInAttempt = { txCookieValue: null, returnTo: SILENT_SIGNIN_COMPLETE_PATH, attribution: {} };
+  const fallback: SilentSignInAttempt = { txCookieValue: null };
   if (!raw) return fallback;
   try {
-    const parsed = JSON.parse(decodeURIComponent(raw)) as { tx?: unknown; returnTo?: unknown };
+    const parsed = JSON.parse(decodeURIComponent(raw)) as { tx?: unknown };
     return {
       txCookieValue: typeof parsed.tx === 'string' && parsed.tx ? parsed.tx : null,
-      returnTo: assertSafeReturnTo(typeof parsed.returnTo === 'string' ? parsed.returnTo : null),
-      attribution: parseAuthAttributionCookie(raw),
     };
   } catch {
     return fallback;
   }
 }
 
-function silentSignInMissLocation(returnTo: string): string {
+function flaggedReturnLocation(returnTo: string, flag: string, value: string): string {
   const target = new URL(assertSafeReturnTo(returnTo), 'http://local.invalid');
-  target.searchParams.set(SILENT_SIGNIN_MISS_QUERY_PARAM, 'miss');
-  return `${target.pathname}${target.search}${target.hash}`;
+  // Dot segment normalization can expose a second leading slash. Revalidate
+  // the path before serializing it as a relative Location.
+  if (assertSafeReturnTo(target.pathname) !== target.pathname) return `/?${flag}=${value}`;
+  target.searchParams.set(flag, value);
+  return assertSafeReturnTo(target.pathname + target.search + target.hash);
+}
+
+function silentSignInMissLocation(returnTo: string): string {
+  return flaggedReturnLocation(returnTo, SILENT_SIGNIN_MISS_QUERY_PARAM, 'miss');
 }
 
 /** Redirect hosts (never full URIs) for DCR audit logs; input may be unvalidated request JSON. */
@@ -585,31 +482,6 @@ function describeRedirectHosts(value: unknown): string[] {
   return value
     .slice(0, 10)
     .map((uri) => (typeof uri === 'string' ? formatRedirectHostLabel(uri).slice(0, 200) : typeof uri));
-}
-
-function parseAuthAttributionCookie(raw: string | undefined): {
-  hookId?: string;
-  entryId?: string;
-  deviceId?: string;
-  startedAt?: number;
-} {
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(decodeURIComponent(raw)) as {
-      hookId?: unknown;
-      entryId?: unknown;
-      deviceId?: unknown;
-      startedAt?: unknown;
-    };
-    return {
-      hookId: typeof parsed.hookId === 'string' ? sanitizeHookId(parsed.hookId) : undefined,
-      entryId: typeof parsed.entryId === 'string' ? sanitizeEntryId(parsed.entryId) : undefined,
-      deviceId: typeof parsed.deviceId === 'string' ? sanitizeBrowserDeviceId(parsed.deviceId) : undefined,
-      startedAt: typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt) ? parsed.startedAt : undefined,
-    };
-  } catch {
-    return {};
-  }
 }
 
 /**
@@ -627,6 +499,14 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
   const oauthCfg = deps.oauth21 ?? buildOAuth21Config(deps.config);
   const oauthLog = createLogger({ bindings: { component: 'oauth' } });
   const secureCookie = isHttpsOrigin(deps.config.APP_PUBLIC_ORIGIN);
+  const { motionLane } = deps;
+  function accountSwitchScript(state: string, action: AccountSwitchAction): string {
+    if (!motionLane || !state || isSilentSignInState(state)) return '';
+    // Derive an opaque attempt nonce without putting OIDC state in browser storage.
+    const id = sha256Hex('account-switch:' + state);
+    return `try { (${updateAccountSwitch.toString()})(window.localStorage, window, ${serializeScriptJson(id)}, ${serializeScriptJson(action)}); } catch {}`;
+  }
+
   const authMiddleware = createAuthMiddleware({ ...deps, oauth21: oauthCfg });
   const desktopOidcProvenanceStore = new DesktopOidcProvenanceStore(deps.cache);
   const trackingAttestationSecret = resolveTrackingAttestationSecret(deps.config);
@@ -646,7 +526,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
   const localSessionProofs = new Map<string, { proof: string; expiresAt: number }>();
   const saveSessionProof = async (tokenHash: string, proof: string, ttlSec = SESSION_PROOF_TTL_SEC): Promise<void> => {
     const trimmed = proof.trim();
-    if (!trimmed) return;
+    if (!trimmed || ttlSec <= 0) return;
     if (deps.cache) {
       await deps.cache.set(oneTapSessionProofCacheKey(tokenHash), trimmed, ttlSec);
       return;
@@ -685,6 +565,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
   async function discardSilentSession(token: string) {
     await revokeBrowserSession(deps.store, { rawToken: token }, deps.cache);
     await deleteSessionProof(sha256Hex(token));
+    await revokeAmrSessionSyncQuota(deps.cache, sha256Hex(token));
     await deps.cache?.del(oidcIdTokenCacheKey(token));
   }
 
@@ -694,6 +575,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
       const { txCookieValue } = parseSilentSignInAttempt(value);
       if (!txCookieValue) continue;
       const grant = await deps.oidc?.readSilentSession(txCookieValue, true);
+      if (name.startsWith(HANDOFF_COOKIE_PREFIX)) await releaseHandoffGroup(deps.cache, txCookieValue);
       if (grant) await discardSilentSession(grant.token);
     }
   }
@@ -774,6 +656,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
         }
       }, rotateIntent: rotateSignInIntent,
       nextEpoch: nextBarrierEpoch, loggedOut: hasUserLoggedOutSince,
+      saveSessionProof: (tokenHash, proof, expiresAt) => saveSessionProof(tokenHash, proof, resolveSessionProofTtlSec(expiresAt)),
     }));
   }
 
@@ -804,132 +687,24 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
     return c.json(buildAuthorizationServerMetadata(oauthCfg), 200);
   });
 
-function escapeHtmlAttr(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-function serializeScriptJson(value: unknown): string {
-  return JSON.stringify(value).replace(/</g, '\\u003c');
-}
-
-function renderAuthPopupCallbackResponse(options: {
-  readonly status: AuthPopupStatus;
-  readonly attemptId?: string;
-  readonly targetOrigin: string;
-  readonly returnTo: string;
-  readonly httpStatus?: number;
-  readonly headers?: Headers;
-}): Response {
-  const safeReturnTo = assertSafeReturnTo(options.returnTo);
-  const safeAttemptId = sanitizeAuthPopupAttemptId(options.attemptId);
-  const nonce = randomBase64Url(18);
-  const title =
-    options.status === 'success'
-      ? 'Sign-in complete'
-      : options.status === 'cancelled'
-        ? 'Sign-in cancelled'
-        : 'Sign-in failed';
-  const copy =
-    options.status === 'success'
-      ? 'You are signed in. This window will close automatically.'
-      : options.status === 'cancelled'
-        ? 'Sign-in was cancelled. You can close this window.'
-        : 'We could not complete sign-in. You can close this window and try again.';
-
-  const attemptField = safeAttemptId ? `, attemptId: ${serializeScriptJson(safeAttemptId)}` : '';
-  const scriptBody = `(() => {
-  const payload = { type: ${serializeScriptJson(AUTH_POPUP_MESSAGE_TYPE)}, status: ${serializeScriptJson(options.status)}${attemptField}, ts: Date.now() };
-  const targetOrigin = ${serializeScriptJson(options.targetOrigin)};
-  let deliveredToOpener = false;
-  try {
-    if (window.opener && !window.opener.closed) {
-      window.opener.postMessage(payload, targetOrigin);
-      deliveredToOpener = true;
-    }
-  } catch {}
-  try {
-    if (typeof BroadcastChannel === 'function') {
-      const channel = new BroadcastChannel(${serializeScriptJson(AUTH_POPUP_CHANNEL_NAME)});
-      channel.postMessage(payload);
-      channel.close();
-    }
-  } catch {}
-  try {
-    window.localStorage.setItem(${serializeScriptJson(AUTH_POPUP_STORAGE_KEY)}, JSON.stringify(payload));
-    window.localStorage.removeItem(${serializeScriptJson(AUTH_POPUP_STORAGE_KEY)});
-  } catch {}
-  try { window.close(); } catch {}
-  if (!deliveredToOpener && ${serializeScriptJson(options.status === 'success')}) {
-    window.setTimeout(() => {
-      if (!window.closed) {
-        const link = document.getElementById('om-popup-continue');
-        if (link) link.style.display = 'inline-block';
-      }
-    }, 350);
-  }
-})();`;
-
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <title>${escapeHtmlAttr(title)}</title>
-  <style>
-    :root { color-scheme: dark light; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #111214; color: #f3f4f6; }
-    main { max-width: 360px; text-align: center; }
-    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
-    p { margin: 0 0 16px; font-size: 14px; opacity: 0.78; line-height: 1.5; }
-    a { display: none; padding: 8px 16px; border-radius: 999px; background: #f3f4f6; color: #111214; text-decoration: none; font-size: 13px; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>${escapeHtmlAttr(title)}</h1>
-    <p>${escapeHtmlAttr(copy)}</p>
-    <a id="om-popup-continue" href="${escapeHtmlAttr(safeReturnTo)}">Continue to OpenDesign</a>
-  </main>
-  <script nonce="${nonce}">${scriptBody}</script>
-</body>
-</html>`;
-
-  const headers = options.headers ?? new Headers();
-  headers.set('Content-Type', 'text/html; charset=utf-8');
-  headers.set('Cache-Control', 'no-store');
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('X-Frame-Options', 'DENY');
-  // Keep COOP unsafe-none on the callback page so returning from a cross-origin
-  // IdP with default COOP does not trigger a BCG switch that severs window.opener.
-  headers.set('Cross-Origin-Opener-Policy', 'unsafe-none');
-  headers.set(
-    'Content-Security-Policy',
-    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
-  );
-  return new Response(html, { status: options.httpStatus ?? 200, headers });
-}
-
   // -------------------------------------------------------------------------
   // Browser OIDC Login / Callback / Logout / Me
   // -------------------------------------------------------------------------
 
   app.get('/auth/login', async (c) => {
-    const returnTo = assertSafeReturnTo(c.req.query('returnTo'));
+    const returnTo = assertSafeReturnTo(internalReturnTo(deps.config, c.req.raw, c.req.query('returnTo')));
     const cookies = parseCookies(c.req.header('cookie'));
-    const hookId = sanitizeHookId(c.req.query('hook_id') ?? c.req.header(V2_HEADER_NAMES.hookId));
-    const entryId =
-      sanitizeEntryId(c.req.query('entry_id') ?? c.req.header(V2_HEADER_NAMES.entryId)) ??
-      (hookId ? randomUUID() : undefined);
-    const traceId =
+    const dntSuppressed = c.req.header('dnt') === '1' || c.req.header('sec-gpc') === '1' || c.req.query('tracking') === 'off';
+    // A query entry must not borrow the other half of a pair from a different source.
+    const queryEntry = c.req.query('hook_id') !== undefined || c.req.query('entry_id') !== undefined;
+    const hookId = dntSuppressed ? undefined : sanitizeHookId(
+      queryEntry ? c.req.query('hook_id') : c.req.header(V2_HEADER_NAMES.hookId),
+    );
+    const entryId = hookId ? sanitizeEntryId(
+      queryEntry ? c.req.query('entry_id') : c.req.header(V2_HEADER_NAMES.entryId),
+    ) ?? randomUUID() : undefined;
+    const traceId = dntSuppressed ? undefined :
       sanitizeV2EntityId(c.req.query('trace_id') ?? c.req.header(V2_HEADER_NAMES.traceId) ?? c.req.header('x-request-id'));
-    const dntSuppressed = c.req.header('dnt') === '1' || c.req.header('sec-gpc') === '1';
     const deviceId = dntSuppressed
       ? undefined
       : (sanitizeBrowserDeviceId(c.req.query('device_id')) ??
@@ -944,8 +719,11 @@ function renderAuthPopupCallbackResponse(options: {
     // Build Tracking v2 login handoff parameters forwarded to AMR (AMR owns `signin_finished`).
     const v2Handoff: Record<string, string> = { surface: 'cloud_web' };
     if (deviceId) v2Handoff.device_id = deviceId;
-    if (hookId) v2Handoff.hook_id = hookId;
-    if (entryId) v2Handoff.entry_id = entryId;
+    if (hookId && entryId) {
+      v2Handoff.hook_id = hookId;
+      v2Handoff.entry_id = entryId;
+      v2Handoff.attempt_id = randomUUID();
+    }
     if (traceId) v2Handoff.trace_id = traceId;
     const rawStudio = c.req.query('studio') ?? c.req.header(V2_HEADER_NAMES.studio);
     if (rawStudio) v2Handoff.studio = normalizeStudio(rawStudio);
@@ -967,8 +745,12 @@ function renderAuthPopupCallbackResponse(options: {
       sanitizeV2Uuid(cookies[V2_COOKIE_NAMES.testRunId]);
     if (testRunId) v2Handoff.test_run_id = testRunId;
 
+    const rawSession = readBrowserSessionToken(cookies);
+    // An explicit switch revokes the original session before the callback can compare users.
+    const previous = motionLane && !silent && rawSession && deps.config.AUTH_MODE !== 'dev'
+      ? await resolveBrowserSession(deps.store, rawSession, { authMode: deps.config.AUTH_MODE, cache: deps.cache })
+      : null;
     if (switchAccount) {
-      const rawSession = readBrowserSessionToken(cookies);
       if (rawSession) {
         await revokeBrowserSession(deps.store, { rawToken: rawSession }, deps.cache);
         await deps.cache?.del(oidcIdTokenCacheKey(rawSession)).catch(() => {});
@@ -1002,29 +784,27 @@ function renderAuthPopupCallbackResponse(options: {
         }
       }
     }
-    const { authorizationUrl, txCookieValue, state } = await deps.oidc.startLogin(returnTo, {
-      popup, popupAttemptId,
-      prompt: switchAccount ? 'login' : prompt,
-      ...(silent ? { statePrefix: SILENT_SIGNIN_STATE_PREFIX } : { v2Handoff }),
-    });
+    let login;
+    try {
+      login = await deps.oidc.startLogin(returnTo, {
+        popup, popupAttemptId, trackingSuppressed: dntSuppressed, callbackUrl: mergedSiteCallbackUrl(deps.config, c.req.raw),
+        ...(previous ? { previousUserId: previous.auth.userId } : {}),
+        prompt: switchAccount ? 'login' : prompt,
+        ...(silent ? { statePrefix: SILENT_SIGNIN_STATE_PREFIX } : { v2Handoff }),
+      });
+      if (silent) {
+        await deps.oidc.prepareSilentSession(login.txCookieValue, silentSessionBinding(cookies), SILENT_SIGNIN_COOKIE_MAX_AGE_SEC);
+      }
+    } catch (error) {
+      // Record the stage only; the response stays exactly as before.
+      new OidcAttempt(silent).failed('start_failed');
+      throw error;
+    }
+    const { authorizationUrl, txCookieValue, state } = login;
     const headers = new Headers();
     if (silent) {
-      await deps.oidc.prepareSilentSession(txCookieValue, silentSessionBinding(cookies), SILENT_SIGNIN_COOKIE_MAX_AGE_SEC);
       // Never write (or clear) the shared interactive cookies: another tab may be mid sign-in.
-      headers.append(
-        'Set-Cookie',
-        serializeCookie(
-          silentSignInCookieName(state),
-          encodeURIComponent(JSON.stringify({ tx: txCookieValue, returnTo })),
-          {
-            httpOnly: true,
-            secure: secureCookie,
-            sameSite: 'Lax',
-            path: '/auth',
-            maxAgeSec: SILENT_SIGNIN_COOKIE_MAX_AGE_SEC,
-          },
-        ),
-      );
+      headers.append('Set-Cookie', silentSignInCookie(state, txCookieValue, secureCookie));
       headers.set('Location', authorizationUrl);
       return new Response(null, { status: 302, headers });
     }
@@ -1042,9 +822,16 @@ function renderAuthPopupCallbackResponse(options: {
         secure: secureCookie,
         sameSite: 'Lax',
         path: '/auth',
-        maxAgeSec: 600,
+        maxAgeSec: OIDC_TX_TTL_SEC,
       }),
     );
+    if (login.restartSecret) {
+      headers.append('Set-Cookie', serializeCookie(OIDC_RESTART_COOKIE, login.restartSecret, {
+        secure: secureCookie, path: '/auth', maxAgeSec: OIDC_RESTART_TTL_SEC,
+      }));
+    } else if (cookies[OIDC_RESTART_COOKIE]) {
+      headers.append('Set-Cookie', clearCookie(OIDC_RESTART_COOKIE, secureCookie, '/auth'));
+    }
     if (hookId || entryId || deviceId) {
       headers.append(
         'Set-Cookie',
@@ -1062,6 +849,11 @@ function renderAuthPopupCallbackResponse(options: {
       );
     } else {
       headers.append('Set-Cookie', clearCookie(AUTH_ATTR_COOKIE_NAME, secureCookie, '/auth'));
+    }
+    if (motionLane) {
+      return redirectWithAccountSwitch(headers, authorizationUrl, accountSwitchScript(state, {
+        phase: 'start', via: switchAccount ? 'switch' : 'login', popupAttemptId,
+      }));
     }
     headers.set('Location', authorizationUrl);
     return new Response(null, { status: 302, headers });
@@ -1095,73 +887,75 @@ function renderAuthPopupCallbackResponse(options: {
     // A silent attempt reads and clears only its own state-named cookie; interactive cookies stay untouched.
     const silentSignIn = isSilentSignInState(state) ? parseSilentSignInAttempt(cookies[silentSignInCookieName(state)]) : null;
     const txCookieValue = silentSignIn ? silentSignIn.txCookieValue : (cookies[OIDC_TX_COOKIE_NAME] ?? null);
-    const authAttribution = silentSignIn
-      ? silentSignIn.attribution
-      : parseAuthAttributionCookie(cookies[AUTH_ATTR_COOKIE_NAME]);
+    // Only the top-level attempt returns to a business page. Frame misses still use the frame sentinel.
+    const handoff = state.startsWith(HANDOFF_SILENT_PREFIX);
+    const miss = (target?: string) => handoff ? target ?? '/' : silentSignInMissLocation(target ?? SILENT_SIGNIN_COMPLETE_PATH);
+    const attempt = new OidcAttempt(Boolean(silentSignIn));
+    const restartSecret = cookies[OIDC_RESTART_COOKIE];
+    const restartDestination = !silentSignIn && state && restartSecret && (code || oauthError)
+      ? await deps.oidc.takeRestartDestination(state, restartSecret, iss).catch(() => undefined)
+      : undefined;
     const clearAttemptCookies = (headers: Headers) => {
       if (silentSignIn) {
         headers.append('Set-Cookie', clearCookie(silentSignInCookieName(state), secureCookie, '/auth'));
         return;
       }
+      if (restartSecret) headers.append('Set-Cookie', clearCookie(OIDC_RESTART_COOKIE, secureCookie, '/auth'));
       headers.append('Set-Cookie', clearCookie(OIDC_TX_COOKIE_NAME, secureCookie, '/auth'));
       headers.append('Set-Cookie', clearCookie(AUTH_ATTR_COOKIE_NAME, secureCookie, '/auth'));
     };
-    const canonicalAppOrigin = new URL(deps.config.APP_PUBLIC_ORIGIN).origin;
-    let verifiedPopupMeta: { popup: boolean; popupAttemptId?: string; returnTo: string } | null = null;
+    const canonicalAppOrigin = requestAppOrigin(deps.config, c.req.raw);
+    const clearSwitch = accountSwitchScript(state, { phase: 'clear' });
+    // Script hand-offs navigate the browser directly, so they carry the public page path.
+    const publicPage = publicPageFor(deps.config, c.req.raw);
+    let verifiedPopupMeta: VerifiedOidcTransaction | null = null;
+    const callback = {
+      state, txCookieValue, iss, attempt,
+      expectedCallbackUrl: handoff || mergedSiteOrigins(deps.config.APP_MERGED_SITE_ORIGIN).length > 1
+        ? mergedSiteCallbackUrl(deps.config, c.req.raw) ?? null : undefined,
+      onTransactionVerified: (meta: VerifiedOidcTransaction) => { verifiedPopupMeta = meta; },
+    };
 
     try {
       if (oauthError) {
         const { returnTo, verified, popup, popupAttemptId } = await deps.oidc.resolveCancelledCallback({
-          state,
-          txCookieValue,
-          iss,
-          error: oauthError,
-          onTransactionVerified: (meta) => {
-            verifiedPopupMeta = meta;
-          },
+          ...callback, error: oauthError,
         });
+        if (!verified) attempt.failed();
         if (silentSignIn) {
           // No usable OpenDesign session (or the IdP needs interaction): return quietly so Studio shows its normal
           // signed-out state. AMR owns `signin_finished` reporting.
           const headers = new Headers();
           clearAttemptCookies(headers);
-          headers.set('Location', silentSignInMissLocation(verified ? returnTo : silentSignIn.returnTo));
+          if (verified && handoff) markHandoffDenial(headers, state, oauthError, secureCookie);
+          headers.set('Location', miss(verified ? returnTo : undefined));
           return new Response(null, { status: 302, headers });
         }
         const headers = new Headers();
         if (verified) {
-          headers.append('Set-Cookie', clearCookie(OIDC_TX_COOKIE_NAME, secureCookie, '/auth'));
-          headers.append('Set-Cookie', clearCookie(AUTH_ATTR_COOKIE_NAME, secureCookie, '/auth'));
+          clearAttemptCookies(headers);
         }
         if (verified && popup) {
           return renderAuthPopupCallbackResponse({
             status: 'cancelled',
+            switchScript: clearSwitch,
             attemptId: popupAttemptId,
             targetOrigin: canonicalAppOrigin,
             returnTo,
             headers,
           });
         }
-        const redirectTarget = new URL(assertSafeReturnTo(returnTo), 'http://local.invalid');
-        redirectTarget.searchParams.set('auth_cancelled', '1');
-        const location = `${redirectTarget.pathname}${redirectTarget.search}${redirectTarget.hash}`;
+        const location = flaggedReturnLocation(returnTo, 'auth_cancelled', '1');
+        if (clearSwitch) return redirectWithAccountSwitch(headers, publicPage(location), clearSwitch);
         headers.set('Location', location);
         return new Response(null, { status: 302, headers });
       }
 
-      const { membership, returnTo, popup, popupAttemptId, oneTapVerified, idToken, motionSessionProof, amrPilotIdentity } = await deps.oidc.completeCallback(deps.store, {
-        code,
-        state,
-        txCookieValue,
-        iss,
-        error: oauthError,
-        amrIdentity: deps.amrIdentity,
-        amrPilotAuth,
-        onTransactionVerified: (meta) => {
-          verifiedPopupMeta = meta;
-        },
+      const { membership, returnTo, popup, popupAttemptId, sameAccount, oneTapVerified, idToken, motionSessionProof, amrPilotIdentity } = await deps.oidc.completeCallback(deps.store, {
+        ...callback, code, amrIdentity: deps.amrIdentity, amrPilotAuth,
       });
 
+      attempt.reason = 'session_write_failed';
       const headers = new Headers();
       clearAttemptCookies(headers);
       let silentToken: string | undefined;
@@ -1171,12 +965,19 @@ function renderAuthPopupCallbackResponse(options: {
           authMode: deps.config.AUTH_MODE, cache: deps.cache,
         });
         if (active) {
-          headers.set('Location', active.auth.userId === membership.user.id ? returnTo : silentSignInMissLocation(returnTo));
+          if (active.auth.userId !== membership.user.id) attempt.failed('binding_failed');
+          // Keep the same user's session; only adopt the fresh proof so billing can verify it.
+          if (active.auth.userId === membership.user.id && motionSessionProof) {
+            // fail-open: a cache failure must not change where this silent attempt lands.
+            await saveSessionProof(active.tokenHash, motionSessionProof, SESSION_PROOF_TTL_SEC).catch(() => {});
+          }
+          headers.set('Location', active.auth.userId === membership.user.id ? returnTo : miss(returnTo));
           return new Response(null, { status: 302, headers });
         }
         const grant = await deps.oidc.readSilentSession(txCookieValue!);
         if (!grant || grant.binding !== silentSessionBinding(cookies) || cookies[OIDC_TX_COOKIE_NAME]) {
-          headers.set('Location', silentSignInMissLocation(returnTo));
+          attempt.failed('binding_failed');
+          headers.set('Location', miss(returnTo));
           return new Response(null, { status: 302, headers });
         }
         silentToken = grant.token;
@@ -1206,8 +1007,9 @@ function renderAuthPopupCallbackResponse(options: {
       }
 
       if (silentSignIn && !await deps.oidc.readSilentSession(txCookieValue!)) {
+        attempt.failed('binding_failed');
         await discardSilentSession(session.token);
-        headers.set('Location', silentSignInMissLocation(returnTo));
+        headers.set('Location', miss(returnTo));
         return new Response(null, { status: 302, headers });
       }
       if (!silentSignIn) {
@@ -1247,28 +1049,32 @@ function renderAuthPopupCallbackResponse(options: {
           }),
         );
       }
+      if (!desktopTarget) headers.append('Set-Cookie', attempt.probeCookie(deps.config));
+      const switchScript = sameAccount ? clearSwitch : accountSwitchScript(state, { phase: 'callback' });
       if (popup && !desktopTarget) {
         return renderAuthPopupCallbackResponse({
           status: 'success',
+          switchScript,
           attemptId: popupAttemptId,
           targetOrigin: canonicalAppOrigin,
           returnTo,
           headers,
         });
       }
+      if (switchScript) {
+        return redirectWithAccountSwitch(headers, publicPage(assertSafeReturnTo(returnTo)), switchScript);
+      }
       headers.set('Location', returnTo);
       return new Response(null, { status: 302, headers });
     } catch (error) {
-      const verifiedPopup = verifiedPopupMeta as { popup: boolean; popupAttemptId?: string; returnTo: string } | null;
+      attempt.failed();
+      const verifiedPopup = verifiedPopupMeta as VerifiedOidcTransaction | null;
       if (verifiedPopup?.popup) {
         const clearHeaders = new Headers();
-        clearHeaders.append('Set-Cookie', clearCookie(OIDC_TX_COOKIE_NAME, secureCookie, '/auth'));
-        clearHeaders.append('Set-Cookie', clearCookie(AUTH_ATTR_COOKIE_NAME, secureCookie, '/auth'));
-        if (!isCloudError(error)) {
-          oauthLog.error('Unhandled error during verified popup OIDC callback', { error });
-        }
+        clearAttemptCookies(clearHeaders);
         return renderAuthPopupCallbackResponse({
           status: 'error',
+          switchScript: clearSwitch,
           attemptId: verifiedPopup.popupAttemptId,
           targetOrigin: canonicalAppOrigin,
           returnTo: verifiedPopup.returnTo,
@@ -1280,7 +1086,8 @@ function renderAuthPopupCallbackResponse(options: {
         // A silent attempt must never strand the user on an error page; interactive sign-in still reports errors.
         const headers = new Headers();
         clearAttemptCookies(headers);
-        headers.set('Location', silentSignInMissLocation(silentSignIn.returnTo));
+        // A verified transaction can still fail during exchange or session persistence. Allow a retry.
+        headers.set('Location', miss(verifiedPopup?.returnTo));
         return new Response(null, { status: 302, headers });
       }
       if (prefersHtmlResponse(c.req.header('accept'))) {
@@ -1288,9 +1095,9 @@ function renderAuthPopupCallbackResponse(options: {
         const headers = new Headers();
         if (verifiedPopup) {
           // Only clear OIDC cookies when the transaction cookie was verified (avoid unauthenticated Login DoS).
-          headers.append('Set-Cookie', clearCookie(OIDC_TX_COOKIE_NAME, secureCookie, '/auth'));
-          headers.append('Set-Cookie', clearCookie(AUTH_ATTR_COOKIE_NAME, secureCookie, '/auth'));
+          clearAttemptCookies(headers);
         } else {
+          if (restartDestination) headers.append('Set-Cookie', clearCookie(OIDC_RESTART_COOKIE, secureCookie, '/auth'));
           // Unverified means the sign-in state is missing, already used or replaced by a newer attempt. A browser that
           // already holds a session (for example a repeated callback after sign-in succeeded) simply continues.
           const existing = readBrowserSessionToken(cookies);
@@ -1298,29 +1105,36 @@ function renderAuthPopupCallbackResponse(options: {
             authMode: deps.config.AUTH_MODE, cache: deps.cache,
           }).catch(() => null);
           if (active) {
+            if (clearSwitch) return redirectWithAccountSwitch(headers, publicPage('/'), clearSwitch);
             headers.set('Location', '/');
             return new Response(null, { status: 302, headers });
           }
         }
-        if (!isCloudError(error)) {
-          oauthLog.error('Unhandled error during interactive OIDC callback', { error });
-        }
         const status = isCloudError(error) ? error.status : 500;
         return htmlNoticeResponse(
           status,
-          renderSignInFailedHtml({ status, verified: Boolean(verifiedPopup), returnTo: verifiedPopup?.returnTo }),
+          renderSignInFailedHtml({
+            status, verified: verifiedPopup,
+            restartDestination: code && !oauthError && attempt.reason === 'transaction_missing_or_expired'
+              ? restartDestination : undefined,
+            trackingSuppressed: c.req.header('dnt') === '1' || c.req.header('sec-gpc') === '1',
+          }),
           headers,
+          clearSwitch,
         );
       }
       if (isCloudError(error)) {
         // Only clear OIDC cookies when the transaction cookie was verified (avoid unauthenticated Login DoS).
         if (verifiedPopup) {
+          if (restartSecret) c.header('Set-Cookie', clearCookie(OIDC_RESTART_COOKIE, secureCookie, '/auth'), { append: true });
           c.header('Set-Cookie', clearCookie(OIDC_TX_COOKIE_NAME, secureCookie, '/auth'), { append: true });
           c.header('Set-Cookie', clearCookie(AUTH_ATTR_COOKIE_NAME, secureCookie, '/auth'), { append: true });
         }
         return c.json(error.toJSON(), error.status as 400 | 401 | 403 | 500 | 502 | 503);
       }
       throw error;
+    } finally {
+      if (handoff && verifiedPopupMeta && txCookieValue) await releaseHandoffGroup(deps.cache, txCookieValue);
     }
   });
 
@@ -1338,16 +1152,25 @@ function renderAuthPopupCallbackResponse(options: {
       }
     }
 
+    // A delayed console logout must not clear a different account's session or sign-in attempts.
+    const expected = c.req.header('x-expected-app-user-id');
+    const resolveSession = (token: string) => resolveBrowserSession(deps.store, token, {
+      authMode: deps.config.AUTH_MODE, cache: deps.cache,
+    });
+    const checked = expected !== undefined && rawSession ? await resolveSession(rawSession) : null;
+    if (expected !== undefined && !checked) return c.json({ ok: true, status: 'no_session' });
+    if (expected !== undefined && (!checked?.auth.appUserId || encodeURIComponent(checked.auth.appUserId) !== expected)) {
+      return c.json({ ok: false, code: 'ACCOUNT_MISMATCH' }, 409);
+    }
+
     await revokeEmbeddedAttempt(deps.cache, cookies);
     await cancelPendingSilentSignIns(cookies);
     let cachedIdToken: string | null = null;
     if (rawSession) {
       const tokenHash = sha256Hex(rawSession);
-      const resolved = await resolveBrowserSession(deps.store, rawSession, {
-        authMode: deps.config.AUTH_MODE,
-        cache: deps.cache,
-      }).catch(() => null);
+      const resolved = checked ?? await resolveSession(rawSession).catch(() => null);
       await deleteSessionProof(tokenHash);
+      await revokeAmrSessionSyncQuota(deps.cache, tokenHash);
       await revokeBrowserSession(deps.store, { rawToken: rawSession }, deps.cache);
       if (deps.onBrowserLogout) {
         await deps.onBrowserLogout(tokenHash).catch(() => {
@@ -1372,7 +1195,11 @@ function renderAuthPopupCallbackResponse(options: {
       'cache-control': 'no-store',
     });
     headers.append('Set-Cookie', clearCookie(SESSION_COOKIE_NAME, secureCookie, '/'));
-    if (deps.config.AUTH_MODE === 'oidc') rotateSignInIntent(headers, cookies);
+    if (deps.config.AUTH_MODE === 'oidc') {
+      rotateSignInIntent(headers, cookies);
+      if (cookies[OIDC_RESTART_COOKIE]) headers.append('Set-Cookie', clearCookie(OIDC_RESTART_COOKIE, secureCookie, '/auth'));
+      if (cookies[OIDC_PROBE_COOKIE]) headers.append('Set-Cookie', clearCookie(OIDC_PROBE_COOKIE, secureCookie));
+    }
     headers.append('Set-Cookie', clearCookie(ONETAP_CTX_COOKIE_NAME, secureCookie, '/auth/one-tap'));
     headers.append('Set-Cookie', clearCookie(ONETAP_CTX_COOKIE_NAME, secureCookie, '/auth'));
     for (const [cookieName, cookieValue] of oneTapCookieEntries) {
@@ -1399,14 +1226,25 @@ function renderAuthPopupCallbackResponse(options: {
     if (deps.config.AUTH_MODE === 'dev') {
       return c.json({ authenticated: true, authMode: deps.config.AUTH_MODE }, 200);
     }
-    const rawSession = readBrowserSessionToken(parseCookies(c.req.header('cookie')));
+    const cookies = parseCookies(c.req.header('cookie'));
+    const rawSession = readBrowserSessionToken(cookies);
     const authenticated = rawSession
       ? await hasActiveBrowserSessionToken(deps.store, rawSession, {
           authMode: deps.config.AUTH_MODE,
           cache: deps.cache,
         })
       : false;
+    const clearProbe = finishOidcProbe(deps.config, cookies, authenticated);
+    if (clearProbe) c.header('Set-Cookie', clearProbe, { append: true });
     return c.json({ authenticated, authMode: deps.config.AUTH_MODE }, 200);
+  });
+
+  // Popups and silent frames ask the opener to refresh its existing account summary.
+  app.use('/motion-api/account/summary', async (c, next) => {
+    await next();
+    if (c.req.method !== 'GET' || c.req.header('authorization')) return;
+    const clearProbe = finishOidcProbe(deps.config, parseCookies(c.req.header('cookie')), c.res.ok);
+    if (clearProbe) c.header('Set-Cookie', clearProbe, { append: true });
   });
 
   app.get('/auth/me', authMiddleware, async (c) => {
@@ -1436,46 +1274,22 @@ function renderAuthPopupCallbackResponse(options: {
   if (deps.config.AUTH_MODE === 'oidc' && deps.amrIdentity?.isOneTapConfigured()) {
     const amrIdentity = deps.amrIdentity;
     const expectedOrigin = new URL(deps.config.APP_PUBLIC_ORIGIN).origin;
-    const explicitChallengeKey = (bindingHash: string) => `om:onetap:explicit:${bindingHash}`;
-
-    app.post('/auth/one-tap/cancel', async (c) => {
-      c.header('Cache-Control', 'no-store');
-      if (c.req.header('origin') !== expectedOrigin) return c.json({ code: 'ORIGIN_NOT_ALLOWED' }, 403);
-      const challengeId = sanitizeOptionalShortString(c.req.header('x-one-tap-challenge'), 256);
-      if (!challengeId || !deps.cache) return c.body(null, 204);
-      const cookieName = oneTapChallengeCookieName(challengeId);
-      const value = parseCookies(c.req.header('cookie'))[cookieName];
-      if (value && await deps.cache.get(explicitChallengeKey(sha256Hex(value)))) {
-        await revokeOneTapBinding(sha256Hex(value));
-        await deps.cache.del(explicitChallengeKey(sha256Hex(value)));
-        c.header('Set-Cookie', clearCookie(cookieName, secureCookie, '/auth'));
-      }
-      return c.body(null, 204);
+    mountOneTapSessionRoutes({
+      app, deps, amrIdentity, expectedOrigin, secureCookie, readSessionProof, deleteSessionProof,
+      revokeOneTapBinding, isOneTapBindingRevoked, hasUserLoggedOutSince,
+      sanitizeChallengeId: (raw) => sanitizeOptionalShortString(raw, 256),
     });
-
-    app.post('/auth/one-tap/finish', async (c) => {
-      c.header('Cache-Control', 'no-store');
-      if (c.req.header('origin') !== expectedOrigin) return c.json({ code: 'ORIGIN_NOT_ALLOWED' }, 403);
-      const challengeId = sanitizeOptionalShortString(c.req.header('x-one-tap-challenge'), 256);
-      const cookies = parseCookies(c.req.header('cookie'));
-      const token = readBrowserSessionToken(cookies);
-      if (!challengeId || !token || !deps.cache) return c.body(null, 204);
-      const cookieName = oneTapChallengeCookieName(challengeId);
-      const value = cookies[cookieName];
-      if (value) {
-        const hash = sha256Hex(value);
-        const binding = await deps.cache.get(oneTapSessionBindingCacheKey(sha256Hex(token)));
-        if (binding && JSON.parse(binding).bindingHash === hash && !await isOneTapBindingRevoked(hash)) {
-          await deps.cache.del(explicitChallengeKey(hash));
-          c.header('Set-Cookie', clearCookie(cookieName, secureCookie, '/auth'));
-        }
-      }
-      return c.body(null, 204);
-    });
+    const explicitChallengeKey = oneTapExplicitChallengeKey;
+    const oneTapRateLimit = createOneTapRateLimiter(
+      deps.authRateLimiter,
+      deps.config.TRUST_PROXY_HOPS,
+    );
 
     app.post('/auth/one-tap/challenge', async (c) => {
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
+      const challengeRateLimit = await oneTapRateLimit(c, 'challenge');
+      if (challengeRateLimit) return challengeRateLimit;
 
       if (!verifyCsrfOrigin(c.req.raw, deps.config.APP_PUBLIC_ORIGIN)) {
         return c.json(
@@ -1545,7 +1359,19 @@ function renderAuthPopupCallbackResponse(options: {
           browserBindingHash,
         });
 
-        if (explicit) await deps.cache!.set(explicitChallengeKey(browserBindingHash), '1', ONETAP_CTX_TTL_SEC);
+        if (explicit) {
+          await rememberExplicitOneTapChallenge(
+            deps.cache,
+            browserBindingHash,
+            ONETAP_CTX_TTL_SEC,
+          );
+        }
+        await rememberIssuedOneTapBinding(
+          deps.cache,
+          challenge.challengeId,
+          browserBindingHash,
+          ONETAP_CTX_TTL_SEC,
+        );
         const cookieName = oneTapChallengeCookieName(challenge.challengeId);
         const headers = new Headers({
           'content-type': 'application/json; charset=utf-8',
@@ -1584,6 +1410,8 @@ function renderAuthPopupCallbackResponse(options: {
 
     app.post('/auth/one-tap', async (c) => {
       c.header('Cache-Control', 'no-store');
+      const exchangeRateLimit = await oneTapRateLimit(c, 'exchange');
+      if (exchangeRateLimit) return exchangeRateLimit;
       c.header('Pragma', 'no-cache');
 
       if (!verifyCsrfOrigin(c.req.raw, deps.config.APP_PUBLIC_ORIGIN)) {
@@ -1635,19 +1463,24 @@ function renderAuthPopupCallbackResponse(options: {
       const matchedCookieName = perChallengeToken ? challengeCookieName : ONETAP_CTX_COOKIE_NAME;
       const matchedCookiePath = perChallengeToken ? '/auth' : '/auth/one-tap';
       if (!ctxToken || !ctxToken.trim()) {
-        c.header('Set-Cookie', clearCookie(challengeCookieName, secureCookie, '/auth'));
-        return c.json(
-          {
-            code: 'CHALLENGE_INVALID',
-            error: 'Missing One Tap browser challenge binding cookie',
-            message: 'Missing One Tap browser challenge binding cookie',
-          },
-          400,
-        );
+        return missingOneTapBindingResponse(c, challengeCookieName, secureCookie);
       }
 
       const exchangeStartedEpoch = nextBarrierEpoch();
       const browserBindingHash = sha256Hex(ctxToken);
+      const issuedBinding = await verifyIssuedOneTapBinding(
+        deps.cache,
+        challengeId,
+        browserBindingHash,
+      );
+      if (!issuedBinding) {
+        return invalidIssuedOneTapBindingResponse(
+          c,
+          matchedCookieName,
+          secureCookie,
+          matchedCookiePath,
+        );
+      }
       const explicit = Boolean(await deps.cache?.get(explicitChallengeKey(browserBindingHash)));
       if (embeddedAuthConfigured(deps.config) && cookies[EMBEDDED_AUTH_COOKIE] && !explicit) {
         c.header('Set-Cookie', clearCookie(matchedCookieName, secureCookie, matchedCookiePath));
@@ -1882,6 +1715,7 @@ function renderAuthPopupCallbackResponse(options: {
               409,
             );
           }
+          if (!explicit) await grantAmrSessionSyncQuota(deps.config, deps.cache, session.tokenHash);
         }
 
         const headers = new Headers({
@@ -1965,25 +1799,43 @@ function renderAuthPopupCallbackResponse(options: {
 
       const prefersHtml = prefersHtmlResponse(c.req.header('accept'));
       const attributionParams = extractUpgradeAttributionParams(c.req.url);
-      const targetPath = resolveSafeUpgradeTargetPath(c.req.query('targetPath'), attributionParams);
+      // The deployment flag, not the client hint, selects the workspace-bound billing flow,
+      // so a Studio tab loaded before the rollout cannot fall back to unbound public pricing.
+      const billingReturnEnabled = deps.config.OPENDESIGN_BILLING_RETURN_ENABLED && deps.config.APP_PRODUCT === 'opengame';
+      const returnPage = billingReturnEnabled ? c.req.query('studioReturnPage') : undefined;
+      const targetPath = resolveSafeUpgradeTargetPath(c.req.query('targetPath'), attributionParams, billingReturnEnabled);
       const parsedReqUrl = new URL(c.req.url);
       const expectedAppUserIdParam = c.req.query('expectedAppUserId')?.trim() || null;
       const expectedSessionParam = c.req.query('expectedSession')?.trim() || null;
-      const expectedWorkspaceParam = c.req.query('expectedExternalWorkspaceId')?.trim() || null;
+      const expectedWorkspaceParam =
+        c.req.query('expectedExternalWorkspaceId')?.trim() ||
+        c.req.query('expectedWorkspaceId')?.trim() ||
+        null;
+      const rechargeTarget = isRechargeTargetPath(targetPath);
       const requireAuth =
+        rechargeTarget ||
         c.req.query('requireAuth') === '1' ||
         Boolean(expectedAppUserIdParam) ||
         Boolean(expectedSessionParam) ||
         Boolean(expectedWorkspaceParam);
-      const consoleTarget = !isPublicPricingTargetPath(targetPath);
+      // The cookie-free branch below still sends genuine guests to public pricing.
+      // A session in another tab may have appeared since Studio rendered this link.
+      const ticketTarget = new URL(targetPath, 'https://example.invalid');
+      const publicPricing = isPublicPricingTargetPath(targetPath);
+      const campaign = billingReturnEnabled && publicPricing;
+      if (campaign) {
+        ticketTarget.pathname = '/dashboard';
+        ticketTarget.searchParams.set('billing', 'plan');
+      }
+      const consoleTarget = campaign || !publicPricing;
       let externalWorkspaceId: string | null = null;
 
       const cookies = parseCookies(c.req.header('cookie'));
       const rawSession = readBrowserSessionToken(cookies);
       const isUnavailableView = c.req.query('unavailable') === '1';
-      const isReauthReturn = c.req.query('reauth') === '1';
+      const reproofStage = readReproofStage(parsedReqUrl);
       const requestsFreshSignIn = c.req.query('prompt') === 'login';
-      const cancelledFreshSignIn = requestsFreshSignIn && c.req.query('auth_cancelled') === '1';
+      const cancelledSignIn = (requestsFreshSignIn || reproofStage === 'login' || requireAuth) && c.req.query('auth_cancelled') === '1';
       const signUpgradeSessionBinding = (sessionToken: string): string =>
         createHmac('sha256', trackingAttestationSecret)
           .update(`upgrade-retry:${sha256Hex(sessionToken)}`)
@@ -2005,7 +1857,7 @@ function renderAuthPopupCallbackResponse(options: {
           retryUrl.searchParams.set('expectedAppUserId', effectiveExpected);
         }
         const workspaceExpectation = expectedWorkspaceParam || externalWorkspaceId;
-        if (consoleTarget && workspaceExpectation) {
+        if (workspaceExpectation) {
           retryUrl.searchParams.set('expectedExternalWorkspaceId', workspaceExpectation);
         }
         if (options?.unavailable) {
@@ -2015,22 +1867,13 @@ function renderAuthPopupCallbackResponse(options: {
         }
         return `${retryUrl.pathname}${retryUrl.search}`;
       };
-      const buildReauthReturnToPath = (options?: { markReauth?: boolean }): string => {
+      const buildReauthReturnToPath = (): string => {
         const reauthUrl = new URL(parsedReqUrl.toString());
         reauthUrl.searchParams.set('requireAuth', '1');
-        reauthUrl.searchParams.delete('expectedSession');
-        reauthUrl.searchParams.delete('expectedAppUserId');
-        reauthUrl.searchParams.delete('unavailable');
-        reauthUrl.searchParams.delete('expectedExternalWorkspaceId');
-        if (requestsFreshSignIn) reauthUrl.searchParams.delete('auth_cancelled');
-        if (options?.markReauth) {
-          reauthUrl.searchParams.set('reauth', '1');
-        } else {
-          reauthUrl.searchParams.delete('reauth');
-        }
+        for (const key of ['expectedSession', 'expectedAppUserId', 'unavailable', 'expectedExternalWorkspaceId', 'expectedWorkspaceId', 'auth_cancelled', ...REPROOF_QUERY_KEYS]) reauthUrl.searchParams.delete(key);
         return `${reauthUrl.pathname}${reauthUrl.search}`;
       };
-      const buildLoginHref = (options?: { promptLogin?: boolean; switchAccount?: boolean; markReauth?: boolean }): string => {
+      const buildLoginHref = (options?: { promptLogin?: boolean; switchAccount?: boolean; returnTo?: string }): string => {
         const params = new URLSearchParams();
         if (options?.switchAccount) {
           params.set('switch', '1');
@@ -2041,19 +1884,17 @@ function renderAuthPopupCallbackResponse(options: {
         // original selection. Do not automatically resume a financial intent
         // after that transition (including explicit account switches).
         const reopenSubscription = consoleTarget && (options?.switchAccount || expectedWorkspaceParam || externalWorkspaceId);
-        params.set('returnTo', reopenSubscription
-          ? '/settings/subscription'
-          : buildReauthReturnToPath({ markReauth: options?.markReauth }));
+        params.set('returnTo', options?.returnTo ?? (reopenSubscription ? '/settings/subscription' : buildReauthReturnToPath()));
+        appendLoginEntry(params, c.req.query('hook_id'), c.req.query('entry_id'));
         return `/auth/login?${params.toString()}`;
       };
-      const authRequiredResponse = (code: 'UNAUTHORIZED' | 'REAUTH_REQUIRED', errorMessage: string, options?: { promptLogin?: boolean; markReauth?: boolean }) => {
-        const loginHref = buildLoginHref({
+      const authRequiredResponse = (code: 'UNAUTHORIZED' | 'REAUTH_REQUIRED', errorMessage: string, options?: { promptLogin?: boolean; loginHref?: string; terminal?: boolean }) => {
+        const loginHref = options?.loginHref ?? buildLoginHref({
           promptLogin: options?.promptLogin || requestsFreshSignIn,
-          markReauth: options?.markReauth,
         });
         if (prefersHtml) {
-          const mustReopenSubscription = consoleTarget && Boolean(expectedWorkspaceParam || externalWorkspaceId);
-          if (deps.oidc && !mustReopenSubscription && !cancelledFreshSignIn && !(options?.markReauth && isReauthReturn)) {
+          const mustReopenSubscription = !options?.loginHref && consoleTarget && Boolean(expectedWorkspaceParam || externalWorkspaceId);
+          if (deps.oidc && !mustReopenSubscription && !cancelledSignIn && !options?.terminal) {
             return c.redirect(loginHref, 302);
           }
           return htmlNoticeResponse(
@@ -2079,6 +1920,15 @@ function renderAuthPopupCallbackResponse(options: {
           },
           401,
         );
+      };
+      // Signed-in recovery: prompt=none first, then one hosted sign-in, then the notice (never a loop).
+      const reproofResponse = (userId: string, errorMessage: string) => {
+        const resume = (stage: 'silent' | 'login') => buildReproofReturnToPath(parsedReqUrl, trackingAttestationSecret, stage, userId, externalWorkspaceId);
+        if (prefersHtml && deps.oidc && reproofStage === null) {
+          return c.redirect(`/auth/login?${new URLSearchParams({ prompt: 'none', returnTo: resume('silent') }).toString()}`, 302);
+        }
+        const loginHref = buildLoginHref({ promptLogin: true, returnTo: resume('login') });
+        return authRequiredResponse('REAUTH_REQUIRED', errorMessage, { loginHref, terminal: reproofStage === 'login' });
       };
       const forbiddenResponse = (errorMessage: string) => {
         if (prefersHtml) {
@@ -2126,10 +1976,15 @@ function renderAuthPopupCallbackResponse(options: {
         return htmlNoticeResponse(503, renderUpgradeHandoffUnavailableHtml(boundRetryPath));
       };
 
-      if (cancelledFreshSignIn) {
+      if (cancelledSignIn) {
+        const retryUrl = new URL(parsedReqUrl.toString());
+        retryUrl.searchParams.delete('auth_cancelled');
         return authRequiredResponse(
           'UNAUTHORIZED',
           'Sign-in was cancelled. Please sign in again before upgrading.',
+          reproofStage === 'login'
+            ? { loginHref: buildLoginHref({ promptLogin: true, returnTo: `${retryUrl.pathname}${retryUrl.search}` }) }
+            : undefined,
         );
       }
       if (!rawSession) {
@@ -2172,12 +2027,18 @@ function renderAuthPopupCallbackResponse(options: {
 
       let authUserId: string | null = null;
       let appUserId: string | null = null;
+      let localUserId: string | null = null;
+      let sessionExternalWorkspaceId: string | null = null;
 
       try {
-        const resolved = await resolveBrowserSession(deps.store, rawSession, {
+        let resolved = await resolveBrowserSession(deps.store, rawSession, {
           authMode: deps.config.AUTH_MODE,
           cache: deps.cache,
         });
+        if (resolved && await restoreReproofWorkspace({ store: deps.store, cache: deps.cache, requestUrl: parsedReqUrl,
+          secret: trackingAttestationSecret, rawSession, resolved, expectedWorkspace: expectedWorkspaceParam })) {
+          resolved = await resolveBrowserSession(deps.store, rawSession, { authMode: deps.config.AUTH_MODE, cache: deps.cache });
+        }
         if (!resolved) {
           // A presented om_session cookie that is expired or revoked MUST fail closed
           // instead of falling through to unbound guest Pricing where a different AMR
@@ -2187,7 +2048,9 @@ function renderAuthPopupCallbackResponse(options: {
             'Your session has expired. Please sign in again before upgrading.',
           );
         }
-        externalWorkspaceId = resolved.auth.externalWorkspaceId ?? null;
+        localUserId = resolved.auth.userId;
+        sessionExternalWorkspaceId = resolved.auth.externalWorkspaceId ?? null;
+        externalWorkspaceId = sessionExternalWorkspaceId;
         const enriched = await amrIdentity.verifyAndEnrichAuthContext(deps.store, resolved.auth);
         authUserId = enriched.authUserId ?? null;
         appUserId = enriched.appUserId ?? null;
@@ -2212,7 +2075,11 @@ function renderAuthPopupCallbackResponse(options: {
         return unavailableResponse(appUserId);
       }
 
-      if (consoleTarget && expectedWorkspaceParam && externalWorkspaceId !== expectedWorkspaceParam) {
+      // Pricing checkouts bill a workspace too, so console and pricing targets share the stale-workspace guard.
+      if (
+        (expectedWorkspaceParam && externalWorkspaceId !== expectedWorkspaceParam) ||
+        (sessionExternalWorkspaceId && externalWorkspaceId !== sessionExternalWorkspaceId)
+      ) {
         const message = 'Your active workspace changed before opening billing. Please reopen subscription management from the intended workspace.';
         return prefersHtml
           ? htmlNoticeResponse(409, renderUpgradeHandoffNoticeHtml({
@@ -2225,11 +2092,7 @@ function renderAuthPopupCallbackResponse(options: {
           : c.json({ code: 'WORKSPACE_MISMATCH', error: message }, 409);
       }
       if (!authUserId || !appUserId) {
-        return authRequiredResponse(
-          'REAUTH_REQUIRED',
-          'Your current session needs a fresh sign-in before opening billing so we can verify your OpenDesign account.',
-          { promptLogin: true, markReauth: true },
-        );
+        return reproofResponse(localUserId!, 'Your current session needs a fresh sign-in before opening billing so we can verify your OpenDesign account.');
       }
 
       let sessionProof: string | null = null;
@@ -2240,32 +2103,33 @@ function renderAuthPopupCallbackResponse(options: {
       }
 
       if (!sessionProof) {
-        // Terminal for this session: legacy sessions created before this rollout or OIDC logins
-        // without motion_session_proof cannot recover by retrying the same session cookie.
-        return authRequiredResponse(
-          'REAUTH_REQUIRED',
-          'Your current session needs a fresh sign-in before opening billing so we can verify your OpenDesign account.',
-          { promptLogin: true, markReauth: true },
-        );
+        // Retrying this cookie cannot help (embedded sign-in, older OIDC login, expired One Tap proof).
+        return reproofResponse(localUserId!, 'Your current session needs a fresh sign-in before opening billing so we can verify your OpenDesign account.');
       }
 
       if (consoleTarget && !externalWorkspaceId) {
         return unavailableResponse(appUserId);
       }
 
-      // AMR Dashboard selects workspaces by its own ID, not our local UUID.
-      // Only the verified session may supply that ID; client query parameters
-      // are an expectation for detecting a changed workspace, never authority.
-      const ticketTarget = new URL(targetPath, 'https://example.invalid');
-      if (consoleTarget && externalWorkspaceId) {
+      // AMR Dashboard and the Pricing page select workspaces by AMR's own ID, not
+      // our local UUID; without it Pricing checks out against the AMR session's
+      // current workspace. Only the verified session may supply that ID; client
+      // query parameters are an expectation for detecting a changed workspace,
+      // never authority. Signed-out guests never reach this branch.
+      if (externalWorkspaceId) {
         ticketTarget.searchParams.set('workspaceId', externalWorkspaceId);
       }
+      if (publicPricing && !campaign) normalizePricingTicket(ticketTarget);
+      const billingReturnTo = externalWorkspaceId && ['/dashboard', '/wallet', '/subscription'].includes(ticketTarget.pathname)
+        ? publicBillingReturn(deps.config, c.req.raw, returnPage)
+        : undefined;
       try {
         const ticket = await amrIdentity.createOneTapHandoffTicket({
           authUserId,
           appUserId,
           sessionProof,
           targetPath: ticketTarget.pathname + ticketTarget.search,
+          ...(billingReturnTo ? { billingReturnTo } : {}),
         });
         if (isSafeOpenDesignHandoffUrl(ticket.handoffUrl, deps.config)) {
           return c.redirect(ticket.handoffUrl, 302);
@@ -2275,14 +2139,24 @@ function renderAuthPopupCallbackResponse(options: {
           if (isTerminalSessionProofRejection(error)) {
             // Retrying with this session's proof can never succeed; drop it and ask for a fresh sign-in.
             await deleteSessionProof(sha256Hex(rawSession)).catch(() => {});
-            return authRequiredResponse(
-              'REAUTH_REQUIRED',
-              'Your OpenDesign sign-in verification has expired. Please sign in again before opening billing.',
-              { promptLogin: true, markReauth: true },
-            );
+            return reproofResponse(localUserId!, 'Your OpenDesign sign-in verification has expired. Please sign in again before opening billing.');
           }
           if (error.code === 'ACCOUNT_BANNED' || error.code === 'ACCOUNT_FROZEN') {
             return forbiddenResponse('Your OpenDesign account is no longer active, so billing cannot be opened.');
+          }
+          if (billingReturnTo && error.code === 'CHALLENGE_INVALID' && (error.status === 400 || error.status === 403)) {
+            const denied = error.status === 403;
+            // A 400 here means AMR rejected the return address or billing target, which a retry cannot fix.
+            if (!denied) oauthLog.warn('AMR rejected the OpenGame billing return handoff', { status: error.status, code: error.code });
+            const message = denied
+              ? 'You no longer have access to this workspace. Select another workspace in Studio.'
+              : 'Subscription management cannot be opened from Studio right now. Contact support if this continues.';
+            return prefersHtml
+              ? htmlNoticeResponse(error.status, renderUpgradeHandoffNoticeHtml({
+                  title: 'Subscription unavailable', heading: 'Subscription unavailable', message,
+                  primaryHref: '/settings/subscription', primaryLabel: 'Back to Studio',
+                }))
+              : c.json({ code: denied ? 'WORKSPACE_FORBIDDEN' : 'INVALID_BILLING_LINK', error: message }, error.status);
           }
         }
         // Transient failures (network, timeouts, 5xx, unknown errors) keep the session-bound retry page and
@@ -2314,10 +2188,12 @@ function renderAuthPopupCallbackResponse(options: {
       const attributionParams = extractUpgradeAttributionParams(c.req.url);
       const targetPath = resolveSafeUpgradeTargetPath(c.req.query('targetPath'), attributionParams);
       const requiresBinding =
+        isRechargeTargetPath(targetPath) ||
         c.req.query('requireAuth') === '1' ||
         Boolean(c.req.query('expectedAppUserId')?.trim()) ||
         Boolean(c.req.query('expectedSession')?.trim()) ||
         Boolean(c.req.query('expectedExternalWorkspaceId')?.trim()) ||
+        Boolean(c.req.query('expectedWorkspaceId')?.trim()) ||
         Boolean(readBrowserSessionToken(parseCookies(c.req.header('cookie'))));
       if (deps.config.AUTH_MODE === 'oidc' && (requiresBinding || !isPublicPricingTargetPath(targetPath))) {
         const message = 'Subscription management is unavailable because this environment cannot verify your billing account and workspace.';
@@ -2345,7 +2221,9 @@ function renderAuthPopupCallbackResponse(options: {
     });
   }
 
-  mountDesktopHandoffRoutes(app, deps, { oidcProvenanceStore: desktopOidcProvenanceStore });
+  mountDesktopHandoffRoutes(app, deps, {
+    oidcProvenanceStore: desktopOidcProvenanceStore, saveSessionProof: (hash, proof) => saveSessionProof(hash, proof, SESSION_PROOF_TTL_SEC),
+  });
 
   // -------------------------------------------------------------------------
   // OAuth 2.1 Proxy Endpoints (DCR, PKCE Authorize, Token, Revoke)
@@ -2381,10 +2259,10 @@ function renderAuthPopupCallbackResponse(options: {
     if (oauthCfg.mode !== 'proxy') {
       return c.json({ error: 'unsupported_operation', error_description: 'DCR is delegated to external IdP' }, 404);
     }
-    const clientIp =
-      (deps.config.TRUST_PROXY_HOPS > 0 ? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() : undefined) ||
-      c.req.header('x-real-ip')?.trim() ||
-      'local';
+    const clientIp = resolveTrustedClientIp(c.req.raw.headers, {
+      trustProxyHops: deps.config.TRUST_PROXY_HOPS,
+      fallback: 'local',
+    });
     if (!(await checkDcrRateLimit(clientIp))) {
       c.header('Retry-After', '60');
       return c.json(
@@ -2498,21 +2376,21 @@ function renderAuthPopupCallbackResponse(options: {
     }
 
     const currentPath = new URL(c.req.url).pathname + new URL(c.req.url).search;
+    const consentLogin = (switchAccount = false) => {
+      const params = new URLSearchParams({ returnTo: currentPath });
+      if (switchAccount) params.set('switch', '1');
+      appendLoginEntry(params, 'mcp_oauth');
+      return `/auth/login?${params}`;
+    };
     if (!userId || !workspaceId) {
-      return c.redirect(`/auth/login?returnTo=${encodeURIComponent(currentPath)}`, 302);
+      return c.redirect(consentLogin(), 302);
     }
 
     const userWorkspaces = await deps.store.listUserWorkspaces(userId);
 
-    // Bind consent submission to a single-use CSRF token stored in cache.
+    // Bind consent submission to a single-use CSRF token + exact authorize parameters stored in cache.
     const consentToken = randomBase64Url(24);
-    if (deps.cache) {
-      await deps.cache.set(
-        `om:oauth:consent:${sha256Hex(consentToken)}`,
-        JSON.stringify({ userId, workspaceId, clientId: validated.client.clientId }),
-        OAUTH_CONSENT_TTL_SEC,
-      );
-    }
+    if (deps.cache) await storeOAuthConsentToken(deps.cache, consentToken, userId, workspaceId, validated, OAUTH_CONSENT_TTL_SEC);
 
     const html = renderOAuthConsentHtml({
       productName: deps.config.APP_PRODUCT === 'opengame' ? 'OpenGame' : 'OpenMotion',
@@ -2525,7 +2403,7 @@ function renderAuthPopupCallbackResponse(options: {
       userEmail,
       userDisplayName,
       userAvatarUrl,
-      switchAccountUrl: `/auth/login?switch=1&returnTo=${encodeURIComponent(currentPath)}`,
+      switchAccountUrl: consentLogin(true),
       scopes: validated.scopes,
       formAction: '/oauth/authorize',
       hiddenFields: {
@@ -2540,6 +2418,7 @@ function renderAuthPopupCallbackResponse(options: {
         ...(validated.resource ? { resource: validated.resource } : {}),
       },
     });
+    applyOAuthConsentSecurityHeaders(c, validated);
     return c.html(html, 200);
   });
 
@@ -2611,26 +2490,6 @@ function renderAuthPopupCallbackResponse(options: {
       return c.json({ error: 'access_denied', error_description: 'Authentication required' }, 401);
     }
 
-    // Require and verify single-use consent token whenever cache is available.
-    if (deps.cache) {
-      if (!fields.consent_token) {
-        return c.json({ error: 'invalid_request', error_description: 'Missing consent_token' }, 400);
-      }
-      const key = `om:oauth:consent:${sha256Hex(fields.consent_token)}`;
-      const stored = await deps.cache.get(key);
-      await deps.cache.del(key);
-      if (!stored) {
-        return c.json(
-          { error: 'invalid_request', error_description: 'Consent token expired or already used' },
-          400,
-        );
-      }
-      const parsed = JSON.parse(stored) as { userId: string; clientId: string };
-      if (!timingSafeStringEqual(parsed.userId, auth.userId) || parsed.clientId !== fields.client_id) {
-        return c.json({ error: 'access_denied', error_description: 'Consent token mismatch' }, 403);
-      }
-    }
-
     let validated;
     try {
       validated = await validateAuthorizeRequest(deps.store, oauthCfg, {
@@ -2650,6 +2509,13 @@ function renderAuthPopupCallbackResponse(options: {
       throw error;
     }
 
+    // Require and verify single-use consent token atomically whenever cache is available.
+    if (deps.cache) {
+      const checkErr = await verifyAndConsumeOAuthConsentToken(deps.cache, fields.consent_token, auth.userId, validated);
+      if (checkErr) return c.json({ error: checkErr.error, error_description: checkErr.description }, checkErr.status);
+    }
+
+    applyOAuthRedirectSecurityHeaders(c);
     if (fields.decision === 'deny') {
       const denyUrl = new URL(validated.redirectUri);
       denyUrl.searchParams.set('error', 'access_denied');
@@ -2861,5 +2727,6 @@ function renderAuthPopupCallbackResponse(options: {
     return c.json({ ok: true, clientId, revokedTokens }, 200);
   });
 
+  app.route('/', createAmrSessionFallbackRoutes());
   return app;
 }
