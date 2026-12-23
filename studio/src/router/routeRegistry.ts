@@ -686,9 +686,10 @@ export function resolveV2PageArrival(
         workType,
       };
     }
+    case 'short-drama':
     case 'cinema':
       return {
-        arrivalKey: 'studio:cinema',
+        arrivalKey: `studio:${route.id}`,
         page: 'studio',
         scene: 'video',
         studio: 'motion',
