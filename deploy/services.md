@@ -23,9 +23,10 @@ Service images built from this repository default to `APP_PRODUCT=opengame`. The
 
 - Docker Engine + Docker Compose v2+.
 - A builder with network access to the internal SDK registry. Export `OPENGAME_NPM_REGISTRY` with the credential-free HTTPS URL supplied by the cloud maintainer. Compose passes it to BuildKit for dependency installation. For GitHub Actions, set the repository variable of the same name under **Settings → Secrets and variables → Actions → Variables**.
+- The Pilot and Shelf SDKs (`@powerformer-internal/*`) are optional dependencies: a public source checkout installs, builds and runs in local mode without them, and npm skips them when the private registry is unreachable. `scripts/cloud-npm-ci.sh` and `scripts/warp-npm-ci.mjs` fail if either SDK is missing after installation, and a cloud process that configures Pilot or Shelf (or any production cloud process) refuses to start without them.
 - **Memory recommendation (Colima / Docker Desktop):** Allocate at least **8 GiB RAM** to your Linux VM for smooth 1080p Chromium + FFmpeg exports (e.g., `colima start --cpu 4 --memory 8`). On smaller 3.8 GiB Colima dev VMs, the default Compose limits (`RENDER_SHM_SIZE=512m`, `RENDER_MEM_LIMIT=2g`) remain bootable; raise them to `RENDER_SHM_SIZE=1g` and `RENDER_MEM_LIMIT=4g` on `>= 8 GiB` hosts.
 
-Full CI for same-repository PRs targeting `cloud/main` automatically reads the Pilot and Shelf SDK archives. Configure the `opengame-ci-npm` environment with the `refs/pull/*/merge` branch policy and no required reviewers. Set `OPENGAME_WARP_NPM_BASE_URL` to the gateway rule URL and `OPENGAME_WARP_NPM_TOKEN` to its rule token. The rule permits only GET requests from GitHub Actions for those two SDKs. CI uses `deployment: false` and verifies the archives against the versions and integrity hashes in the lockfile. Rotate the environment secret before its Warp token expires.
+Full CI for same-repository PRs targeting `cloud/main` automatically reads the Pilot and Shelf SDK archives. Configure the `opengame-ci-npm` environment with the `refs/pull/*/merge` branch policy and no required reviewers. Set `OPENGAME_WARP_NPM_BASE_URL` to the gateway rule URL and `OPENGAME_WARP_NPM_TOKEN` to its rule token. The rule permits only GET requests from GitHub Actions for those two SDKs. CI uses `deployment: false` and verifies the archives against the versions and integrity hashes in the lockfile. The source update publisher (`.github/workflows/publish-source-update.yml`) uses the same environment and Warp rule on `main` and for its same-repository PR dry runs, so the environment also needs the `main` branch policy. Rotate the environment secret before its Warp token expires.
 
 ### Start the Local Stack
 
@@ -92,7 +93,7 @@ In production (`AUTH_MODE=oidc`), remote MCP clients authenticate via **OAuth 2.
 
 For embedded sign-in, explicit game reactions and favorites can resume after a confirmed session, including a hosted-provider return on the original route. An existing authoring draft takes precedence over redirecting a game interaction; in that case, the player repeats the click after returning. Creation drafts are preserved for manual submission, never automatically sent.
 
-The AMR v1 embedded email result establishes a local Studio session only. It does not issue the AMR Motion session proof required for billing handoff or console SSO. Opening Pricing or managing a subscription from an embedded email session therefore requires a fresh hosted OpenDesign sign-in; the existing upgrade handoff asks for reauthentication and returns to the requested billing page. Do not synthesize a proof from the email result or enable a proof-based handoff without an explicit AMR contract.
+An embedded email result may carry an AMR Motion session proof (`sessionProof` with an ISO-8601 `sessionProofExpiresAt`, the same shape as the One Tap exchange). When it does, the new session stores it with the One Tap expiry rules and billing opens directly. Results without a proof still establish the local Studio session. When a signed-in session has no usable proof (an embedded result without one, an older OIDC login without `motion_session_proof`, an expired or rejected One Tap proof), the upgrade handoff first tries a top-level `prompt=none` sign-in that stores a fresh proof on the same session. If no OpenDesign browser session exists, it opens the hosted sign-in once. Both paths return to the requested billing page in the workspace that was selected, and a sign-in that still yields no proof ends at a notice instead of repeating. Never synthesize a proof from the email result.
 
 ## Key Environment Variables
 
@@ -102,8 +103,12 @@ All runtime variables are validated strictly by [`src/infra/config.ts`](../src/i
 | --- | --- | --- |
 | `APP_PUBLIC_ORIGIN` | `http://127.0.0.1:4173` | Canonical external origin for OAuth metadata, MCP URLs, S3 CORS, and CSRF checks. |
 | `PREVIEW_PUBLIC_ORIGIN` | *(empty)* | Optional cookie-less preview origin (e.g. `https://preview.openmotion.example.com`). When configured on a distinct host, `api` isolates preview iframes from session cookies and blocks `/motion-api/*`, `/auth/*`, `/oauth/*`, `/mcp`, and mutations with `403 PREVIEW_ORIGIN_ISOLATED`. Leave empty for single-host local Compose dev. |
+| `APP_MERGED_SITE_ORIGIN` | *(empty)* | Optional comma-separated list of exact public origins on distinct hosts (for example `https://studio.example.org,https://preview.example.org`). Register the callback for every origin. With passthrough unset or disabled, a validated multi-origin list has no effect. A single origin still enables split-prefix mounting. Passthrough logout requires an exact match when Origin is present. Without Origin, only `Sec-Fetch-Site: same-origin` is accepted. For multiple origins this fallback also requires Host to match the selected public host while the trusted X-Forwarded-Host identifies the gateway. With `APP_MERGED_SITE_PASSTHROUGH=true`, set `APP_MERGED_SITE_GATEWAY_HOST` to the trusted gateway host and register `<origin>/studio/auth/callback` for the default page prefix. Empty turns every merged-site switch off and keeps responses unchanged. Each origin must differ from `APP_PUBLIC_ORIGIN`, must use HTTPS in production cloud mode, and requires `TRUST_PROXY_HOPS > 0`. Only requests whose `X-OD-Public-Origin` header (set by the gateway, which strips client copies) matches one listed origin exactly receive the `od-public-base` document element and public paths, cookie paths and redirects; see [`shared/public-base.ts`](../shared/public-base.ts). Sign-in started there uses `<origin><auth prefix>/auth/callback` (by default `https://open-design.ai/studio/_api/game/auth/callback`) as its redirect URI, which must be registered with the identity provider; transactions started on `APP_PUBLIC_ORIGIN` keep `OIDC_CALLBACK_URL`. It also enables the sign-in hand-off that carries an `APP_PUBLIC_ORIGIN` session to the merged host without a new sign-in (see [`src/auth/legacy-host-handoff.ts`](../src/auth/legacy-host-handoff.ts)): the gateway must route `APP_PUBLIC_ORIGIN/auth/legacy-handoff` and `<origin><auth prefix>/auth/legacy-handoff/*` to the API, keep them out of redirects to the merged host, forward the `Sec-Fetch-*` headers and keep the `code` query parameter out of access logs. The handed-off session and its original share `auth_sessions.lineage_root` (migration `0030_auth_session_lineage`) and sign out together. While set, every Studio document on either host also carries the `od-product-library` element and the `/motion-api/products` API is mounted, so signed-in users keep "My products" in the `studio_products` table instead of the browser (guests keep the browser list); see [`shared/studio-products.ts`](../shared/studio-products.ts). |
+| `APP_MERGED_SITE_PAGE_PREFIX`, `APP_MERGED_SITE_API_PREFIX`, `APP_MERGED_SITE_AUTH_PREFIX`, `APP_MERGED_SITE_ASSET_PREFIX`, `APP_MERGED_SITE_SESSION_PATH` | `/studio`, `/studio/_api/site`, `/studio/_api/game`, `/studio-assets/game`, `/studio` | Public prefixes for pages, application APIs, sign-in routes and static files (the build segment is appended), and the session cookie path on the merged host. They take effect only with `APP_MERGED_SITE_ORIGIN`. The Compose and Kubernetes `api` manifests forward `APP_MERGED_SITE_ORIGIN` (Kubernetes reads the optional `openmotion-config` key); add these overrides to the `api` service environment only when a non-default prefix is needed. |
+| `APP_MERGED_SITE_AMR_SIGNOUT` | `false` | When `true`, trusted passthrough Studio pages call the configured `OPENDESIGN_API_URL` browser session endpoints after local logout. The call is best-effort and failures are logged without surfacing an error or changing local logout. |
 | `STUDIO_CSP_ENFORCE` | Test cloud deployments: true; otherwise false | Enforce the existing Studio document CSP. Requires HTTPS app, preview and public share origins, with all executable content on hostnames distinct from the app. Anti-framing is enforced even in report-only mode. Enable in production only after reviewing CSP violation counts and testing the relevant browser journeys. Reports go to the same-origin `/api/security/csp-report`, which logs only the normalized directive and blocked resource origin (bounded and rate-limited). |
 | `AMR_EMBEDDED_AUTH_ENABLED` | false | Enables the first-party AMR embedded login modal and fixed BFF routes only after enforcing CSP, HTTPS content isolation, approved ingress, AMR identity/Pilot configuration, and enrollment are available. Keep disabled until the security and browser acceptance gates are complete. |
+| `AMR_SESSION_SYNC_ENABLED` | true | Lets a Google One Tap sign-in restore the AMR browser session through a hidden same-origin iframe (`/auth/amr-session/sync`), so mounted Motion silent sign-in succeeds. Each session may sync at most twice within 10 minutes of sign-in. Set to `false` to turn the sync off without a code rollback; signed-in users then see the existing Motion sign-in prompt. |
 | `AMR_EMBEDDED_AUTH_ORIGIN` | *(empty)* | Exact enrolled HTTPS AMR service origin for the dedicated embedded authentication protocol, not a generic proxy target. |
 | `AMR_EMBEDDED_AUTH_CLIENT_ID`, `AMR_EMBEDDED_AUTH_CLIENT_SECRET` | *(empty)* | Dedicated first-party AMR enrollment credentials, managed server-side and separate from OAuth clients. Never expose these in Studio or deployment logs. |
 | `PREVIEW_TOKEN_TTL_SEC` | `900` | Lifetime (seconds) of HS256 project-scoped preview tokens minted by `POST /api/projects/:id/preview-token`. |
@@ -120,6 +125,8 @@ All runtime variables are validated strictly by [`src/infra/config.ts`](../src/i
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.1` | Browser performance tracing sample rate in `[0, 1]` (`0` disables performance traces while keeping error capture). |
 | `APP_TRACERT_SPM_A` | *(empty)* | Optional Tracert site identifier injected into Studio `index.html` at runtime by `api`. Leave empty to keep browser Tracert reporting disabled (zero SDK download, zero requests for self-hosted deployments). |
 | `APP_TRACERT_ENDPOINT` | *(empty)* | Optional Tracert collector endpoint override (HTTPS URL or same-origin reverse-proxy path such as `/t/events`). Omit to use the SDK default collector when `APP_TRACERT_SPM_A` is set. |
+| `GAME_RUNTIME_TRACERT_SPM_A` | *(empty)* | Optional Tracert site for player-runtime events from published games (`opengame-sdk`, relayed through `/t/events` on the share host). Production uses `5`. It must differ from the creator site (`APP_TRACERT_SPM_A`, built-in `3`); startup fails otherwise so player and creator events never share a site. Leave empty to disable game runtime analytics. |
+| `PUBLIC_CLARITY_PROJECT_ID` | *(empty)* | Optional Microsoft Clarity project ID (6–32 ASCII alphanumeric characters, or `off` to disable) injected into Studio `index.html` at runtime by `api` and loaded **only** on Cloud Explore routes (Plan A: deferred after `load` + idle, `ad_Storage: 'denied'`, immediately calls `clarity('stop')` on leaving Explore into Studio/Settings). Leave empty to keep Clarity completely disabled and Studio CSP unchanged (strict opt-in for self-hosted and non-production deployments). |
 | `RENDER_SHM_SIZE` / `RENDER_MEM_LIMIT` | `512m` / `2g` | Chromium `/dev/shm` and container memory limit on `worker-render`. Raise to `1g`–`2g` / `4g` on `>= 8 GiB` hosts. |
 
 ### Web Sentry SourceMaps & Observability Guide
@@ -194,6 +201,7 @@ While an API instance waits for its first validated Prism publication, lists tha
 - **Pod Security `restricted`:** All pods run non-root (`runAsUser: 1000`), drop `ALL` Linux capabilities, enforce `seccompProfile: RuntimeDefault`, disable `automountServiceAccountToken`, and mount `readOnlyRootFilesystem: true` with bounded `emptyDir` scratch mounts (`/tmp`, plus memory-backed `/dev/shm` on `worker-render`).
 - **Least-Privilege Secret Projection:** `worker-render` NEVER receives `OPENDESIGN_*`, `OIDC_*`, `SESSION_SECRET`, or `DEV_PAT` environment variables, and strips all remaining infrastructure credentials (`DATABASE_URL`, `REDIS_URL`, `S3_*`) before spawning Chromium/FFmpeg.
 - **Strict Default-Deny `NetworkPolicy` & Internal-Only Prometheus Metrics:** `deploy/k8s/networkpolicy.yaml` denies all ingress and egress by default across `openmotion`. `api` serves `/metrics` on port `4173` only to direct internal/loopback scrapes without proxy forwarding headers (or authenticated via optional `METRICS_AUTH_TOKEN`), rejecting public Ingress requests with `403`. `worker-media` and `worker-render` expose read-only `/metrics` and `/healthz` on port `9090` (via `WORKER_METRICS_PORT` and headless Services in `deploy/k8s/worker-metrics-services.yaml`), with NetworkPolicy ingress strictly limited to the `refly-observability` namespace on port `9090`. `worker-render` egress remains limited **only** to cluster DNS and PostgreSQL, Redis, and S3 endpoints — blocking all public internet egress, cloud metadata (`169.254.169.254/32`), and the Kubernetes API server.
+  - *BullMQ queue metrics:* workers export queue depth (`opengame_bullmq_queue_jobs`, including `state="prioritized"`), oldest waiting age (`opengame_bullmq_oldest_waiting_seconds`), execution duration (`opengame_bullmq_job_duration_seconds`) and queue wait (`opengame_bullmq_job_wait_seconds`, labelled only by `queue`). Queue wait measures each job's first claim, from enqueue plus any requested delay; retries and cooperative yields are excluded. Compute P95 with `histogram_quantile(0.95, sum by (queue, le) (rate(opengame_bullmq_job_wait_seconds_bucket[5m])))`, and read it with the oldest-waiting gauge because unclaimed backlog is not in the histogram yet.
 
 ### Game Studio catalog
 
@@ -220,3 +228,38 @@ Configure `SHELF_BASE_URL` and either `SHELF_SERVICE_TOKEN_FILE` or `SHELF_SERVI
 The pinned Shelf HTTP client (`@powerformer-internal/shelf-sdk@0.1.0-test.4`) sends small files inline. For a file of at least 1 MiB, or a batch totaling at least 4 MiB, it uploads missing content-addressed blobs and sends their hashes in the create request. The integration service accepts up to 2,000 files, 64 MiB per file, and 256 MiB per project. The OpenGame ZIP export limit is 64 MiB. Pilot must accept the Shelf project binding on session creation and return the same binding on session lookup.
 
 For upgrades from the original cloud first-send implementation, check for existing games whose `game.json` only records a `shelfProjectId`. Such a record lacks the workspace creation receipt used to authorize Shelf access. Verify the workspace-to-project mapping against Shelf's durable create records before migrating these games. A missing receipt causes a binding conflict. Local games with no Shelf binding and games with intact workspace receipts can be opened directly.
+
+## Studio feedback delivery
+
+Apply the additive database migration before rolling out the API. Both Studio
+clients use `POST /motion-api/user-feedback`. A successful response means that
+PostgreSQL accepted the submission. A retry of the same payload with the same
+request UUID returns the original receipt. Changing the payload requires a new
+UUID. The existing rating endpoint is independent.
+
+Configure the media worker through the environment's secret store. Set
+`FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `FEISHU_FEEDBACK_APP_TOKEN` and
+`FEISHU_FEEDBACK_TABLE_ID` together. Grant the application permission to create
+records in the intended table. Verify this as the application since personal
+access does not establish worker access. Keep test and production destinations
+separate. Without these settings the API still accepts feedback. Enabling
+delivery also drains the existing backlog, so check the destination and the
+pending records' environment before enabling it.
+
+The worker claims one due row at a time with a two-minute lease. It passes the
+feedback UUID as the Bitable create token and stores the returned record ID.
+It never edits follow-up status or notes after creation. Check delivery health
+without logging user content or contact details.
+
+```sql
+SELECT sync_status, count(*), min(created_at) AS oldest
+FROM user_feedback
+WHERE sync_status <> 'synced'
+GROUP BY sync_status;
+```
+
+After five attempts, inspect the worker's error code and feedback ID. For
+`unknown`, reconcile the destination before retrying because a previous create
+may have succeeded. For `failed`, correct the configuration or field mapping
+before replaying a verified missing record. To pause delivery, remove the four
+settings and roll the media workers. Keep the table during a rollback.

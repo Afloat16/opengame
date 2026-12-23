@@ -1,8 +1,9 @@
-import { CLOUD_API_PREFIX } from './api-paths.ts';
+import type { SuperAgentLiveMediaRemoteEndpoint, SuperAgentLiveMediaRemoteFields } from './live-media-types.ts';
 import type { AudioKind } from './audio-kind.ts';
+export type { SuperAgentLiveMediaRemoteEndpoint };
 import type { CatalogDimension } from './model-catalog.ts';
 import type { BrowserPickedElement, BrowserRect } from './browser.ts';
-import { designScenarios, findDesignScenario, isDesignScenario, type DesignScenarioId } from './design-project.ts';
+import { designScenarios, findDesignScenario, type DesignScenarioId } from './design-project.ts';
 import type { ExternalMcpOrigin, SuperAgentExternalHandoff, SuperAgentExternalTaskSummary } from './external-mcp-origin.ts';
 import { isGameCatalogListId } from './game-tools.ts';
 import type { SuperAgentTuningCard } from './game-tuning.ts';
@@ -34,7 +35,8 @@ import {
   type SuperAgentConceptArtOption,
   type SuperAgentInteractionTrack,
 } from './super-agent-choice-card.ts';
-import { inferGameTuneSubAction, normalizeGameKernelArgs } from './opendesign-kernel-tools.ts';
+import { inferGameStudioActionSubAction } from './kernel-arg-normalization.ts';
+import { normalizeGameKernelArgs } from './opendesign-kernel-tools.ts';
 import type { ProviderSetupEntry } from './workspace-url.ts';
 import type { SuperAgentErrorCode } from '../tracking/tool-fields.ts';
 
@@ -72,18 +74,17 @@ export {
   summarizeChoiceCardSelections,
 };
 
-export const SUPER_AGENT_API = `${CLOUD_API_PREFIX}/super-agent`;
+export {
+  DEFAULT_SUPER_AGENT_PREFERENCES,
+  SUPER_AGENT_API,
+  superAgentIntentMeta,
+  type SuperAgentDesignModuleId,
+} from './super-agent-shell.ts';
 
-export type SuperAgentDesignModuleId = DesignScenarioId | 'image';
-
-export const SUPER_AGENT_DESIGN_MODULES: readonly SuperAgentDesignModuleId[] = [
+export const SUPER_AGENT_DESIGN_MODULES: readonly (DesignScenarioId | 'image')[] = [
   'image',
   ...designScenarios.map(scenario => scenario.id),
 ];
-
-export function isSuperAgentDesignModule(value: unknown): value is SuperAgentDesignModuleId {
-  return value === 'image' || isDesignScenario(value);
-}
 
 /**
  * Strip host-specific MCP prefixes from an OpenMotion tool name so every engine
@@ -241,10 +242,6 @@ export type SuperAgentPreferences = {
   cloudModel?: string;
 };
 
-export const DEFAULT_SUPER_AGENT_PREFERENCES: SuperAgentPreferences = {
-  autoMultimodalGeneration: true,
-};
-
 export function resolvePaidGenerationPolicy(
   prefs?: Partial<SuperAgentPreferences> | null,
   env?: Record<string, string | undefined>,
@@ -347,7 +344,7 @@ export function isHostedPackageTarget(value: unknown): value is HostedPackageTar
 }
 
 export type SuperAgentResourceAttachment = {
-  id: string;
+  id: string; runId?: string;
   kind: SuperAgentResourceKind;
   /** Publish panel selection. versionId identifies the selected game revision. */
   publishTarget?: 'taptap' | 'compliance' | HostedPackageTarget;
@@ -376,11 +373,7 @@ export type SuperAgentResourceAttachment = {
   annotation?: SuperAgentBrowserAnnotation;
 };
 
-export function resourceAttachmentKey(
-  item: Pick<SuperAgentResourceAttachment, 'kind' | 'id' | 'versionId'>,
-): string {
-  return `${item.kind}:${item.id}:${item.versionId ?? ''}`;
-}
+export { resourceAttachmentKey } from './resourceAttachmentKey.ts';
 
 export function formatAttachmentBytes(bytes?: number): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
@@ -446,15 +439,16 @@ export type SuperAgentGameBuildPhase = 'building' | 'playable_preview' | 'ready'
 export type SuperAgentLiveMediaModality = 'image' | 'audio' | 'video' | '3d';
 export type SuperAgentLiveMediaState = 'queued' | 'running' | 'completed' | 'failed';
 
-export type SuperAgentLiveMediaJob = {
+export type SuperAgentLiveMediaJob = SuperAgentLiveMediaRemoteFields & {
   id: string;
   modality: SuperAgentLiveMediaModality;
   title: string;
   capabilityId?: string;
   state: SuperAgentLiveMediaState;
-  /** Real backend stage identifier (e.g. queued, generating, uploading, base, rig, retarget, postprocess, downloading, saving, completed, failed). */
+  /** Real backend stage identifier (submitting, queued*, uploading, generating, 3D phases, remote_ready, downloading, saving, terminal). */
   stage?: string;
-  /** Optional real upstream numeric progress (0..100); omitted when upstream does not report one. */
+  queueReason?: 'concurrency_limit' | 'server_busy';
+  concurrencyLimit?: number;
   progress?: number;
   startedAt: number;
   updatedAt: number;
@@ -557,8 +551,10 @@ export type SuperAgentPlanEntry = {
 };
 
 export type SuperAgentUsage = {
+  /** Inclusive of both cache reads and writes when reported. */
   inputTokens?: number;
   cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
   outputTokens?: number;
   reasoningOutputTokens?: number;
   thoughtTokens?: number;
@@ -607,7 +603,7 @@ export type SuperAgentActionCard = {
 /** Shared monetization error classifiers used by both gateway extraction and timeline paused-card suppression. */
 export const SUPER_AGENT_PLAN_ENTITLEMENT_ERROR_RE = /requires OpenDesign Plus|plan does not include|upgrade to (?:OpenDesign )?Plus|tier_model_not_entitled|tier_request_kind_not_entitled|model_access_denied/i;
 export const SUPER_AGENT_LOW_BALANCE_ERROR_RE = /balance is too low|insufficient[_ ]balance|insufficient[_ ]credits|insufficient[_ ]quota|credits[_ ]exhausted|out of credits|quota[_ ]exceeded|quota depleted|billing[_ ]past[_ ]due|\b402\b/i;
-export const SUPER_AGENT_CONCURRENCY_LIMIT_ERROR_RE = /concurrency[_ ]limit(?:_exceeded)?|video_concurrency_limit_exceeded|provider_concurrency_exceeded|too_many_concurrent_tasks|tier_limit_exceeded|concurrent tasks limit/i;
+export const SUPER_AGENT_CONCURRENCY_LIMIT_ERROR_RE = /concurrency[_ ]limit(?:_exceeded)?|video_concurrency_limit_exceeded|too_many_concurrent_tasks|tier_limit_exceeded|concurrent tasks limit/i;
 export const SUPER_AGENT_BILLING_ATTENTION_ERROR_RE = /billing[_ ]past[_ ]due|subscription[_ ]past[_ ]due|payment[_ ]method[_ ]required|billing needs attention/i;
 export const SUPER_AGENT_SIGN_IN_ERROR_RE = /OPENDESIGN_SIGN_IN_REQUIRED|AUTH_REQUIRED|sign-in is no longer accepted|Sign in with OpenDesign/i;
 
@@ -838,6 +834,8 @@ export const SUPER_AGENT_MODE_IDS: readonly SuperAgentModeId[] = [
   'coding', 'design', 'research', 'visualization', 'website', 'motion', 'deck', 'document', 'game', 'image', 'media', 'audio',
 ];
 
+export const APPROVAL_CONNECTION_MESSAGE = 'Could not check paid media approvals. Try again in a moment.';
+
 export type SuperAgentApproval = {
   id: string;
   kind: 'generation' | 'command' | 'file' | 'tool';
@@ -845,6 +843,9 @@ export type SuperAgentApproval = {
   detail: string;
   summary?: string;
   target?: string;
+  /** Remote paid-media approval permits a single operation, never a session-wide grant. */
+  singleUse?: boolean;
+  estimatedCredits?: number;
 };
 
 export type SuperAgentApprovalDisplay = {
@@ -969,6 +970,12 @@ export type SuperAgentPilotInput = {
   startedAt: number;
   /** The immutable policy sent with this input. Absent on records created before policy forwarding. */
   mediaPolicy?: PilotMediaPolicy;
+  /** Local approval UI eligibility at admission, not a Pilot wire field. */
+  approvalUiEnabled?: true;
+  /** Fail-fast setting captured at admission so retries keep the same controlled policy. */
+  failFastOnApproval?: boolean;
+  /** Approval wait timeout (ms) captured at admission so retries keep the same controlled policy. */
+  approvalTimeoutMs?: number;
   /** A newly created session still needs the preceding conversation summary on its first input. */
   needsSessionSummary?: boolean;
   /** When the gateway confirmed Pilot holds the input, after sending or reconciling the send. */
@@ -1007,13 +1014,12 @@ export type SuperAgentRemoteState = {
   modelSwitch?: SuperAgentPilotModelSwitch;
   /** The last session event shown in the conversation; the next turn reads events after it. */
   cursor?: { sessionId: string; value: string };
-  /** Optional candidate Prism Skills package version pinned for non-production evaluation runs. */
-  evalSkillsVersion?: string;
-  /**
-   * The Shelf project that holds what the Agent writes for a conversation without a project it may write
-   * (OPEND-6755). Created on first need and kept, so its files stay reachable after the conversation takes on a game.
-   */
+  /** Optional candidate Prism Skills version or explicit evalMode (gated by `APP_PILOT_ALLOW_EVAL_SKILL_OVERRIDE`). */
+  evalSkillsVersion?: string; evalMode?: boolean;
+  /** The Shelf project holding conversation outputs without a writable project (OPEND-6755). */
   outputsShelfProjectId?: string;
+  /** Pre-turn `_outputs` Shelf revision carried across interrupted workflow turns until writeback settles. */
+  workflowOutputsUnsettledBaseline?: { projectId?: string; revision?: string; empty?: boolean; requestId?: string };
 };
 
 /**
@@ -1064,6 +1070,12 @@ export type SuperAgentChat = {
   queuedMessages?: SuperAgentQueuedMessage[];
   turnActivity?: SuperAgentTurnActivity;
   lastTurnDurationMs?: number;
+  /** Last turn's provider API time, or measured request time excluding tools and approvals. */
+  modelDurationMs?: number;
+  /** Queued message creation to turn start, only for dequeued messages. */
+  queueDurationMs?: number;
+  /** Turn start through gateway prompt assembly, before runtime dispatch. */
+  prepareDurationMs?: number;
   lastTurnUsage?: SuperAgentUsage;
   /** Cumulative token usage across the active Agent thread, used to compute per-turn deltas. */
   threadUsage?: SuperAgentUsage;
@@ -1368,9 +1380,8 @@ export function resolveStructuredToolEventMeta(
             : typeof params.command === 'string'
               ? params.command
               : '';
-        const inferredSub = !explicitSub && (effectiveStudio === 'game' || !effectiveStudio) && effectiveAction === 'tune'
-          ? (inferGameTuneSubAction(params) ?? '')
-          : '';
+        const inferredSub = !explicitSub && (effectiveStudio === 'game' || !effectiveStudio)
+          ? (inferGameStudioActionSubAction(effectiveAction, params) ?? '') : '';
         const sub = explicitSub || inferredSub;
         const readOnly =
           effectiveAction === 'open_in'
@@ -1551,7 +1562,7 @@ export function formatSuperAgentToolLabel(tool: string, args?: Record<string, un
             ? tuneParams.subAction
             : typeof tuneParams.action === 'string'
               ? tuneParams.action
-              : (inferGameTuneSubAction(tuneParams) ?? '');
+              : (inferGameStudioActionSubAction('tune', tuneParams) ?? '');
           return sub === 'get'
             ? 'Inspected game tuning parameters'
             : sub === 'propose_presets'
@@ -3080,58 +3091,6 @@ export function generateSuperAgentTitle(input: {
   return 'New conversation';
 }
 
-export function superAgentIntentMeta(
-  intent?: SuperAgentIntent,
-  { designScenario, isGeneratedVideo }: Pick<SuperAgentChatSummary, 'designScenario' | 'isGeneratedVideo'> = {},
-): {
-  icon: string;
-  tone: 'neutral' | 'coding' | 'image' | 'video' | 'audio' | 'agent';
-  label: string;
-} {
-  const scenario = findDesignScenario(designScenario);
-  if (scenario) {
-    const tone = scenario.id === 'deck' || scenario.id === 'document'
-      ? 'audio'
-      : (scenario.id as string) === 'poster'
-        ? 'image'
-        : 'agent';
-    return { icon: scenario.icon, tone, label: scenario.label };
-  }
-  switch (intent) {
-    case 'coding':
-      return { icon: 'code-s-slash-line', tone: 'coding', label: 'Coding' };
-    case 'design':
-      return { icon: 'palette-line', tone: 'image', label: 'Design Studio' };
-    case 'research':
-      return { icon: 'book-open-line', tone: 'agent', label: 'Research' };
-    case 'visualization':
-      return { icon: 'bar-chart-box-line', tone: 'coding', label: 'Visualization' };
-    case 'image':
-      return { icon: 'image-line', tone: 'image', label: 'Image' };
-    case 'video':
-      return isGeneratedVideo
-        ? { icon: 'clapperboard-line', tone: 'video', label: 'Make a video' }
-        : { icon: 'movie-line', tone: 'video', label: 'Video' };
-    case 'audio':
-      return { icon: 'music-2-line', tone: 'audio', label: 'Audio' };
-    case 'game':
-      return { icon: 'gamepad-line', tone: 'agent', label: 'Game' };
-    case 'website':
-      return { icon: 'layout-line', tone: 'agent', label: 'Website & App' };
-    case 'slides':
-      return { icon: 'slideshow-line', tone: 'audio', label: 'Slides & Docs' };
-    case 'document':
-      return { icon: 'file-text-line', tone: 'audio', label: 'Document' };
-    case 'poster':
-      return { icon: 'file-image-line', tone: 'image', label: 'Poster' };
-    case 'brand':
-      return { icon: 'brush-line', tone: 'image', label: 'Brand Kit' };
-    case 'chat':
-    default:
-      return { icon: 'chat-1-line', tone: 'neutral', label: 'Chat' };
-  }
-}
-
 function tryParseApprovalJson(detail: string): Record<string, unknown> | null {
   const trimmed = detail.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
@@ -3277,7 +3236,7 @@ function extractApprovalFilePaths(parsed: Record<string, unknown> | null): strin
  * any Super Agent approval request (both structured approvals and raw RPC JSON).
  */
 export function describeSuperAgentApproval(
-  approval: Pick<SuperAgentApproval, 'kind' | 'title' | 'detail' | 'summary' | 'target'>,
+  approval: Pick<SuperAgentApproval, 'kind' | 'title' | 'detail' | 'summary' | 'target' | 'estimatedCredits'>,
 ): SuperAgentApprovalDisplay {
   const rawDetail = typeof approval.detail === 'string' ? approval.detail.trim() : '';
   const parsed = tryParseApprovalJson(rawDetail);
@@ -3302,11 +3261,19 @@ export function describeSuperAgentApproval(
         ? 'Generate video'
         : modality === 'audio'
           ? 'Generate audio'
-          : 'Generate media';
+          : approval.title === 'Generate image'
+            || approval.title === 'Generate video'
+            || approval.title === 'Generate audio'
+            ? approval.title
+            : 'Generate media';
     return {
       headingKey,
-      summaryKey: 'Generate a media asset using your configured model.',
-      ...(prompt ? { summaryText: prompt } : approval.summary ? { summaryText: approval.summary } : {}),
+      summaryKey: approval.estimatedCredits === undefined
+        ? 'Generate a media asset using your configured model.'
+        : 'Estimated cost: {credits} credits',
+      ...(approval.estimatedCredits === undefined
+        ? (prompt ? { summaryText: prompt } : approval.summary ? { summaryText: approval.summary } : {})
+        : { summaryVars: { credits: approval.estimatedCredits } }),
       ...(model ? { target: model } : modality ? { target: modality } : {}),
       technicalDetail: rawDetail,
     };

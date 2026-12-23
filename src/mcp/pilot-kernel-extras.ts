@@ -1,8 +1,10 @@
+import { requireToolScopes as requireScopes } from './tool-scopes.ts';
 import { assetMediaUrl } from '../../shared/asset-library.ts';
 import { isDesignCatalogId } from '../../shared/design-catalog.ts';
 import { designRoutes } from '../../shared/design-project.ts';
 import { resolveAcquireGameKitRequest } from '../../shared/game-runtime-kit.ts';
 import { normalizeGameKernelArgs } from '../../shared/opendesign-kernel-tools.ts';
+import { normalizeMotionKernelArgs, normalizePilotAssetReadArgs, normalizePilotAssetWriteArgs } from './pilot-kernel-arg-normalization.ts';
 import { validateInput } from '../../shared/phase1-tools.ts';
 import { ToolInputError } from '../../shared/tool-input-error.ts';
 import {
@@ -13,16 +15,12 @@ import {
 } from '../../shared/workspace-url.ts';
 import type { PilotTurnClaims } from '../auth/pilot-turn-token.ts';
 import {
-  assertWorkspaceWritable,
   hasMinRole,
-  hasScope,
-  isWriteScope,
   type AuthContext,
-  type PatScope,
 } from '../contracts/auth.ts';
 import { CloudError, featureDeferredP2 } from '../contracts/errors.ts';
-import { pilotTurnToolsByName } from './pilot-game-kernel.ts';
-import type { McpDispatchContext, McpDomainPorts } from './tool-dispatcher.ts';
+import { pilotDesignReadSchema, pilotTurnToolsByName } from './pilot-game-kernel.ts';
+import type { CloudAssetIndexCall, McpDispatchContext, McpDomainPorts } from './tool-dispatcher.ts';
 
 type Args = Record<string, unknown>;
 
@@ -41,35 +39,6 @@ const WORKSPACE_SURFACE_FORBIDDEN_FIELDS = [
 
 function isPlainRecord(value: unknown): value is Args {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-function requireScopes(auth: AuthContext, scopes: readonly PatScope[]): void {
-  if (scopes.some(isWriteScope)) {
-    assertWorkspaceWritable(auth);
-    if (!hasMinRole(auth, 'editor')) {
-      throw new CloudError('FORBIDDEN', 'Workspace access is read-only for this role and does not permit write operations.', {
-        status: 403,
-        applied: false,
-        details: { requiredRole: 'editor', actualRole: auth.role },
-      });
-    }
-  }
-  if (!hasScope(auth, 'mcp:tools')) {
-    throw new CloudError('INSUFFICIENT_SCOPE', "Missing required scope 'mcp:tools'", {
-      status: 403,
-      applied: false,
-      details: { requiredScope: 'mcp:tools' },
-    });
-  }
-  for (const scope of scopes) {
-    if (!hasScope(auth, scope)) {
-      throw new CloudError('INSUFFICIENT_SCOPE', `Missing required scope '${scope}'`, {
-        status: 403,
-        applied: false,
-        details: { requiredScope: scope },
-      });
-    }
-  }
 }
 
 function assertPilotWritable(auth: AuthContext): void {
@@ -118,7 +87,7 @@ export async function handlePilotPresent(
   mapGameError: (error: unknown) => unknown,
 ): Promise<{ result: Args; workId?: string }> {
   const def = pilotTurnToolsByName.get('opendesign_present')!;
-  const input = normalizeGameKernelArgs('opendesign_present', rawArgs) as Args;
+  const input = (rawArgs.studio === 'motion' ? normalizeMotionKernelArgs : normalizeGameKernelArgs)('opendesign_present', rawArgs) as Args;
   validateInput(def.inputSchema, input);
 
   const origin = publicOrigin.replace(/\/+$/, '');
@@ -398,21 +367,16 @@ export async function handlePilotAssetRead(
   rawArgs: Args,
 ): Promise<{ result: Args; isMultimodalRead?: boolean }> {
   const def = pilotTurnToolsByName.get('opendesign_asset_read')!;
-  validateInput(def.inputSchema, rawArgs);
+  const args = normalizePilotAssetReadArgs(rawArgs);
+  validateInput(def.inputSchema, args);
   requireScopes(ctx.auth, ['assets:read']);
 
-  const action = String(rawArgs.action);
+  const action = String(args.action);
   if (action === 'brand_kit_list') {
-    return {
-      result: {
-        items: [],
-        total: 0,
-        cloudMode: 'p1_readonly',
-      },
-    };
+    return { result: { items: [], total: 0, cloudMode: 'p1_readonly' } };
   }
   if (action === 'brand_kit_get') {
-    const kitId = typeof rawArgs.kitId === 'string' && rawArgs.kitId.trim() ? rawArgs.kitId.trim() : undefined;
+    const kitId = typeof args.kitId === 'string' && args.kitId.trim() ? args.kitId.trim() : undefined;
     if (!kitId) {
       throw new ToolInputError('kitId is required for action="brand_kit_get".', 'kitId', 'missing');
     }
@@ -428,29 +392,29 @@ export async function handlePilotAssetRead(
 
   if (action === 'list') {
     // Cloud workspace assets table currently indexes image, video, and audio; return an empty list cleanly for 3d.
-    if (rawArgs.modality === '3d') {
+    if (args.modality === '3d') {
       return { result: { assets: [], total: 0, nextOffset: null } };
     }
     const result = await ports.assets.handleAssetsUse(
       ctx.auth,
       {
         action: 'list',
-        ...(typeof rawArgs.modality === 'string' ? { modality: rawArgs.modality } : {}),
-        ...(typeof rawArgs.source === 'string' ? { source: rawArgs.source } : {}),
-        ...(typeof rawArgs.query === 'string' ? { query: rawArgs.query } : {}),
-        ...(typeof rawArgs.offset === 'number' ? { offset: rawArgs.offset } : {}),
-        ...(typeof rawArgs.limit === 'number' ? { limit: rawArgs.limit } : {}),
+        ...(typeof args.modality === 'string' ? { modality: args.modality } : {}),
+        ...(typeof args.source === 'string' ? { source: args.source } : {}),
+        ...(typeof args.query === 'string' ? { query: args.query } : {}),
+        ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
       },
       { compatAlias: false, entrySurface: 'studio' },
     );
     return { result };
   }
 
-  const assetId = typeof rawArgs.assetId === 'string' && rawArgs.assetId.trim() ? rawArgs.assetId.trim() : undefined;
+  const assetId = typeof args.assetId === 'string' && args.assetId.trim() ? args.assetId.trim() : undefined;
   if (!assetId) {
     throw new ToolInputError(`assetId is required for action="${action}".`, 'assetId', 'missing');
   }
-  const versionId = typeof rawArgs.versionId === 'string' && rawArgs.versionId.trim() ? rawArgs.versionId.trim() : undefined;
+  const versionId = typeof args.versionId === 'string' && args.versionId.trim() ? args.versionId.trim() : undefined;
 
   if (action === 'get') {
     const result = await ports.assets.handleAssetsUse(
@@ -484,7 +448,7 @@ export async function handlePilotAssetRead(
       action: 'read',
       assetId,
       versionId: resolvedVersionId,
-      ...(Array.isArray(rawArgs.timestamps) ? { timestamps: rawArgs.timestamps } : {}),
+      ...(Array.isArray(args.timestamps) ? { timestamps: args.timestamps } : {}),
     },
     { compatAlias: false, entrySurface: 'studio' },
   );
@@ -509,10 +473,11 @@ export async function handlePilotAssetWrite(
   }
 
   const def = pilotTurnToolsByName.get('opendesign_asset_write')!;
-  validateInput(def.inputSchema, rawArgs);
+  const args = normalizePilotAssetWriteArgs(rawArgs);
+  validateInput(def.inputSchema, args);
 
-  const action = String(rawArgs.action);
-  const params = isPlainRecord(rawArgs.params) ? rawArgs.params : {};
+  const action = String(args.action);
+  const params = isPlainRecord(args.params) ? args.params : {};
 
   if (action === 'brand_kit_write') {
     requireScopes(ctx.auth, ['assets:write']);
@@ -523,11 +488,11 @@ export async function handlePilotAssetWrite(
   if (action === 'update') {
     requireScopes(ctx.auth, ['assets:write']);
     assertPilotWritable(ctx.auth);
-    const assetId = typeof rawArgs.assetId === 'string' && rawArgs.assetId.trim() ? rawArgs.assetId.trim() : undefined;
+    const assetId = typeof args.assetId === 'string' && args.assetId.trim() ? args.assetId.trim() : undefined;
     if (!assetId) {
       throw new ToolInputError('assetId is required for action="update".', 'assetId', 'missing');
     }
-    const name = typeof rawArgs.name === 'string' ? rawArgs.name : typeof params.name === 'string' ? params.name : undefined;
+    const name = typeof args.name === 'string' ? args.name : typeof params.name === 'string' ? params.name : undefined;
     const trashed = typeof params.trashed === 'boolean' ? params.trashed : undefined;
     const currentVersionId = typeof params.currentVersionId === 'string' ? params.currentVersionId : undefined;
     if (name === undefined && trashed === undefined && currentVersionId === undefined) {
@@ -554,8 +519,8 @@ export async function handlePilotAssetWrite(
 
   if (action === 'import') {
     const assetId =
-      typeof rawArgs.assetId === 'string' && rawArgs.assetId.trim()
-        ? rawArgs.assetId.trim()
+      typeof args.assetId === 'string' && args.assetId.trim()
+        ? args.assetId.trim()
         : typeof params.assetId === 'string' && params.assetId.trim()
           ? params.assetId.trim()
           : undefined;
@@ -572,11 +537,25 @@ export async function handlePilotAssetWrite(
           ? params.sourceUrl.trim()
           : undefined;
 
+    if (typeof params.gameId === 'string' && params.gameId.trim() && params.gameId.trim() !== projectId) {
+      throw new ToolInputError('Conflicting projectId and gameId.', 'params', 'invalid_format');
+    }
+    const outputs = params.source === 'conversation_outputs';
+    const checkJobId = params.checkJobId;
+    if (checkJobId !== undefined && (
+      typeof checkJobId !== 'string' || !/^shelfidx__[a-f0-9]{64}$/.test(checkJobId)
+      || (!outputs && !projectId) || publicUrl || assetId || !params.path || params.paths !== undefined
+    )) {
+      throw new ToolInputError('Receipt checks require one mounted asset path and a Shelf index job ID.', 'params', 'invalid_format');
+    }
+    if (outputs && (projectId || assetId || publicUrl || !params.path || params.paths !== undefined)) {
+      throw new ToolInputError('Conversation outputs require a single params.path without a project ID.', 'params', 'invalid_format');
+    }
     // Import an existing workspace library asset (e.g. a saved rendered video) into a Motion project.
     if (assetId && projectId) {
       requireScopes(ctx.auth, ['assets:read', 'projects:write']);
       assertPilotWritable(ctx.auth);
-      const requestId = typeof rawArgs.requestId === 'string' && rawArgs.requestId.trim() ? rawArgs.requestId.trim() : undefined;
+      const requestId = typeof args.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : undefined;
       if (!requestId) {
         throw new ToolInputError('requestId is required when importing a library asset into a Motion project.', 'requestId', 'missing');
       }
@@ -604,8 +583,8 @@ export async function handlePilotAssetWrite(
         throw new CloudError('NOT_FOUND', `Asset '${assetId}' has no importable version.`, { status: 404, applied: false });
       }
       const name =
-        typeof rawArgs.name === 'string' && rawArgs.name.trim()
-          ? rawArgs.name.trim()
+        typeof args.name === 'string' && args.name.trim()
+          ? args.name.trim()
           : typeof params.name === 'string' && params.name.trim()
             ? params.name.trim()
             : undefined;
@@ -623,29 +602,40 @@ export async function handlePilotAssetWrite(
       return { result: imported as unknown as Args, workId: projectId };
     }
 
-    if (projectId) {
-      requireScopes(ctx.auth, ['assets:write', 'projects:read']);
+    if (outputs || projectId) {
+      requireScopes(ctx.auth, ['assets:read', 'assets:write', 'projects:read']);
       assertPilotWritable(ctx.auth);
-      let paths: string[] | undefined;
-      if (params.paths !== undefined) {
-        if (!Array.isArray(params.paths) || params.paths.length === 0 || params.paths.length > 100) {
-          throw new ToolInputError('params.paths must be a non-empty array of 1–100 game-relative assets/ paths.', 'params', 'invalid_format');
+      const revisions = ctx.shelfRevisions ?? {};
+      let call: CloudAssetIndexCall;
+      if (!projectId) {
+        const outputPath = normalizeGameAssetPath(params.path);
+        if (outputPath.split('/').some(part => part.startsWith('.'))) {
+          throw new ToolInputError('Conversation outputs must use a visible assets/ path.', 'params', 'invalid_format');
         }
-        paths = params.paths.map(normalizeGameAssetPath);
-      } else if (params.path !== undefined) {
-        paths = [normalizeGameAssetPath(params.path)];
+        call = { outputPath, revisions };
+      } else {
+        if (projectId === '_outputs') {
+          throw new ToolInputError('Use source="conversation_outputs" with an assets/ path and no project ID.', 'params', 'invalid_format');
+        }
+        let paths: string[] | undefined;
+        if (params.paths !== undefined) {
+          if (!Array.isArray(params.paths) || params.paths.length === 0 || params.paths.length > 100) {
+            throw new ToolInputError('params.paths must be a non-empty array of 1–100 game-relative assets/ paths.', 'params', 'invalid_format');
+          }
+          paths = params.paths.map(normalizeGameAssetPath);
+        } else if (params.path !== undefined) {
+          paths = [normalizeGameAssetPath(params.path)];
+        }
+        call = { gameId: projectId, ...(paths ? { paths } : {}), revisions };
       }
+      if (typeof checkJobId === 'string') call.checkJobId = checkJobId;
       const indexGameAssets = ports.pilotGames?.indexGameAssets;
       if (!indexGameAssets) {
         throw new CloudError('SERVICE_UNAVAILABLE', 'Workspace asset indexing is unavailable.', { status: 503, applied: false });
       }
       try {
-        const result = await indexGameAssets(claims, {
-          gameId: projectId,
-          ...(paths ? { paths } : {}),
-          revisions: ctx.shelfRevisions ?? {},
-        });
-        return { result, workId: projectId };
+        const result = await indexGameAssets(claims, call);
+        return { result, ...(projectId ? { workId: projectId } : {}) };
       } catch (error) {
         throw mapGameError(error);
       }
@@ -654,7 +644,7 @@ export async function handlePilotAssetWrite(
     if (publicUrl) {
       requireScopes(ctx.auth, ['assets:write']);
       assertPilotWritable(ctx.auth);
-      const requestId = typeof rawArgs.requestId === 'string' && rawArgs.requestId.trim() ? rawArgs.requestId.trim() : undefined;
+      const requestId = typeof args.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : undefined;
       if (!requestId) {
         throw new ToolInputError('requestId is required when importing from a public HTTPS URL.', 'requestId', 'missing');
       }
@@ -667,8 +657,8 @@ export async function handlePilotAssetWrite(
         }
       })();
       const name =
-        typeof rawArgs.name === 'string' && rawArgs.name.trim()
-          ? rawArgs.name.trim()
+        typeof args.name === 'string' && args.name.trim()
+          ? args.name.trim()
           : typeof params.name === 'string' && params.name.trim()
             ? params.name.trim()
             : fallbackName;
@@ -686,7 +676,7 @@ export async function handlePilotAssetWrite(
         requestId,
         ...(expectedModality ? { expectedModality } : {}),
         ...(typeof params.targetProjectId === 'string' ? { targetProjectId: params.targetProjectId } : {}),
-        ...(typeof rawArgs.assetId === 'string' ? { targetAssetId: rawArgs.assetId } : {}),
+        ...(typeof args.assetId === 'string' ? { targetAssetId: args.assetId } : {}),
         ...(typeof params.parentVersionId === 'string' ? { parentVersionId: params.parentVersionId } : {}),
       });
       return { result };
@@ -701,8 +691,8 @@ export async function handlePilotAssetWrite(
 
   // action === 'acquire_catalog'
   const catalogId =
-    typeof rawArgs.catalogId === 'string' && rawArgs.catalogId.trim()
-      ? rawArgs.catalogId.trim()
+    typeof args.catalogId === 'string' && args.catalogId.trim()
+      ? args.catalogId.trim()
       : typeof params.catalogId === 'string' && params.catalogId.trim()
         ? params.catalogId.trim()
         : undefined;
@@ -820,8 +810,8 @@ export async function handlePilotAssetWrite(
       throw new CloudError('SERVICE_UNAVAILABLE', 'Design storage is unavailable.', { status: 503, applied: false });
     }
     const requestId =
-      typeof rawArgs.requestId === 'string' && rawArgs.requestId.trim()
-        ? rawArgs.requestId.trim()
+      typeof args.requestId === 'string' && args.requestId.trim()
+        ? args.requestId.trim()
         : undefined;
     if (
       params.expectedRevision !== undefined
@@ -878,7 +868,7 @@ export async function handlePilotAssetWrite(
   );
 }
 
-export async function handlePilotGameProjectReadExtra(
+export async function handlePilotProjectReadExtra(
   ctx: McpDispatchContext,
   ports: McpDomainPorts,
   rawArgs: Args,
@@ -886,9 +876,25 @@ export async function handlePilotGameProjectReadExtra(
   mapGameError: (error: unknown) => unknown,
 ): Promise<{ result: Args; workId?: string }> {
   const def = pilotTurnToolsByName.get('opendesign_project_read')!;
-  const input = normalizeGameKernelArgs('opendesign_project_read', rawArgs) as Args;
-  validateInput(def.inputSchema, input);
+  const design = rawArgs.studio === 'design';
+  const input = design ? rawArgs : normalizeGameKernelArgs('opendesign_project_read', rawArgs) as Args;
+  validateInput(design ? pilotDesignReadSchema : def.inputSchema, input);
   requireScopes(ctx.auth, ['projects:read']);
+
+  if (design) {
+    const id = String(input.projectId).trim();
+    if (!id) throw new ToolInputError('A mounted design projectId is required.', 'projectId', 'missing');
+    const getDesign = ports.pilotGames?.getDesign;
+    if (!getDesign) {
+      throw new CloudError('SERVICE_UNAVAILABLE', 'Design storage is unavailable.', { status: 503, applied: false });
+    }
+    try {
+      const { studio, projectId, access, mount } = await getDesign(claims, id);
+      return { result: { studio, projectId, access, mount }, workId: id };
+    } catch (error) {
+      throw mapGameError(error);
+    }
+  }
 
   const action = String(input.action);
   if (action === 'list') {

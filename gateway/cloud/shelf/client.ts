@@ -17,19 +17,18 @@
  * The OpenGame api pod also needs the `od.powerformer.net/amr-client: "true"` label to pass Shelf's network policy.
  */
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 import type { ShelfClient } from '@powerformer-internal/shelf-sdk';
+import { loadShelfSdkModule } from '../internal-sdk.ts';
 import { runtimeEnv } from '../../../shared/runtime-env.ts';
 import { gameServiceFetch } from './request-context.ts';
 
 export type { ShelfClient };
 
-// Source-only template checks also import this module before npm dependencies are installed.
-// Resolve the SDK's ESM import entry only when a caller actually needs Shelf.
-const require = createRequire(import.meta.url);
+// Source-only template checks and public source installations import this module without the optional SDK.
+// Resolve the SDK's ESM import entry only when a caller actually needs Shelf; a missing SDK throws
+// InternalSdkMissingError with installation guidance.
 export function loadShelfSdk(): typeof import('@powerformer-internal/shelf-sdk') {
-  return require(fileURLToPath(import.meta.resolve('@powerformer-internal/shelf-sdk')));
+  return loadShelfSdkModule();
 }
 
 /** The game page every Shelf project must contain at its root; play starts here. */
@@ -61,16 +60,37 @@ export function shelfAuthorization(env: NodeJS.ProcessEnv): () => Promise<string
   };
 }
 
+const DEFAULT_SHELF_CLIENT_TIMEOUT_MS = 180_000;
+
+/** Timeout for Shelf HTTP/upload requests (overrides SDK default 30s for large library/game writes). */
+function shelfTimeoutMs(env?: NodeJS.ProcessEnv): number {
+  const configured = (env ? runtimeEnv.with(env) : runtimeEnv).number('shelfClientTimeoutMs');
+  return configured !== undefined && Number.isFinite(configured) && configured > 0
+    ? Math.floor(configured)
+    : DEFAULT_SHELF_CLIENT_TIMEOUT_MS;
+}
+
 /** Creates a client from the environment, or returns null when no Shelf address is configured. */
 export function createGameShelfClient(env: NodeJS.ProcessEnv = process.env): ShelfClient | null {
   const baseUrl = shelfAddress(env);
+  const timeoutMs = shelfTimeoutMs(env);
   if (env.SHELF_BASE_URL?.trim() && baseUrl) {
-    return loadShelfSdk().createShelfClient({ baseUrl, fetch: gameServiceFetch, getAuthorization: shelfAuthorization(env) });
+    return loadShelfSdk().createShelfClient({
+      baseUrl,
+      timeoutMs,
+      fetch: gameServiceFetch,
+      getAuthorization: shelfAuthorization(env),
+    });
   }
   const token = runtimeEnv.with(env).get('shelfServiceToken');
   if (!baseUrl && !token) return null;
   if (!baseUrl || !token) throw new Error('Shelf requires both a service URL and a service token');
-  return loadShelfSdk().createShelfClient({ baseUrl, fetch: gameServiceFetch, getAuthorization: () => `Bearer ${token}` });
+  return loadShelfSdk().createShelfClient({
+    baseUrl,
+    timeoutMs,
+    fetch: gameServiceFetch,
+    getAuthorization: () => `Bearer ${token}`,
+  });
 }
 
 let shared: ShelfClient | null | undefined;

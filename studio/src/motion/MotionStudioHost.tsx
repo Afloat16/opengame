@@ -1,8 +1,8 @@
 import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip';
-import { EditorLayoutMenu } from "./EditorLayoutMenu";
+import { EditorLayoutMenu, useEditorLayout } from "./EditorLayoutMenu";
 import { StudioErrorBoundary } from '../components/StudioErrorBoundary';
 import { I18nProvider, useI18n } from "../i18n/I18n";
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useStudioShellContext } from '../contexts/StudioContext';
 import { TimelineHistoryButtons } from '../components/TimelineHistoryButtons';
 import { MotionHistoryPopover } from './MotionHistoryPopover';
@@ -18,12 +18,15 @@ import { usePlayerStore } from '../player/store/playerStore';
 import { workspacePresentation } from '../../../shared/workspace-url';
 import { WorkspaceProject } from './WorkspaceProject';
 import { ProjectAgentAction } from './ProjectAgentAction';
+import { getSuperAgentMotionEmbedConfig, SA_MOTION_TOOLBAR_EVENT, type MotionToolbarHost } from './superAgentMotionBridge';
 import { WorkspaceSaveStatus } from './WorkspaceSaveStatus';
 import {
   recordPerformanceMetric,
   setObservabilityContext,
 } from '@openmotion/observability/browser';
 import { trackMotion } from './tracking';
+import { trackV2WorkLoadFinished } from './trackingV2';
+import { sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
 import { installEditorTracking, openTemplateFields, projectFields, projectScaleFields, setProjectTemplate } from './editorTracking';
 import { OpenMotionAgentTools } from './OpenMotionAgentTools';
 import { bindThumbnailPageLifecycle } from '../player/lib/thumbnailPageLifecycle';
@@ -57,7 +60,7 @@ export function MotionEditorFrame({ children }: { children: ReactNode }) {
     if (chrome?.settingsOpen) usePlayerStore.getState().requestPlayback(false);
   }, [chrome?.settingsOpen]);
   const saving = useSyncExternalStore(subscribeStudioEditSaving, isStudioEditSaving, isStudioEditSaving);
-  const load = useRef({ id: crypto.randomUUID(), sent: false });
+  const load = useRef({ id: crypto.randomUUID(), started: performance.now(), sent: false });
   // The workspace catalogue already says which template a project came from; exports are attributed to it.
   const templateId = chrome?.workspace.projects.find(project => project.id === projectId)?.templateId;
   useEffect(() => { setProjectTemplate(templateId); return () => setProjectTemplate(undefined); }, [templateId]);
@@ -68,7 +71,7 @@ export function MotionEditorFrame({ children }: { children: ReactNode }) {
     setProjectTemplate(templateId);
     // Whatever is in memory right now; the timeline and file tree are usually still loading, so `unknown`.
     const player = usePlayerStore.getState();
-    const loadDurationMs = Math.min(86_400_000, Math.round(performance.now()));
+    const loadDurationMs = Math.min(86_400_000, Math.max(0, Math.round(performance.now() - load.current.started)));
     const embedded = workspacePresentation(location.search).embedded;
     const project = projectFields(projectId);
     recordPerformanceMetric('openmotion.studio.load_ms', loadDurationMs, {
@@ -81,6 +84,20 @@ export function MotionEditorFrame({ children }: { children: ReactNode }) {
     void trackMotion('studio_load_result', { load_id: load.current.id, outcome: 'success',
       embedded, duration_ms: loadDurationMs, ...project,
       ...projectScaleFields(player.timelineReady ? player.elements.length : undefined), ...openTemplateFields() });
+    const v2WorkId = sanitizeV2EntityId(projectId);
+    if (v2WorkId) {
+      trackV2WorkLoadFinished(
+        {
+          load_id: load.current.id,
+          work_id: v2WorkId,
+          load_scene: 'studio_preview',
+          is_owner_view: true,
+          outcome: 'success',
+          duration_ms: loadDurationMs,
+        },
+        { studio: 'motion', workType: 'motion', traceId: load.current.id },
+      );
+    }
   }, []);
   // Cloud server-side exports run asynchronously on worker-render against an immutable frozen
   // snapshot, so keep autosave and project switching available unless an in-tab browser-local
@@ -138,11 +155,23 @@ function HistoryRestoreFeedback() {
 
 function WorkspaceHistoryActions() {
   const operation = useMotionHistoryOperation();
-  return <div className="motion-history-actions motion-header-history-actions">
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    if (!getSuperAgentMotionEmbedConfig()) return;
+    const query = window.matchMedia('(max-width: 420px)');
+    const update = () => setCompact(query.matches);
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  const editActions = (
     <div className="motion-history-actions">
       <TimelineHistoryButtons canUndo={operation.busy ? false : undefined} canRedo={operation.busy ? false : undefined} />
     </div>
-    <MotionHistoryPopover />
+  );
+  return <div className="motion-history-actions motion-header-history-actions">
+    {!compact && editActions}
+    <MotionHistoryPopover actions={compact ? editActions : null} />
   </div>;
 }
 
@@ -151,14 +180,48 @@ function WorkspaceHeaderActions() {
   return <>{chrome?.projectNavigation}<WorkspaceSaveStatus /></>;
 }
 
+const ViewerHasLayoutMenu = createContext(false);
+
+function WorkspaceLayoutMenu() {
+  return useContext(ViewerHasLayoutMenu) ? null : <EditorLayoutMenu />;
+}
+
+function EmbeddedMotionHeader({ children }: { children: ReactNode }) {
+  const slot = useRef<HTMLDivElement>(null);
+  const [hasMenu, setHasMenu] = useState(false);
+  const { disabled, selectedPreset, selectPreset } = useEditorLayout();
+  useLayoutEffect(() => {
+    const frame = window.frameElement;
+    if (!frame || !slot.current) return;
+    // Only viewers providing a More menu claim the layout controls.
+    const event = new CustomEvent<MotionToolbarHost>(SA_MOTION_TOOLBAR_EVENT, {
+      cancelable: true,
+      detail: { slot: slot.current, layout: { disabled, selectedPreset, selectPreset } },
+    });
+    setHasMenu(!frame.dispatchEvent(event));
+    return () => { frame.dispatchEvent(new CustomEvent(SA_MOTION_TOOLBAR_EVENT, { detail: null })); };
+  }, [disabled, selectedPreset, selectPreset]);
+  return (
+    <div className="motion-embedded-header">
+      <div className="motion-viewer-tools" ref={slot} />
+      <ViewerHasLayoutMenu.Provider value={hasMenu}>{children}</ViewerHasLayoutMenu.Provider>
+    </div>
+  );
+}
+
+function MotionHeaderFrame({ children }: { children: ReactNode }) {
+  return getSuperAgentMotionEmbedConfig() ? <EmbeddedMotionHeader>{children}</EmbeddedMotionHeader> : <>{children}</>;
+}
+
 export const motionEditorHost: StudioHost = {
+  HeaderFrame: MotionHeaderFrame,
   mvpEditor: true,
   headerActions: <WorkspaceHeaderActions />,
   projectLabel: <WorkspaceProject />,
   communityAction: <></>,
   historyActions: <WorkspaceHistoryActions />,
   previewAction: <></>,
-  windowMenu: <EditorLayoutMenu />,
+  windowMenu: <WorkspaceLayoutMenu />,
   projectAction: <ProjectAgentAction />,
   themeToggle: false,
 
