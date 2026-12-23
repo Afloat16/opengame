@@ -3,7 +3,7 @@ import type { GalleryTemplate, TemplatePage } from '../../../shared/catalog';
 import { designRoutes, type DesignSkillSummary, type DesignTemplateSummary } from '../../../shared/design-project';
 import type { SuperAgentResourceAttachment } from '../../../shared/super-agent';
 import { designClient } from '../design/designClient';
-import { readCachedCoveredTemplates } from '../motion/useCoveredTemplates';
+import { readCachedCoveredTemplates, validTemplatePage } from '../motion/useCoveredTemplates';
 import { motionApi } from '../motion/useWorkspace';
 
 export function assetAttachments(assets: LibraryAsset[]): SuperAgentResourceAttachment[] {
@@ -40,7 +40,7 @@ export async function loadCloudMotionTemplatesForMention(locale: string, searchQ
   const query = new URLSearchParams({ category: 'all', covered: 'true', limit: '60', offset: '0', locale });
   if (searchQuery) query.set('query', searchQuery);
   const page = await motionApi<TemplatePage>(`/template-catalog?${query}`);
-  return Array.isArray(page?.items) ? page.items : [];
+  return validTemplatePage(page) ? page.items : [];
 }
 
 export function designTemplateToAttachment(tpl: DesignTemplateSummary): SuperAgentResourceAttachment {
@@ -67,14 +67,18 @@ export function designSkillToAttachment(skill: DesignSkillSummary): SuperAgentRe
   };
 }
 
-export async function loadPublicDesignTemplates(): Promise<SuperAgentResourceAttachment[]> {
-  const out: SuperAgentResourceAttachment[] = [];
+export async function loadDesignTemplateSummaries(): Promise<DesignTemplateSummary[]> {
+  const out: DesignTemplateSummary[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < 10; page += 1) {
     const res = await designClient.listTemplates({ limit: 200, cursor });
-    out.push(...res.items.map(designTemplateToAttachment));
+    out.push(...res.items);
     if (!res.nextCursor) break;
     cursor = res.nextCursor;
   }
   return out;
+}
+
+export async function loadPublicDesignTemplates(): Promise<SuperAgentResourceAttachment[]> {
+  return (await loadDesignTemplateSummaries()).map(designTemplateToAttachment);
 }

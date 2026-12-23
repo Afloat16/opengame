@@ -16,7 +16,6 @@ import {
 import {
   sanitizeV2EntityId,
   sanitizeV2ShortText,
-  sanitizeV2UpstreamErrorCode,
 } from '../../../tracking/v2/contract.ts';
 import type {
   V2FailureCategory,
@@ -27,6 +26,16 @@ import type {
   V2Studio,
   V2WorkType,
 } from '../../../tracking/v2/enums.ts';
+import {
+  classifyPilotMediaFailure,
+  extractPilotUpstreamErrorCode,
+  readPilotRecordString as readString,
+} from './media-tracking-errors.ts';
+import {
+  resolvePilotMediaDurationMs,
+  type PilotObservedRemoteCompletion,
+} from './media-timing.ts';
+export type { PilotObservedRemoteCompletion };
 
 export interface PilotMediaBoundProject {
   readonly projectId: string;
@@ -57,6 +66,10 @@ export interface PilotMediaGenerationInput {
   readonly touchedGameIds?: ReadonlySet<string>;
   readonly touchedMotionIds?: ReadonlySet<string>;
   readonly touchedDesignIds?: ReadonlySet<string>;
+  /** Previously observed model IDs keyed by Pilot jobId / requestId so later poll reads preserve model identity. */
+  readonly knownModelsByJobId?: ReadonlyMap<string, string>;
+  /** BFF-observed upstream AMR completion timestamps keyed strictly by `remoteTaskId` (OPEND-7941). */
+  readonly knownRemoteCompletedAtByTaskId?: ReadonlyMap<string, PilotObservedRemoteCompletion>;
 }
 
 const PILOT_BUILTIN_MEDIA_TOOLS = new Set([
@@ -72,7 +85,6 @@ export function isPilotBuiltinMediaTool(tool: string): boolean {
 
 const MOUNTED_PROJECT_PATH_RE = /^(?:\/?workspace\/)?projects\/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,199})(?:\/|$)/i;
 const STANDALONE_EXPORT_PATH_RE = /^(?:\/?workspace\/)?exports(?:\/|$)/i;
-const AMR_MEDIA_ERROR_RE = /\[media_error:([a-z0-9_]+)\]/i;
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|svg)$/i;
 const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|m4a|flac|aac|opus)$/i;
@@ -85,37 +97,91 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function readString(obj: Record<string, unknown> | null, key: string): string | undefined {
-  if (!obj) return undefined;
-  const val = obj[key];
-  return typeof val === 'string' && val.trim() ? val.trim() : undefined;
-}
+const THREE_D_CAPABILITY_IDS = new Set(['3d-asset', '3d-world']);
+const VIDEO_CAPABILITY_IDS = new Set([
+  'text-to-video',
+  'image-to-video',
+  'camera-control',
+  'multi-shot',
+  'native-audio',
+  'start-end-frames',
+  'omni-reference',
+  'video-edit',
+  'video-extend',
+  'video-upscale-4k',
+  'motion-control',
+  'lipsync',
+  'digital-human',
+]);
+const AUDIO_CAPABILITY_IDS = new Set([
+  'music',
+  'sound-effects',
+  'speech',
+  'voice-clone',
+  'voice-changer',
+  'dubbing',
+  'stems',
+  'audio-speech',
+  'audio-music',
+  'audio-sound-effects',
+]);
+const IMAGE_CAPABILITY_IDS = new Set([
+  'text-to-image',
+  'image-edit',
+  'remove-background',
+  'image-blend',
+  'relight',
+  'character',
+  'shot-image',
+  'inpainting',
+  'expand-image',
+  'upscale-4k',
+  'batch-set',
+  'image-layers',
+]);
 
 function modalityFromCapabilityId(capabilityId: string | undefined): V2Modality | null {
   if (!capabilityId) return null;
-  const lower = capabilityId.toLowerCase();
-  if (lower === 'asr-transcribe' || lower.includes('transcribe')) return null;
-  if (lower.includes('3d') || lower.includes('world') || lower.includes('mesh') || lower.includes('rig')) {
+  const normalized = capabilityId.trim().toLowerCase().replace(/_/g, '-');
+  if (!normalized) return null;
+  if (normalized === 'asr-transcribe' || normalized.includes('transcribe')) return null;
+  if (THREE_D_CAPABILITY_IDS.has(normalized)) return '3d';
+  if (VIDEO_CAPABILITY_IDS.has(normalized)) return 'video';
+  if (AUDIO_CAPABILITY_IDS.has(normalized)) return 'audio';
+  if (IMAGE_CAPABILITY_IDS.has(normalized)) return 'image';
+  if (
+    normalized.includes('3d') ||
+    normalized.includes('world') ||
+    normalized.includes('mesh') ||
+    normalized.includes('rig')
+  ) {
     return '3d';
   }
   if (
-    lower.includes('audio') ||
-    lower.includes('music') ||
-    lower.includes('speech') ||
-    lower.includes('sound') ||
-    lower.includes('sfx') ||
-    lower.includes('tts')
+    normalized.includes('native-audio') ||
+    normalized.includes('video') ||
+    normalized.includes('motion')
+  ) {
+    return 'video';
+  }
+  if (
+    normalized.includes('audio') ||
+    normalized.includes('music') ||
+    normalized.includes('speech') ||
+    normalized.includes('sound') ||
+    normalized.includes('sfx') ||
+    normalized.includes('tts') ||
+    normalized.includes('voice')
   ) {
     return 'audio';
   }
-  if (lower.includes('video') || lower.includes('motion')) return 'video';
   if (
-    lower.includes('image') ||
-    lower.includes('img') ||
-    lower.includes('sprite') ||
-    lower.includes('texture') ||
-    lower.includes('cutout') ||
-    lower.includes('upscale')
+    normalized.includes('image') ||
+    normalized.includes('img') ||
+    normalized.includes('sprite') ||
+    normalized.includes('texture') ||
+    normalized.includes('cutout') ||
+    normalized.includes('upscale')
   ) {
     return 'image';
   }
@@ -145,7 +211,9 @@ function resolveModalityAndCapability(
 
   if (rawKind === 'image') return { modality: 'image', ...(explicitCapability ? { capabilityId: explicitCapability } : {}) };
   if (rawKind === 'video') return { modality: 'video', ...(explicitCapability ? { capabilityId: explicitCapability } : {}) };
-  if (rawKind === '3d') return { modality: '3d', ...(explicitCapability ? { capabilityId: explicitCapability } : {}) };
+  if (rawKind === '3d' || rawKind === '3d_generations' || rawKind === 'world_generations') {
+    return { modality: '3d', ...(explicitCapability ? { capabilityId: explicitCapability } : {}) };
+  }
   if (rawKind === 'audio') return { modality: 'audio', ...(explicitCapability ? { capabilityId: explicitCapability } : {}) };
   if (rawKind === 'audio_speech' || rawKind === 'audio_music' || rawKind === 'audio_sound_effects') {
     return { modality: 'audio', capabilityId: explicitCapability ?? rawKind };
@@ -188,13 +256,96 @@ function resolveModalityAndCapability(
   return null;
 }
 
+function readKnownModelString(obj: Record<string, unknown> | null): string | undefined {
+  if (!obj) return undefined;
+  const directKeys = [
+    'model',
+    'modelId',
+    'model_id',
+    'resolvedModel',
+    'resolved_model',
+    'selectedModel',
+    'selected_model',
+    'providerModel',
+    'provider_model',
+  ];
+  for (const key of directKeys) {
+    const val = readString(obj, key);
+    if (val && val.toLowerCase() !== 'unknown') return val;
+  }
+  const nestedKeys = ['executor', 'request', 'input', 'parameters', 'options', 'metadata', 'quote', 'details'];
+  for (const nestedKey of nestedKeys) {
+    const nested = asRecord(obj[nestedKey]);
+    if (!nested) continue;
+    for (const key of directKeys) {
+      const val = readString(nested, key);
+      if (val && val.toLowerCase() !== 'unknown') return val;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Remember model identities observed on `opendesign_capability_run` / `opendesign_job_read` /
+ * `opendesign_job_write` tool calls so subsequent terminal polls preserve `model_id` instead of
+ * falling back to `unknown` (OPEND-7004).
+ */
+export function recordPilotMediaJobModels(input: {
+  tool: string;
+  args?: Record<string, unknown>;
+  output?: unknown;
+  map: Map<string, string>;
+}): void {
+  if (!PILOT_BUILTIN_MEDIA_TOOLS.has(input.tool)) return;
+  const args = asRecord(input.args);
+  const outputObj = parseJsonRecordIfText(input.output);
+  const argsModel = readKnownModelString(args);
+  const topModel = readKnownModelString(outputObj) ?? argsModel;
+
+  const remember = (id: string | undefined, model: string | undefined) => {
+    if (!id || !model) return;
+    const cleanId = id.trim();
+    const cleanModel = model.trim();
+    if (!cleanId || !cleanModel || cleanModel.toLowerCase() === 'unknown') return;
+    input.map.set(cleanId, cleanModel);
+  };
+
+  if (input.tool === 'opendesign_capability_run') {
+    remember(readString(args, 'requestId'), topModel);
+    remember(readString(outputObj, 'jobId') ?? readString(outputObj, 'id'), topModel);
+  }
+  const singleJob = asRecord(outputObj?.job);
+  if (singleJob) {
+    const jobModel = readKnownModelString(singleJob) ?? topModel;
+    remember(readString(singleJob, 'id') ?? readString(singleJob, 'jobId'), jobModel);
+    remember(readString(singleJob, 'requestId'), jobModel);
+  }
+  if (Array.isArray(outputObj?.jobs)) {
+    for (const item of outputObj.jobs) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const jobModel = readKnownModelString(rec) ?? (input.tool === 'opendesign_capability_run' ? argsModel : undefined);
+      remember(readString(rec, 'id') ?? readString(rec, 'jobId'), jobModel);
+      remember(readString(rec, 'requestId'), jobModel);
+    }
+  }
+}
+
 function splitPilotModelIdentity(rawModel: string | undefined): {
   modelProvider: string;
   modelId: string;
 } {
   const safe = rawModel ? sanitizeV2ShortText(rawModel, 128) : undefined;
-  if (!safe) {
+  if (!safe || safe.toLowerCase() === 'unknown') {
     return { modelProvider: 'amr_media', modelId: 'unknown' };
+  }
+  const colonIdx = safe.indexOf(':');
+  if (colonIdx > 0 && colonIdx < safe.length - 1 && !safe.includes('/')) {
+    const prefix = safe.slice(0, colonIdx).toLowerCase();
+    const bare = safe.slice(colonIdx + 1).trim();
+    if ((prefix === 'opendesign' || prefix === 'account') && bare) {
+      return { modelProvider: 'amr_media', modelId: bare };
+    }
   }
   const slashIdx = safe.indexOf('/');
   if (slashIdx > 0 && slashIdx < safe.length - 1) {
@@ -202,246 +353,6 @@ function splitPilotModelIdentity(rawModel: string | undefined): {
     return { modelProvider: provider, modelId: safe };
   }
   return { modelProvider: 'amr_media', modelId: safe };
-}
-
-const PILOT_INTERNAL_ERROR_CODES = new Set([
-  'capability_run_failed',
-  'job_read_failed',
-  'job_write_failed',
-  'outbound_host_denied',
-  'paid_generation_forbidden',
-  'paid_media_forbidden',
-  'storage_failed',
-  'media_save_failed',
-  'project_write_failed',
-  'write_failed',
-  'media_api_disabled',
-  'aborted',
-  'cancelled',
-  'canceled',
-]);
-
-function readHttpStatus(obj: Record<string, unknown> | null): number | undefined {
-  if (!obj) return undefined;
-  const raw = obj.httpStatus ?? obj.status;
-  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599
-    ? raw
-    : undefined;
-}
-
-function extractPilotUpstreamErrorCode(
-  record: Record<string, unknown> | null,
-  httpStatus?: number,
-): string | undefined {
-  const rawCode = readString(record, 'errorCode') ?? readString(record, 'code');
-  const sanitized = sanitizeV2UpstreamErrorCode(rawCode);
-  if (sanitized && !PILOT_INTERNAL_ERROR_CODES.has(sanitized)) {
-    return sanitized;
-  }
-  const status = httpStatus ?? readHttpStatus(record);
-  if (status !== undefined) {
-    return sanitizeV2UpstreamErrorCode(`http_${status}`);
-  }
-  return undefined;
-}
-
-function classifyPilotMediaFailure(
-  outputObj: Record<string, unknown> | null,
-  rawErrorText: string,
-): {
-  outcome: V2Outcome;
-  failureStage?: V2GenerationFailureStage;
-  failureCode?: V2GenerationFailureCode;
-  failureCategory?: V2FailureCategory;
-} {
-  const lower = rawErrorText.toLowerCase();
-  const httpStatus = readHttpStatus(outputObj);
-  const explicitCategory = (
-    readString(outputObj, 'errorCategory') ??
-    readString(outputObj, 'category') ??
-    AMR_MEDIA_ERROR_RE.exec(rawErrorText)?.[1] ??
-    ''
-  ).toLowerCase();
-  const explicitCode = (
-    readString(outputObj, 'errorCode') ??
-    readString(outputObj, 'code') ??
-    ''
-  ).toLowerCase();
-
-  if (
-    explicitCategory === 'aborted' ||
-    explicitCategory === 'cancelled' ||
-    explicitCategory === 'canceled' ||
-    explicitCode === 'aborted' ||
-    explicitCode === 'cancelled' ||
-    explicitCode === 'canceled'
-  ) {
-    return { outcome: 'cancelled' };
-  }
-
-  // Storage / sandbox filesystem save failures (e.g., EACCES / EXDEV / cross-mount rename).
-  if (
-    lower.includes('eacces') ||
-    lower.includes('exdev') ||
-    lower.includes('failed to create assets directory') ||
-    lower.includes('cross-mount') ||
-    lower.includes('storage_failed') ||
-    explicitCode === 'media_save_failed' ||
-    explicitCode.includes('storage') ||
-    explicitCode.includes('write_failed')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'save',
-      failureCode: 'storage_failed',
-      failureCategory: 'infra',
-    };
-  }
-
-  if (
-    explicitCategory === 'insufficient_quota' ||
-    explicitCode === 'insufficient_balance' ||
-    explicitCode === 'insufficient_quota' ||
-    lower.includes('insufficient_quota') ||
-    lower.includes('insufficient balance')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'insufficient_balance',
-      failureCategory: 'user',
-    };
-  }
-
-  if (
-    explicitCategory === 'permission_denied' ||
-    explicitCode === 'paid_generation_forbidden' ||
-    explicitCode === 'paid_media_forbidden' ||
-    lower.includes('permission_denied') ||
-    lower.includes('paid_generation_forbidden') ||
-    lower.includes('entitlement')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'entitlement_required',
-      failureCategory: 'user',
-    };
-  }
-
-  if (
-    explicitCategory === 'content_policy_violation' ||
-    lower.includes('content_policy') ||
-    lower.includes('safety policy')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'policy_blocked',
-      failureCategory: 'policy',
-    };
-  }
-
-  if (
-    explicitCategory === 'invalid_parameters' ||
-    explicitCode === 'invalid_request' ||
-    explicitCode === 'invalid_parameters' ||
-    lower.includes('invalid_parameters') ||
-    lower.includes('parameter validation failed')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'validation',
-      failureCode: 'invalid_input',
-      failureCategory: 'product',
-    };
-  }
-
-  if (
-    explicitCode === 'tier_limit_exceeded' ||
-    explicitCode === 'video_concurrency_limit_exceeded' ||
-    explicitCode === 'tenant_concurrency' ||
-    explicitCode === 'concurrency_limit' ||
-    explicitCode === 'concurrency_limit_exceeded' ||
-    explicitCode.includes('tier_limit') ||
-    lower.includes('tier_limit')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'rate_limited',
-      failureCategory: 'user',
-    };
-  }
-
-  if (
-    explicitCode === 'provider_concurrency_exceeded' ||
-    explicitCode === 'upstream_rate_limited' ||
-    explicitCode === 'rate_limited' ||
-    explicitCode === 'too_many_requests' ||
-    httpStatus === 429 ||
-    lower.includes('provider_concurrency') ||
-    lower.includes('rate_limit') ||
-    lower.includes('too many requests')
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'rate_limited',
-      failureCategory: 'upstream',
-    };
-  }
-
-  if (explicitCategory === 'timeout' || lower.includes('timed out') || lower.includes('timeout')) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'upstream_timeout',
-      failureCategory: 'upstream',
-    };
-  }
-
-  if (lower.includes('download') && (lower.includes('failed') || lower.includes('rejected'))) {
-    return {
-      outcome: 'failure',
-      failureStage: 'download',
-      failureCode: 'download_failed',
-      failureCategory: 'infra',
-    };
-  }
-
-  if (explicitCategory === 'media_api_disabled' || explicitCode === 'media_api_disabled') {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'internal_error',
-      failureCategory: 'infra',
-    };
-  }
-
-  if (
-    explicitCategory === 'model_unavailable' ||
-    explicitCategory === 'provider_error' ||
-    explicitCategory === 'upstream_error' ||
-    explicitCode === 'provider_error' ||
-    explicitCode === 'model_unavailable' ||
-    explicitCode === 'remote_task_failed' ||
-    (httpStatus !== undefined && httpStatus >= 500)
-  ) {
-    return {
-      outcome: 'failure',
-      failureStage: 'upstream',
-      failureCode: 'upstream_error',
-      failureCategory: 'upstream',
-    };
-  }
-
-  return {
-    outcome: 'failure',
-    failureStage: 'upstream',
-    failureCode: 'unknown_error',
-    failureCategory: 'product',
-  };
 }
 
 function projectToWorkContext(project: PilotMediaBoundProject): {
@@ -593,11 +504,20 @@ function buildGenerationFinishedEvent(
   const resolvedModality = resolveModalityAndCapability(params.args, params.record, params.rawErrorText);
   if (!resolvedModality) return null;
 
+  const lookupJobIds = [
+    readString(params.record, 'id'),
+    readString(params.record, 'jobId'),
+    readString(params.record, 'requestId'),
+    readString(params.args, 'jobId'),
+    readString(params.args, 'requestId'),
+  ].filter((value): value is string => Boolean(value));
+  const rememberedModel = input.knownModelsByJobId
+    ? lookupJobIds.map((id) => input.knownModelsByJobId!.get(id)).find((value): value is string => Boolean(value))
+    : undefined;
   const { modelProvider, modelId } = splitPilotModelIdentity(
-    readString(params.record, 'model') ??
-      readString(params.record, 'modelId') ??
-      readString(params.args, 'model') ??
-      readString(params.args, 'modelId'),
+    readKnownModelString(params.record) ??
+      readKnownModelString(params.args) ??
+      rememberedModel,
   );
   const workCtx = resolvePilotMediaWorkContext(params.args, params.record, input);
   const safeWorkId = workCtx.workId ? sanitizeV2EntityId(workCtx.workId) : undefined;
@@ -731,12 +651,10 @@ export function extractPilotMediaGenerationEvents(
         : terminalState === 'cancelled'
           ? { outcome: 'cancelled' as const }
           : classifyPilotMediaFailure(job, rawErrorText);
-    const createdAt = typeof job.createdAt === 'number' && Number.isFinite(job.createdAt) ? job.createdAt : null;
-    const updatedAt = typeof job.updatedAt === 'number' && Number.isFinite(job.updatedAt) ? job.updatedAt : null;
-    const jobDurationMs =
-      createdAt !== null && updatedAt !== null && updatedAt >= createdAt
-        ? updatedAt - createdAt
-        : input.durationMs;
+    const jobDurationMs = resolvePilotMediaDurationMs({
+      job, outputObj, jobCount: jobRecords.length, fallbackDurationMs: input.durationMs,
+      failureStage: outcomeInfo.failureStage, knownRemoteCompletedAtByTaskId: input.knownRemoteCompletedAtByTaskId,
+    });
 
     const event = buildGenerationFinishedEvent(input, {
       generationKey,
@@ -768,7 +686,8 @@ export function extractPilotMediaGenerationEvents(
       generationKey: `job:${rawJobId}`,
       args,
       record: outputObj,
-      outcomeInfo: classifyPilotMediaFailure(outputObj, rawErrorText),
+      // No job was created, so a content-policy refusal here rejected the input.
+      outcomeInfo: classifyPilotMediaFailure(outputObj, rawErrorText, 'submit'),
       rawErrorText,
       durationMs: input.durationMs,
     });

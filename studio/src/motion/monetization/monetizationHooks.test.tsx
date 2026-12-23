@@ -25,7 +25,7 @@ import { StudioFreeGateCard } from './StudioFreeGateCard';
 import { V2RouteContext } from '../../router/V2RouteContext';
 import { trackMotion } from '../tracking';
 import { clearActiveTemplateAttribution, rememberActiveTemplateAttribution } from '../entitlementAttribution';
-import { configureTrackingV2, flushTrackingV2, resetTrackingV2ForTests } from '../trackingV2';
+import { clearV2ActivePageContext, configureTrackingV2, flushTrackingV2, resetTrackingV2ForTests, syncV2ActivePageContext } from '../trackingV2';
 import { buildBrowserTrackingRuntimeConfig } from '../../../../shared/tracking-runtime-config.ts';
 
 vi.mock('../tracking', () => ({ trackMotion: vi.fn(async () => 'queued') }));
@@ -46,6 +46,7 @@ describe('OpenGame monetization attribution & gate hooks', () => {
 
   beforeEach(() => {
     vi.mocked(trackMotion).mockClear();
+    clearV2ActivePageContext();
     closeMonetizationGate();
     container = document.createElement('div');
     document.body.append(container);
@@ -56,6 +57,7 @@ describe('OpenGame monetization attribution & gate hooks', () => {
     act(() => root.unmount());
     container.remove();
     closeMonetizationGate();
+    clearV2ActivePageContext();
   });
 
   it('carries 4D od_* OpenGame attribution on checkout links without utm_* params while keeping raw click entry_id', () => {
@@ -70,30 +72,37 @@ describe('OpenGame monetization attribution & gate hooks', () => {
     expect(url.searchParams.has('utm_campaign')).toBe(false);
   });
 
-  it('matches gateway balance-too-low and concurrency errors without hardcoding studioId=game while ignoring 503 outages', () => {
+  it('matches gateway balance-too-low and concurrency errors with active studio attribution while ignoring 503 outages', () => {
     const balance402 = detectMonetizationGateFromError({ status: 402 });
-    expect(balance402).toMatchObject({ kind: 'balance', reason: 'insufficient_balance' });
-    expect(balance402?.studioId).toBeUndefined();
+    expect(balance402).toMatchObject({ kind: 'balance', reason: 'insufficient_balance', studioId: 'game' });
 
     const balanceCode = detectMonetizationGateFromError({ code: 'BALANCE_LOW' });
-    expect(balanceCode).toMatchObject({ kind: 'balance', reason: 'insufficient_balance' });
-    expect(balanceCode?.studioId).toBeUndefined();
+    expect(balanceCode).toMatchObject({ kind: 'balance', reason: 'insufficient_balance', studioId: 'game' });
 
     const balanceMsg = detectMonetizationGateFromError({ message: 'Your OpenDesign balance is too low for this request. Top up, then try again.' });
-    expect(balanceMsg).toMatchObject({ kind: 'balance', reason: 'insufficient_balance' });
-    expect(balanceMsg?.studioId).toBeUndefined();
+    expect(balanceMsg).toMatchObject({ kind: 'balance', reason: 'insufficient_balance', studioId: 'game' });
 
     const quota = detectMonetizationGateFromError({ code: 'quota_exceeded' });
-    expect(quota).toMatchObject({ kind: 'balance', reason: 'quota_exceeded' });
-    expect(quota?.studioId).toBeUndefined();
+    expect(quota).toMatchObject({ kind: 'balance', reason: 'quota_exceeded', studioId: 'game' });
 
     const concurrency = detectMonetizationGateFromError({ code: 'concurrency_limit' });
-    expect(concurrency).toMatchObject({ kind: 'concurrency', reason: 'concurrency_limit' });
-    expect(concurrency?.studioId).toBeUndefined();
+    expect(concurrency).toMatchObject({ kind: 'concurrency', reason: 'concurrency_limit', studioId: 'game' });
 
     const videoConcurrency = detectMonetizationGateFromError({ code: 'video_concurrency_limit_exceeded' });
-    expect(videoConcurrency).toMatchObject({ kind: 'concurrency', reason: 'concurrency_limit' });
-    expect(videoConcurrency?.studioId).toBeUndefined();
+    expect(videoConcurrency).toMatchObject({ kind: 'concurrency', reason: 'concurrency_limit', studioId: 'game' });
+
+    syncV2ActivePageContext({ page: 'studio', studio: 'motion', workType: 'motion' });
+    expect(detectMonetizationGateFromError({ status: 402 })).toMatchObject({
+      kind: 'balance',
+      reason: 'insufficient_balance',
+      studioId: 'motion',
+    });
+    expect(detectMonetizationGateFromError({ status: 402 }, { studioId: 'video' })).toMatchObject({
+      kind: 'balance',
+      reason: 'insufficient_balance',
+      studioId: 'video',
+    });
+    clearV2ActivePageContext();
 
     const exploreConcurrency = detectMonetizationGateFromError(
       { code: 'concurrency_limit_exceeded' },
@@ -523,6 +532,49 @@ describe('OpenGame monetization attribution & gate hooks', () => {
     await act(async () => openBalanceGate({ reason: 'quota_exceeded', mediaFailure: true, hookId: 'failure_card_tier_upgrade' }));
     expect(cta().textContent).toBe('Upgrade plan');
     expect(new URL(cta().href).searchParams.get('od_entry_source')).toBe('failure_card_tier_upgrade');
+  });
+
+  it('routes hosted cloud media top-up through workspace-bound /auth/upgrade-handoff instead of unbound dashboard (OPEND-6830)', async () => {
+    const { setCachedCloudDisklessMode } = await import('../../utils/cloudRuntime');
+    const { resetAccountSummaryCacheForTest } = await import('../AccountSettings');
+    const { setHostedSubscriptionAccount } = await import('../accountOffer');
+    const { gatewayRequest } = await import('../gatewayClient');
+    const mockGateway = vi.mocked(gatewayRequest);
+    const prevImpl = mockGateway.getMockImplementation();
+    setCachedCloudDisklessMode(true);
+    resetAccountSummaryCacheForTest();
+    mockGateway.mockImplementation(async (route: string) => {
+      if (route.startsWith('account/summary')) {
+        return {
+          authenticated: true,
+          authMode: 'oidc',
+          user: { id: 'u_6830', appUserId: 'usr_qa_6830' },
+          activeWorkspace: { id: 'local_ws_6830', externalWorkspaceId: 'ws_qa_6830' },
+          billing: { plan: 'free', availableBalanceUsd: '0.00' },
+        };
+      }
+      return { state: 'signed-in', plan: 'free', balance: '0.00' };
+    });
+    try {
+      await act(async () => {
+        root.render(<I18nProvider initialLocale="en"><MonetizationGateModal /></I18nProvider>);
+      });
+      await act(async () => openBalanceGate({ reason: 'insufficient_balance', mediaFailure: true }));
+      const cta = document.querySelector<HTMLAnchorElement>('[data-testid="monetization-gate-cta"]')!;
+      expect(cta.textContent).toBe('Top up credits');
+      const url = new URL(cta.href, window.location.origin);
+      expect(url.pathname).toBe('/auth/upgrade-handoff');
+      expect(url.searchParams.get('targetPath')).toBe('/dashboard');
+      expect(url.searchParams.get('billing')).toBe('recharge');
+      expect(url.searchParams.get('requireAuth')).toBe('1');
+      expect(url.searchParams.get('expectedAppUserId')).toBe('usr_qa_6830');
+      expect(url.searchParams.get('expectedExternalWorkspaceId')).toBe('ws_qa_6830');
+    } finally {
+      if (prevImpl) mockGateway.mockImplementation(prevImpl);
+      resetAccountSummaryCacheForTest();
+      setHostedSubscriptionAccount(null);
+      setCachedCloudDisklessMode(null);
+    }
   });
 
   it('opens subscription usage for an Ultra media quota failure', async () => {

@@ -11,7 +11,6 @@ import { RemixIcon } from '../icons/RemixIcons';
 import { AssetHoverVideo } from './AssetHoverVideo';
 import { ExploreShelf } from './ExploreShelf';
 import {
-  bundledGames,
   communityGames,
   communityPostViews,
   coverUrl,
@@ -19,8 +18,9 @@ import {
   genreLabels,
   isMarketGame,
   isTopEarningGame,
+  loadBundledGames,
   styleLabels,
-} from './game/gameCatalog';
+} from './game/gameCatalogRuntime';
 import { buildGameLeaderboards, LEADERBOARD_IP_EXCLUDED } from './game/gameLeaderboardData';
 import { clearCommunityTabRequest } from './game/gameCommunityNavigation';
 import leaderboardTrophy from './game/art/leaderboard-trophy.webp';
@@ -460,14 +460,12 @@ function HomeGameLeaderboardCard({
   );
 }
 
-function HomeGameCard({
+export function HomeGameCard({
   game,
-  index,
   locale,
   onOpen,
 }: {
   game: GameCard;
-  index: number;
   locale: string;
   onOpen: () => void;
 }) {
@@ -537,32 +535,17 @@ function HomeGameCard({
           onPointerCancel={stopHoverPreview}
           onClick={() => {
             stopHoverPreview();
-            send('ui_click', {
-              page_name: 'explore',
-              area: 'explore_featured',
-              element: 'open_game',
-              position: index + 1,
-              ...slugField('game_id', game.id),
-            });
-            const workId = sanitizeV2EntityId(game.id);
-            trackV2ElementClicked({
-              page: 'explore',
-              area: 'game_gallery',
-              element: 'open_template',
-              ...(workId ? { work_id: workId } : {}),
-              position: index + 1,
-            }, { studio: 'game' });
             onOpen();
           }}
         >
-          <img
+          {coverUrl(game) ? <img
             src={coverUrl(game)!}
             alt=""
             loading="lazy"
             className="om-home-game-cover"
             ref={markPortraitCover}
             onLoad={event => markPortraitCover(event.currentTarget)}
-          />
+          /> : <CoverPlaceholder fill />}
           {hoverPreviewActive && previewSrc && (
             <AssetHoverVideo src={previewSrc} className="om-home-game-preview-video" />
           )}
@@ -582,7 +565,7 @@ function HomeGameCard({
 
 /**
  * Game templates on home, in the same shelf as Motion templates: title + "All templates",
- * fine-grained genre chips, a count, and a four-column 4:3 grid with the embedded left-side 2x2 game leaderboard.
+ * fine-grained genre chips, and a four-column 4:3 grid with the embedded left-side 2x2 game leaderboard.
  */
 export function HomeGameShelf({ active = true, onOpenGame, onOpenAll }: { active?: boolean; onOpenGame: (id: string) => void; onOpenAll: () => void }) {
   const { t, locale, formatNumber } = useI18n();
@@ -591,7 +574,6 @@ export function HomeGameShelf({ active = true, onOpenGame, onOpenAll }: { active
   const limit = PAGE;
   useEffect(() => {
     let active = true;
-    const fallback = getCachedCloudDisklessMode() ? communityGames : [...communityGames, ...bundledGames];
     const updateCatalog = (entries: GameCard[]) => {
       if (!active) return;
       const byId = new Map<string, GameCard>();
@@ -600,10 +582,23 @@ export function HomeGameShelf({ active = true, onOpenGame, onOpenAll }: { active
       }
       setCatalog([...byId.values()]);
     };
+    const applyFallback = () => {
+      if (getCachedCloudDisklessMode()) {
+        updateCatalog(communityGames);
+        return;
+      }
+      void loadBundledGames()
+        .then(bundled => updateCatalog([...communityGames, ...bundled]))
+        .catch(() => updateCatalog(communityGames));
+    };
     void gameApi.catalog(locale).then(({ games, templateSource }) => {
-      updateCatalog(games.length || templateSource === 'prism' ? [...communityGames, ...games] : fallback);
+      if (games.length || templateSource === 'prism') {
+        updateCatalog([...communityGames, ...games]);
+      } else {
+        applyFallback();
+      }
     })
-      .catch(() => updateCatalog(fallback));
+      .catch(() => applyFallback());
     return () => { active = false; };
   }, [locale]);
 
@@ -662,9 +657,25 @@ export function HomeGameShelf({ active = true, onOpenGame, onOpenAll }: { active
         <HomeGameCard
           key={game.id}
           game={game}
-          index={index}
           locale={locale}
-          onOpen={() => onOpenGame(game.id)}
+          onOpen={() => {
+            send('ui_click', {
+              page_name: 'explore',
+              area: 'explore_featured',
+              element: 'open_game',
+              position: index + 1,
+              ...slugField('game_id', game.id),
+            });
+            const workId = sanitizeV2EntityId(game.id);
+            trackV2ElementClicked({
+              page: 'explore',
+              area: 'game_gallery',
+              element: 'open_template',
+              ...(workId ? { work_id: workId } : {}),
+              position: index + 1,
+            }, { studio: 'game' });
+            onOpenGame(game.id);
+          }}
         />
       ))}
     </div>

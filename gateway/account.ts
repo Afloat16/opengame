@@ -17,7 +17,7 @@ import {
   directAttributedBillingUrl,
   type MonetizationModality,
 } from '../shared/product-identity.ts';
-import { slug, validField, type EventFields } from '../tracking/core.ts';
+import { validField, type EventFields } from '../tracking/core.ts';
 import { accountErrorKinds, accountStages, entitlementHookIds, providerSetupEntries, type EntitlementHookId, type ProviderSetupEntry, type omEvents } from '../tracking/events.ts';
 import { validHostContext, type HostContext } from '../tracking/host.ts';
 import { resolveRemoteTaskUpstreamCode } from '../tracking/tool-fields.ts';
@@ -152,7 +152,7 @@ export function systemBrowserCommand(url: string, platform: string) {
   if (platform === 'win32') return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', url] };
   return { command: 'xdg-open', args: [url] };
 }
-async function openSystemBrowser(url: string) {
+export async function openSystemBrowser(url: string) {
   const { command, args } = systemBrowserCommand(url, process.platform);
   await execute(command, args, { timeout: 10_000, windowsHide: true });
 }
@@ -182,8 +182,8 @@ const validHookId = (value: unknown): EntitlementHookId | undefined =>
 const validEntryId = (value: unknown): string | undefined =>
   typeof value === 'string' && uuidPattern.test(value) ? value : undefined;
 const validStudioId = (value: unknown): string | undefined =>
-  typeof value === 'string' && slug.test(value) ? value : undefined;
-/** A placement segment: `buildPlacementId` sanitizes it, so `_` is allowed (e.g. `model_hub`), unlike the `slug` sign-in studio id. */
+  typeof value === 'string' && validField('studio_slug', value) ? value : undefined;
+/** Placement IDs also allow non-studio segments such as `model_hub`. */
 const placementStudioId = /^[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*$/;
 const validPlacementStudioId = (value: unknown): string | undefined =>
   typeof value === 'string' && placementStudioId.test(value) ? value : undefined;
@@ -322,7 +322,7 @@ const requestMessages: Record<string, string> = {
   insufficient_balance: 'Your OpenDesign balance is too low for this request. Top up, then try again.',
   tier_limit_exceeded: 'OpenDesign media rate or concurrency limit reached. Wait for running tasks to finish, then try again.',
   video_concurrency_limit_exceeded: 'OpenDesign media rate or concurrency limit reached. Wait for running tasks to finish, then try again.',
-  provider_concurrency_exceeded: 'OpenDesign media rate or concurrency limit reached. Wait for running tasks to finish, then try again.',
+  provider_concurrency_exceeded: 'The model provider is temporarily at capacity. Wait a moment, then try again.',
   upstream_rate_limited: 'OpenDesign media rate or concurrency limit reached. Wait for running tasks to finish, then try again.',
   rate_limit_exceeded: 'OpenDesign media rate or concurrency limit reached. Wait for running tasks to finish, then try again.',
   provider_error: 'The model provider could not complete this request. Try again later or choose another model.',
@@ -449,7 +449,6 @@ function failureCode(attempt: AccountAttempt, cancelled: boolean): AccountErrorC
 
 /** The account media catalogue does not list these audio models yet, though `/api/v1/media/audio/speech` and `/audio/music` accept them. */
 const builtinAccountAudioModels: readonly DirectoryModel[] = [
-  { id: 'account:elevenlabs-v3', provider: 'account', modelId: 'elevenlabs-v3', label: 'ElevenLabs Voice', kind: 'audio', enabled: true, source: 'builtin', mode: 'text-to-speech', audioKind: 'speech' },
   { id: 'account:byteplus-tts-2', provider: 'account', modelId: 'byteplus-tts-2', label: 'BytePlus Voice', kind: 'audio', enabled: true, source: 'builtin', mode: 'text-to-speech', audioKind: 'speech' },
   { id: 'account:elevenlabs-music-v2', provider: 'account', modelId: 'elevenlabs-music-v2', label: 'ElevenLabs Music', kind: 'audio', enabled: true, source: 'builtin', mode: 'text-to-audio', audioKind: 'music' },
 ];
@@ -480,6 +479,8 @@ function consoleAttributionParams(entryId: string, attribution?: AccountAttribut
     ...(templateId ? { template_id: templateId } : {}),
   };
 }
+
+export class FeedbackAccountUnavailable extends Error {}
 
 export class OpenDesignAccount {
   readonly home: string;
@@ -1700,6 +1701,16 @@ export class OpenDesignAccount {
     const rejected = hasSession && this.rejectedKeyId === profile!.controlKeyId;
     return { identity, signedIn: !this.connecting && !this.signingOut && hasSession && !rejected };
   }
+  /** Compare with Cloud /auth/me without disclosing any connector credentials to Cloud. */
+  async feedbackAccountId(): Promise<string | null> {
+    const profile = await this.profile();
+    if (this.connecting || this.signingOut || profile?.pendingLogin) throw new FeedbackAccountUnavailable('Account transition in progress');
+    if (!profile?.controlKey && !profile?.runtimeKey && !profile?.user?.id) return null;
+    if (!signedInProfile(profile) || !profile?.user?.id || this.rejectedKeyId === profile.controlKeyId || !await this.identity()) {
+      throw new FeedbackAccountUnavailable('Account needs verification');
+    }
+    return profile.user.id;
+  }
   private async approvedPublishProfile(expectedIdentity: string): Promise<Profile> {
     const before = await this.readLocalSessionState();
     const profile = await this.profile();
@@ -1998,7 +2009,7 @@ export class OpenDesignAccount {
     const invalidLocalParam = (error: unknown) => withErrorMeta(error instanceof Error ? error : new Error(String(error)), { upstreamCode: 'invalid_request', errorSource: 'local' });
     let params: Record<string, unknown>;
     try {
-      params = resolveGenerationParameters(job.model, job.parameters, !!reference || references.length > 0);
+      params = resolveGenerationParameters(job.model, job.parameters, references.length ? references : reference ? [{}] : []);
     } catch (error) {
       throw invalidLocalParam(error);
     }

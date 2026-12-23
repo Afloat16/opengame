@@ -22,6 +22,7 @@ import { FirstExportUpsellBar } from "../../motion/monetization/FirstExportUpsel
 import { trackV2ElementClicked, trackV2ElementViewed } from "../../motion/trackingV2";
 import { copyTextToClipboard } from "../../utils/clipboard";
 import { normalizeHookId, sanitizeSnakeEnum, sanitizeV2EntityId } from "../../../../tracking/v2/contract.ts";
+import { publicUrl } from '../../utils/publicBase';
 
 const EXPORT_UPSELL_DISMISSED_KEY = 'openmotion.export-upsell.dismissed';
 function isExportUpsellDismissed(): boolean {
@@ -126,9 +127,16 @@ export const RenderQueueItem = memo(function RenderQueueItem({
     setCheckingFile(true);
     const deadline = setTimeout(() => controller.abort(), 10_000);
     try {
-      const response = await studioApiFetch(fileSrc, { method: 'HEAD', cache: 'no-store', signal: controller.signal });
+      // Keep HEAD on the same-origin render route. Following a redirect would
+      // replay HEAD against an object URL signed only for GET.
+      const response = await studioApiFetch(fileSrc, {
+        method: 'HEAD', redirect: 'manual', cache: 'no-store', signal: controller.signal,
+      });
       if (fileRequest.current !== controller) return 'unknown';
-      const status = response.ok ? 'available' : [403, 404, 410].includes(response.status) ? 'unavailable' : 'unknown';
+      // The render route only redirects after resolving the artifact. Browsers
+      // expose a manual 302 as an opaque redirect with status 0.
+      const available = response.ok || response.type === 'opaqueredirect' || response.status === 302;
+      const status = available ? 'available' : [403, 404, 410].includes(response.status) ? 'unavailable' : 'unknown';
       setFileAccess(status);
       return status;
     } catch {
@@ -164,7 +172,7 @@ export const RenderQueueItem = memo(function RenderQueueItem({
       return;
     }
     if (tab) {
-      tab.location.href = fileSrc;
+      tab.location.href = publicUrl(fileSrc);
       finish({ outcome: 'success', file_status: fileStatus, delivery_status: 'opened' });
     } else {
       finish({ outcome: 'failure', file_status: fileStatus, delivery_status: 'popup_blocked' });

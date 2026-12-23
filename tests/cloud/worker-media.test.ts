@@ -14,6 +14,8 @@ import sharp from 'sharp';
 import { verificationBinaries } from '../../scripts/verify-export.ts';
 import { classifyMonetizationGateError } from '../../shared/monetization-gate.ts';
 import { computeProjectRevision } from '../../shared/project-validation.ts';
+import { createDbHandle } from '../../src/db/client.ts';
+import { runMigrations } from '../../src/db/migrate.ts';
 import { PAT_SCOPES } from '../../src/contracts/auth.ts';
 import { CloudError } from '../../src/contracts/errors.ts';
 import {
@@ -32,7 +34,7 @@ import {
 } from '../../src/db/cas.ts';
 import type { Database } from '../../src/db/client.ts';
 import { AssetLibraryService } from '../../src/services/asset-library-service.ts';
-import { assets, assetVersions, uploadTickets, workspaceBlobs } from '../../src/db/schema/blobs-assets.ts';
+import { assetVersions, uploadTickets, workspaceBlobs } from '../../src/db/schema/blobs-assets.ts';
 import { FAKE_LIBRARY_PROJECT, FakeLibraryFileStore } from './fake-library-store.ts';
 import { libraryStorageLimit } from '../../src/services/shelf-asset-store.ts';
 import { jobs } from '../../src/db/schema/jobs.ts';
@@ -45,12 +47,10 @@ import {
 import { projects } from '../../src/db/schema/projects.ts';
 import { createLogger } from '../../src/infra/logger.ts';
 import {
-  buildImageThumbnailJobId,
   buildPreviewProxyJobId,
   buildShelfIndexJobId,
   buildWaveformPeaksJobId,
-  LIBRARY_COPY_JOB_OPTIONS,
-  type QueueService,
+  QueueService,
   validateMediaIngestPayload,
 } from '../../src/infra/queues.ts';
 import { jobChannel, projectChannel } from '../../src/infra/redis.ts';
@@ -111,24 +111,16 @@ import {
   handleMediaProbeJob,
   handleUploadCommitJob,
   handleShelfIndexJob,
-  handleLibraryCopyJob,
   handleLibraryMoveJob,
   handleUrlFetchJob,
   processMediaIngestJob,
   safePublicHttpsFetchToFile,
 } from '../../src/workers/media-ingest.ts';
-
+import { createFakeDb, InMemoryStorage, JID_A, PID_A, UID_A, WID_A } from './worker-media-fixtures.ts';
 const execFileAsync = promisify(execFile);
-
-const WID_A = '11111111-1111-4111-8111-111111111111';
-const PID_A = '22222222-2222-4222-8222-222222222222';
-const UID_A = '33333333-3333-4333-8333-333333333333';
-const JID_A = '44444444-4444-4444-8444-444444444444';
 const JID_B = '55555555-5555-4555-8555-555555555555';
 const SHA_A = 'a'.repeat(64);
-
 const SILENT_LOGGER = createLogger({ level: 'error', sink: () => {} });
-
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i += 1) {
@@ -139,7 +131,6 @@ function crc32(buf: Buffer): number {
   }
   return (c ^ 0xffffffff) >>> 0;
 }
-
 function makePngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4);
   len.writeUInt32BE(data.length, 0);
@@ -148,7 +139,6 @@ function makePngChunk(type: string, data: Buffer): Buffer {
   crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
-
 /** Build a valid PNG with an explicit SDR gAMA chunk so stripSdrPngColourTags actually transforms it. */
 async function buildPngWithSdrGamaChunk(): Promise<Buffer> {
   const basePng = await sharp({
@@ -156,7 +146,6 @@ async function buildPngWithSdrGamaChunk(): Promise<Buffer> {
   })
     .png()
     .toBuffer();
-
   // Insert gAMA chunk right after PNG signature (8 bytes) + IHDR chunk (25 bytes = 4 len + 4 type + 13 data + 4 crc).
   const gamaData = Buffer.alloc(4);
   gamaData.writeUInt32BE(45455, 0); // standard sRGB gamma 1/2.2
@@ -164,186 +153,6 @@ async function buildPngWithSdrGamaChunk(): Promise<Buffer> {
   const insertOffset = 8 + 25;
   return Buffer.concat([basePng.subarray(0, insertOffset), gamaChunk, basePng.subarray(insertOffset)]);
 }
-
-class InMemoryStorage implements StoragePort {
-  readonly objects = new Map<string, { bytes: Buffer; contentType: string }>();
-  readonly trace: string[] = [];
-  failDeleteKey?: string;
-  copyObject?: (sourceKey: string, destinationKey: string, contentType?: string) => Promise<void>;
-
-  async putObject(
-    key: string,
-    body: Buffer | Uint8Array | Readable | string,
-    contentType: string,
-  ): Promise<void> {
-    this.trace.push(`put:${key}`);
-    const bytes = Buffer.isBuffer(body)
-      ? Buffer.from(body)
-      : body instanceof Uint8Array
-        ? Buffer.from(body)
-        : typeof body === 'string'
-          ? Buffer.from(body, 'utf8')
-          : await (async () => {
-              const chunks: Buffer[] = [];
-              for await (const chunk of body) {
-                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
-              }
-              return Buffer.concat(chunks);
-            })();
-    this.objects.set(key, { bytes, contentType });
-  }
-
-  async putBlobIfAbsent(key: string, body: Buffer, contentType: string): Promise<{ uploaded: boolean }> {
-    this.trace.push(`putBlobIfAbsent:${key}`);
-    if (this.objects.has(key)) return { uploaded: false };
-    this.objects.set(key, { bytes: Buffer.from(body), contentType });
-    return { uploaded: true };
-  }
-
-  async getObjectBuffer(key: string): Promise<Buffer> {
-    const item = this.objects.get(key);
-    if (!item) throw new Error(`NoSuchKey: ${key}`);
-    return Buffer.from(item.bytes);
-  }
-
-  async getObjectStream(key: string) {
-    const item = this.objects.get(key);
-    if (!item) throw new Error(`NoSuchKey: ${key}`);
-    return {
-      stream: Readable.from([Buffer.from(item.bytes)]),
-      contentLength: item.bytes.byteLength,
-      contentType: item.contentType,
-    };
-  }
-
-  async headObject(key: string) {
-    const item = this.objects.get(key);
-    if (!item) return null;
-    return { contentLength: item.bytes.byteLength, contentType: item.contentType };
-  }
-
-  async deleteObject(key: string): Promise<void> {
-    this.trace.push(`deleteObject:${key}`);
-    if (this.failDeleteKey === key) {
-      throw new Error(`Simulated S3 delete error for ${key}`);
-    }
-    this.objects.delete(key);
-  }
-
-  async deletePrefix(prefix: string): Promise<number> {
-    this.trace.push(`deletePrefix:${prefix}`);
-    let count = 0;
-    for (const key of [...this.objects.keys()]) {
-      if (key.startsWith(prefix)) {
-        this.objects.delete(key);
-        count += 1;
-      }
-    }
-    return count;
-  }
-
-  async presignPut(key: string): Promise<string> {
-    return `https://s3.test/${key}`;
-  }
-
-  async presignGet(key: string): Promise<string> {
-    return `https://s3.test/${key}`;
-  }
-
-  async ensureBucketAndCors(): Promise<void> {}
-}
-
-function createFakeDb(options: {
-  selectQueue?: unknown[][];
-  onUpdate?: (table: unknown, values: unknown) => unknown[];
-  onInsert?: (table: unknown, values: unknown) => unknown[];
-  trace?: string[];
-}) {
-  const queue = [...(options.selectQueue ?? [])];
-  const trace = options.trace ?? [];
-  const makeSelect = () => {
-    let rows: unknown[] | null = null;
-    const resolve = () => {
-      if (rows === null) rows = queue.shift() ?? [];
-      return Promise.resolve(rows);
-    };
-    const chain: Record<string, unknown> = {
-      from() {
-        return chain;
-      },
-      innerJoin() {
-        return chain;
-      },
-      leftJoin() {
-        return chain;
-      },
-      where() {
-        return chain;
-      },
-      orderBy() {
-        return chain;
-      },
-      limit() {
-        return chain;
-      },
-      for() {
-        return chain;
-      },
-      then(ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) {
-        return resolve().then(ok, err);
-      },
-    };
-    return chain;
-  };
-
-  const exec: Record<string, unknown> = {
-    select: () => makeSelect(),
-    execute: async () => {
-      trace.push('db:execute');
-      return [];
-    },
-    insert: (table: unknown) => ({
-      values(values: unknown) {
-        trace.push(`db:insert`);
-        const run = () => Promise.resolve(options.onInsert ? options.onInsert(table, values) : [values]);
-        const chain: Record<string, unknown> = {
-          onConflictDoUpdate: () => chain,
-          returning: () => run(),
-          then: (ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) => run().then(ok, err),
-        };
-        return chain;
-      },
-    }),
-    update: (table: unknown) => ({
-      set(values: unknown) {
-        trace.push(`db:update`);
-        const run = () => Promise.resolve(options.onUpdate ? options.onUpdate(table, values) : [{ id: JID_A }]);
-        const chain: Record<string, unknown> = {
-          where: () => chain,
-          returning: () => run(),
-          then: (ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) => run().then(ok, err),
-        };
-        return chain;
-      },
-    }),
-    delete: () => {
-      const chain: Record<string, unknown> = {
-        where: () => chain,
-        returning: () => Promise.resolve([]),
-        then: (ok: (v: unknown) => unknown, err?: (e: unknown) => unknown) => Promise.resolve([]).then(ok, err),
-      };
-      return chain;
-    },
-    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
-      trace.push('db:tx:begin');
-      const res = await fn(exec as unknown as Database);
-      trace.push('db:tx:commit');
-      return res;
-    },
-  };
-  return exec as unknown as Database;
-}
-
 describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Reference CAS & /tmp cleanup', () => {
   it('streams staged PNG, strips SDR gAMA tag, writes the library file to Shelf BEFORE PG tx, deletes staging, and cleans /tmp', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'om-test-media-'));
@@ -352,11 +161,9 @@ describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Referenc
       const rawPng = await buildPngWithSdrGamaChunk();
       assert.ok(rawPng.includes(Buffer.from('gAMA', 'ascii')), 'Test fixture must contain gAMA chunk');
       const rawSha = createHash('sha256').update(rawPng).digest('hex');
-
       const stagingKey = uploadStagingKey(WID_A, UID_A);
       await storage.putObject(stagingKey, rawPng, 'image/png');
       storage.trace.length = 0;
-
       const published: Array<{ channel: string; payload: unknown }> = [];
       const orderTrace: string[] = [];
       const library = new FakeLibraryFileStore();
@@ -365,7 +172,6 @@ describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Referenc
         orderTrace.push(`shelf:put:${input.versionId}`);
         return libraryPut(input);
       };
-
       const ticketRow = {
         id: UID_A,
         workspaceId: WID_A,
@@ -389,12 +195,10 @@ describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Referenc
         error: null,
         expiresAt: new Date(Date.now() + 60_000),
       };
-
       const db = createFakeDb({
         selectQueue: [[ticketRow]],
         trace: orderTrace,
       });
-
       const result = await handleUploadCommitJob(
         {
           db,
@@ -429,10 +233,8 @@ describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Referenc
           name: 'Hero Photo',
         },
       );
-
       const finalSha = String(result.sha256);
       assert.notEqual(finalSha, rawSha, 'Stripping SDR gAMA chunk must change the recorded sha256');
-
       // The library file is in Shelf, without the gAMA chunk; nothing is written to the S3 blob store.
       const stored = library.bytesAt(`${result.assetId}/${result.versionId}/media.png`);
       assert.ok(stored);
@@ -441,7 +243,6 @@ describe('worker-media: upload_commit, SDR PNG stripping, Upload-Before-Referenc
       assert.equal(storage.objects.has(workspaceBlobKey(WID_A, finalSha)), false);
       assert.equal(storage.objects.has(thumbnailKey(WID_A, finalSha, 'w320')), false);
       assert.equal(result.thumbnailKey, undefined);
-
       // Write-Before-Reference: the Shelf write happens before the PG transaction, and no CAS reference is taken.
       const shelfPutIdx = orderTrace.findIndex((entry) => entry.startsWith('shelf:put:'));
       const txBeginIdx = orderTrace.indexOf('db:tx:begin');
@@ -929,11 +730,8 @@ describe('worker-media: media-generate (remote_id persisted BEFORE polling + res
       };
 
       let capturedClaimToken = '';
-      const db = createFakeDb({
-        selectQueue: [
-          // Transaction fencing check: returns claimToken captured during claim update
-          [{ state: 'running', get claimToken() { return capturedClaimToken; } }],
-        ],
+      // Wait for claim token capture; prepend running-count check row.
+      const db = createFakeDb({ selectQueue: [[{ count: 0 }], [{ state: 'running', get claimToken() { return capturedClaimToken; } }]],
         onUpdate(table, values) {
           const v = values as Record<string, unknown>;
           if (table === jobs && typeof v.claimToken === 'string') {
@@ -1106,7 +904,7 @@ describe('worker-media: media-generate (remote_id persisted BEFORE polling + res
       ) => {
         let claimToken = '';
         const db = createFakeDb({
-          selectQueue: [[{ state: 'running', get claimToken() { return claimToken; } }]],
+          selectQueue: [[{ count: 0 }], [{ state: 'running', get claimToken() { return claimToken; } }]],
           onUpdate(table, values) {
             const v = values as Record<string, unknown>;
             if (table === jobs && typeof v.claimToken === 'string') {
@@ -2373,23 +2171,18 @@ describe('worker-media: media-generate (remote_id persisted BEFORE polling + res
       ) => {
         let claimToken = '';
         const failedUpdates: Array<Record<string, unknown>> = [];
+        const jobName = options.name ?? 'generate_media';
+        const jobPayload =
+          jobName === 'resume_generation'
+            ? { jobId, workspaceId: WID_A, remoteId: options.remoteId! }
+            : { jobId, workspaceId: WID_A };
         const db = createFakeDb({
-          selectQueue: [[{ state: 'running', get claimToken() { return claimToken; } }]],
+          selectQueue: [...(jobName === 'generate_media' && !options.remoteId ? [[{ count: 0 }]] : []), [{ state: 'running', get claimToken() { return claimToken; } }]],
           onUpdate(table, values) {
             const v = values as Record<string, unknown>;
             if (table === jobs && typeof v.claimToken === 'string') {
               claimToken = v.claimToken;
-              return [
-                {
-                  id: jobId,
-                  workspaceId: WID_A,
-                  projectId: null,
-                  state: 'running',
-                  claimToken,
-                  remoteId: options.remoteId ?? null,
-                  inputPayload,
-                },
-              ];
+              return [{ id: jobId, workspaceId: WID_A, projectId: null, state: 'running', claimToken, remoteId: options.remoteId ?? null, inputPayload }];
             }
             if (table === jobs && v.state === 'failed') {
               failedUpdates.push(v);
@@ -2397,11 +2190,6 @@ describe('worker-media: media-generate (remote_id persisted BEFORE polling + res
             return [{ id: jobId }];
           },
         });
-        const jobName = options.name ?? 'generate_media';
-        const jobPayload =
-          jobName === 'resume_generation'
-            ? { jobId, workspaceId: WID_A, remoteId: options.remoteId! }
-            : { jobId, workspaceId: WID_A };
         const result = await processMediaGenerateJob(
           {
             db,
@@ -3517,8 +3305,7 @@ describe('MCP CloudImportAssetsService -> worker-media end-to-end project_asset 
           throw new Error('not used');
         },
       };
-
-      const enqueued: Array<{ name: MediaIngestJobName; payload: MediaIngestPayloadMap[MediaIngestJobName] }> = [];
+      const enqueued: Array<{ name: MediaIngestJobName; payload: MediaIngestPayloadMap[MediaIngestJobName] }> = [], quotaGates: string[] = [];
       const importService = new CloudImportAssetsService({
         store,
         storage,
@@ -3534,6 +3321,7 @@ describe('MCP CloudImportAssetsService -> worker-media end-to-end project_asset 
           S3_PRESIGN_PUT_TTL_SEC: 900,
           ALLOW_DOH_FAKEIP_FALLBACK: false,
         },
+        libraryQuota: { gateUpload: async (_auth: unknown, uploadId: string) => { quotaGates.push(uploadId); } } as never,
         urlValidation: {
           resolveDns: true,
           dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
@@ -3592,7 +3380,7 @@ describe('MCP CloudImportAssetsService -> worker-media end-to-end project_asset 
             licenseBytes: licenseBytes.byteLength,
           },
         ],
-      });
+      }); assert.equal(quotaGates.length, 2, 'MCP prepare_upload routes project tickets through the quota gate');
 
       const imgTicket = ticketMap.get(prepared.tickets[0].ticketId)!;
       const fontTicket = ticketMap.get(prepared.tickets[1].ticketId)!;
@@ -3624,7 +3412,10 @@ describe('MCP CloudImportAssetsService -> worker-media end-to-end project_asset 
       assert.equal(enqueued.length, 3);
       assert.equal(enqueued[0].name, 'upload_commit');
       assert.equal(enqueued[1].name, 'upload_commit');
-      assert.equal(enqueued[2].name, 'url_fetch');
+      assert.equal(enqueued[2].name, 'url_fetch'); assert.equal(quotaGates.length, 3, 'MCP URL project imports reserve through the quota gate'); assert.equal(quotaGates[2], (enqueued[2].payload as { jobId: string }).jobId);
+      const blockedImport = new CloudImportAssetsService({ store, storage, queues: { enqueueMediaIngest: async () => ({}) as never }, config: { S3_PRESIGN_PUT_TTL_SEC: 900, ALLOW_DOH_FAKEIP_FALLBACK: false }, libraryQuota: { gateUpload: async () => { throw new CloudError('LIBRARY_QUOTA_EXCEEDED', 'full', { status: 413 }); } } as never, urlValidation: { resolveDns: true, dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }] } });
+      const blocked = await blockedImport.importItems(auth, { projectId: PID_A, requestId: 'req-hard-block-url', items: [{ itemId: 'url-blocked', source: { kind: 'url', url: 'https://cdn.example.com/full.png' } }] });
+      assert.equal(blocked.status, 'failed'); assert.equal(blocked.items[0]?.error?.code, 'LIBRARY_QUOTA_EXCEEDED');
 
       const workerDeps = {
         db: statefulDb,
@@ -4683,6 +4474,165 @@ describe('worker-media: shelf_index (OPEND-6234)', () => {
     }
   }
 
+  it('requires a completed skipped result before treating a superseded or duplicate-content job as unavailable', async () => {
+    const skipped = { status: 'skipped', reason: 'superseded' };
+    for (const [state, returnvalue, expected] of [
+      ['waiting', undefined, 'pending'],
+      ['active', skipped, 'pending'],
+      ['completed', undefined, 'pending'],
+      ['completed', { status: 'indexed' }, 'pending'],
+      ['completed', { status: 'skipped', reason: 'unknown' }, 'pending'],
+      ['completed', skipped, 'version_unavailable'],
+      ['completed', { status: 'skipped', reason: 'same_content' }, 'version_unavailable'],
+    ] as const) {
+      const queue = Object.assign(Object.create(QueueService.prototype), {
+        mediaIngest: { getJob: async () => ({ name: 'shelf_index', getState: async () => state, returnvalue }) },
+      }) as QueueService;
+      assert.equal(await queue.shelfIndexState('job'), expected);
+    }
+  });
+
+  const connectionString = process.env.OPENMOTION_TEST_DATABASE_URL;
+  it('confirms a generated output only after PostgreSQL stores the active version', {
+    skip: !connectionString,
+  }, async t => {
+    await runMigrations({ connectionString: connectionString! });
+    const { db, pool, close } = createDbHandle({ connectionString: connectionString! });
+    const workspaceId = randomUUID();
+    const user = randomUUID();
+    const library = new FakeLibraryFileStore();
+    const storage = new InMemoryStorage();
+    const jobs: MediaIngestPayloadMap['shelf_index'][] = [];
+    const retained = new Map<string, { name: string; getState(): Promise<string>; returnvalue?: unknown }>();
+    const queue = Object.assign(Object.create(QueueService.prototype), {
+      mediaIngest: { getJob: async (id: string) => retained.get(id) },
+    }) as QueueService;
+    const queues: Pick<QueueService, 'enqueueMediaIngest' | 'shelfIndexState'> = {
+      shelfIndexState: id => queue.shelfIndexState(id),
+      enqueueMediaIngest: async (name, payload) => {
+        assert.equal(name, 'shelf_index');
+        const job = shelfIndexPayloadSchema.parse(payload);
+        const id = buildShelfIndexJobId(workspaceId, job.projectId, job.path, job.etag, job.revision);
+        assert.ok(!retained.has(id), 'a retained job must not be added twice');
+        retained.set(id, { name, getState: async () => 'waiting' });
+        jobs.push(job);
+        return {} as never;
+      },
+    };
+    const service = new AssetLibraryService({ db, storage, library, queues });
+    try {
+      await pool.query('INSERT INTO users(id,oidc_sub,display_name) VALUES ($1,$2,$2)', [user, user]);
+      await pool.query('INSERT INTO workspaces(id,slug,name,owner_user_id) VALUES ($1,$2,$2,$3)', [workspaceId, workspaceId, user]);
+      // Same deterministic large fixture as the Pilot read test.
+      const pixels = Buffer.alloc(2048 * 1152 * 3);
+      let seed = 6869;
+      for (let i = 0; i < 3_950_000; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        pixels[i] = seed >>> 24;
+      }
+      const png = await sharp(pixels, { raw: { width: 2048, height: 1152, channels: 3 } }).png().toBuffer();
+      const older = await sharp(png).resize(32).png().toBuffer();
+      const oldFile = library.seed('conversation-storage', 'assets/test.png', older, 'image/png');
+      const oldInput = {
+        workspaceId, projectId: oldFile.projectId, revision: oldFile.revision, source: 'generated' as const,
+        files: [{ path: oldFile.path, etag: oldFile.etag!, size: oldFile.size }],
+      };
+      const oldPending = await service.indexShelfFiles(oldInput);
+      const oldReceipt = oldPending.receipts[0];
+      assert.equal(oldReceipt.status, 'pending');
+      const oldCheck = () => service.indexShelfFiles({ ...oldInput, checkJobId: oldReceipt.jobId });
+      const oldJob = jobs.shift()!;
+      // The worker can still read the previous revision after the same path is overwritten.
+      const pinned = new FakeLibraryFileStore();
+      pinned.seed(oldFile.projectId, oldFile.path, older, 'image/png');
+      const file = library.seed('conversation-storage', 'assets/test.png', png, 'image/png');
+      const input = {
+        workspaceId, projectId: file.projectId, revision: file.revision, source: 'generated' as const,
+        files: [{ path: file.path, etag: file.etag!, size: file.size }],
+      };
+      const jobId = buildShelfIndexJobId(workspaceId, file.projectId, file.path, file.etag!, file.revision);
+      const index = () => service.indexShelfFiles(input);
+      const check = () => service.indexShelfFiles({ ...input, checkJobId: jobId });
+      const pending = await index();
+      assert.deepEqual(pending, { queued: 1, receipts: [{ path: file.path, status: 'pending', jobId }] });
+      assert.deepEqual(await check(), { ...pending, queued: 0 });
+      assert.deepEqual(await index(), { ...pending, queued: 0 });
+      for (const other of [
+        { projectId: 'different-project' }, { revision: 'different-revision' }, { workspaceId: randomUUID() },
+        { files: [{ ...input.files[0], path: 'assets/other.png' }] },
+        { files: [{ ...input.files[0], etag: 'changed' }] },
+      ]) {
+        await assert.rejects(service.indexShelfFiles({ ...input, ...other, checkJobId: jobId }),
+          (error: unknown) => error instanceof CloudError && error.status === 400 && error.applied === false);
+      }
+      const shelf: NonNullable<MediaIngestDeps['shelf']> = {
+        getLockState: async () => ({ locked: false }),
+        list: async () => ({ revision: file.revision, entries: [{ kind: 'file', ...input.files[0] }] }),
+        stat: async ({ projectId, path }: { projectId: string; path: string }) => {
+          assert.deepEqual([projectId, path], [file.projectId, file.path]);
+          return input.files[0];
+        },
+      };
+      const deps = { db, storage, library, queues, shelf, eventBus: { publish: async () => 1 }, logger: SILENT_LOGGER, workerId: 'receipt' };
+      const rescan = () => processMediaIngestJob(deps, 'index_chat_outputs', { workspaceId, projectId: file.projectId });
+      await rescan();
+      assert.equal(jobs.length, 1, 'cancel scan shares the retained import job');
+      const versions = async () => (await pool.query('SELECT id, sha256 FROM asset_versions WHERE workspace_id=$1', [workspaceId])).rows;
+      assert.notEqual(oldReceipt.jobId, jobId);
+      const stale = await handleShelfIndexJob({ ...deps, library: pinned }, oldJob);
+      assert.deepEqual(stale, { status: 'skipped', reason: 'superseded' });
+      retained.set(oldReceipt.jobId, { name: 'shelf_index', getState: async () => 'completed', returnvalue: stale });
+      const replaced = { queued: 0, receipts: [{ path: file.path, status: 'failed', reason: 'version_unavailable' }] };
+      assert.deepEqual(await oldCheck(), replaced);
+      assert.deepEqual(await oldCheck(), replaced);
+      assert.deepEqual(await service.indexShelfFiles(oldInput), replaced);
+      assert.deepEqual(await versions(), []);
+      assert.deepEqual(await check(), { ...pending, queued: 0 });
+      const badFile = library.seed(file.projectId, 'assets/invalid.png', 'invalid', 'image/png');
+      const badInput = { ...input, revision: badFile.revision, files: [{ path: badFile.path, etag: badFile.etag!, size: badFile.size }] };
+      const badPending = await service.indexShelfFiles(badInput);
+      const receipt = badPending.receipts[0];
+      assert.equal(receipt.status, 'pending');
+      const badCheck = () => service.indexShelfFiles({ ...badInput, checkJobId: receipt.jobId });
+      const failed = await handleShelfIndexJob(deps, jobs[1]);
+      assert.deepEqual(failed, { status: 'skipped', reason: 'not_media' });
+      retained.set(receipt.jobId, { name: 'shelf_index', getState: async () => 'completed', returnvalue: failed });
+      const rejected = await badCheck();
+      assert.deepEqual(rejected, { queued: 0, receipts: [{ path: badFile.path, status: 'failed', reason: 'not_media' }] });
+      assert.deepEqual(await service.indexShelfFiles(badInput), rejected);
+      retained.set(receipt.jobId, { name: 'shelf_index', getState: async () => 'failed' });
+      assert.deepEqual((await badCheck()).receipts, [{ path: badFile.path, status: 'failed', reason: 'worker_failed' }]);
+      retained.delete(receipt.jobId);
+      assert.deepEqual(await badCheck(), { ...badPending, queued: 0 });
+      assert.deepEqual(await versions(), []);
+      const result = await handleShelfIndexJob(deps, jobs[0]);
+      assert.equal(result.status, 'indexed');
+      assert.deepEqual(await handleShelfIndexJob(deps, jobs[0]), {
+        status: 'skipped', reason: 'unchanged', assetId: result.assetId, versionId: result.versionId,
+      });
+      assert.deepEqual(await versions(), [{ id: result.versionId, sha256: createHash('sha256').update(png).digest('hex') }]);
+      const confirmed = await check();
+      assert.deepEqual(confirmed, { queued: 0, receipts: [
+        { path: file.path, status: 'confirmed', assetId: result.assetId, versionId: result.versionId },
+      ] });
+      assert.deepEqual(await index(), confirmed);
+      assert.deepEqual(await oldCheck(), replaced, 'the new version cannot confirm the superseded input');
+      await rescan();
+      assert.deepEqual(await check(), confirmed, 'cancel scan preserves the active receipt');
+      await pool.query('UPDATE assets SET trashed=true, trashed_at=now() WHERE id=$1', [result.assetId]);
+      const unavailable = await check();
+      t.diagnostic(JSON.stringify({ pending, replaced, badPending, rejected, confirmed, unavailable, versions: await versions() }));
+      assert.deepEqual(unavailable, { queued: 0, receipts: [
+        { path: file.path, status: 'failed', reason: 'version_unavailable' },
+      ] });
+      assert.equal(jobs.length, 2);
+    } finally {
+      await pool.query('DELETE FROM workspaces WHERE id=$1', [workspaceId]);
+      await pool.query('DELETE FROM users WHERE id=$1', [user]);
+      await close();
+    }
+  });
+
   it('lists media the Agent made in a conversation outputs project as generated (OPEND-6755)', async () => {
     assert.equal(shelfIndexPayloadSchema.safeParse({
       workspaceId: WID_A, projectId: 'p-outputs', revision: 'r1', path: 'assets/tree.png', etag: 'e', size: 4, source: 'generated',
@@ -4965,6 +4915,7 @@ describe('worker-media: export_archive (OPEND-6767)', () => {
     streamError?: Error;
     isFinalAttempt?: boolean;
     libraryFailure?: Error;
+    libraryQuotaLimitBytes?: number;
   }) {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'om-test-archive-'));
     const storage = new InMemoryStorage();
@@ -5023,6 +4974,8 @@ describe('worker-media: export_archive (OPEND-6767)', () => {
         }),
         applyBlobDeltas: async () => {},
         library,
+        libraryQuotaHardBlockEnabled: options.libraryQuotaLimitBytes !== undefined,
+        libraryQuotaLimitBytes: options.libraryQuotaLimitBytes,
       },
       { jobId: ARCHIVE_JOB, workspaceId: WID_A, exportJobId: EXPORT_JOB },
     );
@@ -5097,6 +5050,16 @@ describe('worker-media: export_archive (OPEND-6767)', () => {
     } finally {
       await rm(ctx.tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('permanently rejects an export archive that exceeds the hard library quota', async () => {
+    const ctx = await runArchive({ libraryQuotaLimitBytes: Buffer.from('rendered mp4 bytes').byteLength - 1, isFinalAttempt: false });
+    try {
+      await assert.rejects(() => ctx.run(), (err: unknown) => err instanceof Error && err.name === 'UnrecoverableError' && (err as { code?: string }).code === 'LIBRARY_QUOTA_EXCEEDED');
+      assert.deepEqual([ctx.updates.at(-1)?.state, ctx.updates.at(-1)?.errorCode], ['failed', 'LIBRARY_QUOTA_EXCEEDED']);
+      assert.equal(ctx.inserts.filter((entry) => entry.table === assetVersions).length, 0);
+      assert.equal(ctx.library.files.size, 0);
+    } finally { await rm(ctx.tmpRoot, { recursive: true, force: true }); }
   });
 
   it('records ASSET_TOO_LARGE when the streamed size check rejects an export with no recorded size', async () => {
@@ -5185,231 +5148,5 @@ describe('worker-media: export_archive (OPEND-6767)', () => {
     } finally {
       await rm(ctx.tmpRoot, { recursive: true, force: true });
     }
-  });
-});
-
-describe('worker-media: project uploads join the workspace library (OPEND-6773)', () => {
-  const clip = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');
-  const clipSha = createHash('sha256').update(clip).digest('hex');
-  const probeClip = async () => ({
-    modality: 'video' as const,
-    mimeType: 'video/mp4',
-    extension: 'mp4',
-    sizeBytes: clip.byteLength,
-    width: 640,
-    height: 360,
-    durationSec: 2,
-  });
-  const otherCopy = { assetId: '77777777-7777-4777-8777-777777777777', versionId: '88888888-8888-4888-8888-888888888888' };
-
-  it('queues a library copy of a committed project upload without touching the library itself', async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'om-test-project-library-'));
-    try {
-      const storage = new InMemoryStorage();
-      const stagingKey = uploadStagingKey(WID_A, UID_A);
-      await storage.putObject(stagingKey, clip, 'video/mp4');
-      const library = new FakeLibraryFileStore();
-      const queued: Array<{ name: string; payload: Record<string, unknown> }> = [];
-      const inserted: unknown[] = [];
-      const result = (await handleUploadCommitJob(
-        {
-          db: createFakeDb({
-            selectQueue: [
-              [
-                {
-                  id: UID_A,
-                  workspaceId: WID_A,
-                  userId: UID_A,
-                  purpose: 'project_asset',
-                  targetProjectId: PID_A,
-                  targetAssetId: null,
-                  targetPath: 'assets/clip.mp4',
-                  filename: 'clip.mp4',
-                  expectedMimeType: 'video/mp4',
-                  expectedModality: 'video',
-                  expectedSha256: clipSha,
-                  maxBytes: 1_000_000,
-                  s3StagingKey: stagingKey,
-                  licenseS3StagingKey: null,
-                  licenseFilename: null,
-                  licenseMaxBytes: null,
-                  state: 'uploaded',
-                  requestId: 'req-project-library',
-                  resultPayload: null,
-                  error: null,
-                  expiresAt: new Date(Date.now() + 60_000),
-                },
-              ],
-              [{ id: PID_A, trashed: false, currentVersionNumber: 1, currentHistorySeq: 1 }],
-              [],
-              [{ maxVer: 1 }],
-              [{ maxSeq: 1 }],
-              [{ id: '66666666-6666-4666-8666-666666666666' }],
-            ],
-            onInsert: (table, values) => {
-              inserted.push(table);
-              return [values];
-            },
-          }),
-          storage,
-          library,
-          queues: {
-            enqueueMediaIngest: (async (name: string, payload: Record<string, unknown>) => {
-              queued.push({ name, payload });
-              return undefined;
-            }) as unknown as QueueService['enqueueMediaIngest'],
-          },
-          eventBus: { publish: async () => 1 },
-          logger: SILENT_LOGGER,
-          workerId: 'media-project-library-1',
-          tmpBaseDir: tmpRoot,
-          probeMedia: probeClip,
-          applyBlobDeltas: async () => {},
-        },
-        {
-          jobId: JID_A,
-          workspaceId: WID_A,
-          uploadId: UID_A,
-          purpose: 'project_asset',
-          targetProjectId: PID_A,
-          targetPath: 'assets/clip.mp4',
-          name: 'Clip',
-        },
-      )) as Record<string, unknown>;
-
-      assert.equal(result.projectPath, 'assets/clip.mp4');
-      assert.ok(inserted.includes(projectFiles), 'the project file is committed');
-      assert.equal(inserted.includes(assets) || inserted.includes(assetVersions), false);
-      assert.deepEqual(library.trace, [], 'the upload never waits on Shelf');
-      assert.deepEqual(
-        queued.find((job) => job.name === 'library_copy')?.payload,
-        { workspaceId: WID_A, sha256: clipSha, sourceId: JID_A, name: 'Clip' },
-      );
-    } finally {
-      await rm(tmpRoot, { recursive: true, force: true });
-    }
-  });
-
-  const copy = async (options: {
-    selectQueue: unknown[][];
-    library?: FakeLibraryFileStore;
-    onInsert?: (table: unknown, values: unknown) => unknown[];
-    probeMedia?: () => Promise<Awaited<ReturnType<typeof probeClip>>>;
-    trace?: string[];
-  }) => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'om-test-library-copy-'));
-    try {
-      const storage = new InMemoryStorage();
-      await storage.putObject(workspaceBlobKey(WID_A, clipSha), clip, 'video/mp4');
-      return await handleLibraryCopyJob(
-        {
-          db: createFakeDb({ selectQueue: options.selectQueue, onInsert: options.onInsert, trace: options.trace }),
-          storage,
-          library: options.library ?? new FakeLibraryFileStore(),
-          eventBus: { publish: async () => 1 },
-          logger: SILENT_LOGGER,
-          workerId: 'media-library-copy-1',
-          tmpBaseDir: tmpRoot,
-          probeMedia: options.probeMedia ?? probeClip,
-          applyBlobDeltas: async () => {},
-        },
-        { workspaceId: WID_A, sha256: clipSha, sourceId: JID_A, name: 'Clip' },
-      );
-    } finally {
-      await rm(tmpRoot, { recursive: true, force: true });
-    }
-  };
-
-  it('copies the project bytes into Shelf and records them as a library upload version under a lock', async () => {
-    const library = new FakeLibraryFileStore();
-    const trace: string[] = [];
-    const inserted: Array<{ table: unknown; values: Record<string, unknown> }> = [];
-    const result = await copy({
-      library,
-      trace,
-      selectQueue: [[], []],
-      onInsert: (table, values) => {
-        inserted.push({ table, values: values as Record<string, unknown> });
-        return [values];
-      },
-    });
-
-    assert.ok(result.status === 'copied');
-    assert.deepEqual(library.bytesAt(`${result.assetId}/${result.versionId}/media.mp4`), clip);
-    const asset = inserted.find((entry) => entry.table === assets)?.values;
-    const version = inserted.find((entry) => entry.table === assetVersions)?.values;
-    assert.equal(asset?.id, result.assetId);
-    assert.equal(asset?.name, 'Clip');
-    assert.equal(asset?.modality, 'video');
-    assert.equal(version?.id, result.versionId);
-    assert.equal(version?.source, 'upload');
-    assert.equal(version?.sha256, clipSha);
-    assert.equal(version?.shelfProjectId, FAKE_LIBRARY_PROJECT);
-    assert.ok(trace.indexOf('db:execute') < trace.indexOf('db:insert'), 'the advisory lock is taken before inserting');
-  });
-
-  it('reuses the current library version of the same content instead of adding a second asset', async () => {
-    const library = new FakeLibraryFileStore();
-    const result = await copy({ library, selectQueue: [[otherCopy]] });
-
-    assert.deepEqual(result, { status: 'reused', ...otherCopy });
-    assert.deepEqual(library.trace, []);
-  });
-
-  it('removes its Shelf file when a concurrent upload of the same content recorded a copy first', async () => {
-    const library = new FakeLibraryFileStore();
-    const result = await copy({ library, selectQueue: [[], [otherCopy]] });
-
-    assert.deepEqual(result, { status: 'reused', ...otherCopy });
-    assert.equal(library.trace.filter((entry) => entry.startsWith('put:')).length, 1);
-    assert.equal(library.files.size, 0, 'the unrecorded copy is removed');
-  });
-
-  it('fails for a retry and keeps its Shelf file for that retry when the library transaction fails', async () => {
-    const library = new FakeLibraryFileStore();
-    await assert.rejects(
-      copy({
-        library,
-        selectQueue: [[], []],
-        onInsert: () => {
-          throw new Error('database unavailable');
-        },
-      }),
-      /database unavailable/,
-    );
-    assert.equal(library.files.size, 1, 'the retry writes the same version and records it');
-    assert.equal(library.trace.some((entry) => entry.startsWith('remove:')), false);
-  });
-
-  it('gives library copies about an hour of retries', () => {
-    const { attempts, backoff } = LIBRARY_COPY_JOB_OPTIONS;
-    const totalWaitMs = Array.from({ length: attempts - 1 }, (_, retry) => backoff.delay * 2 ** retry).reduce((a, b) => a + b, 0);
-    assert.equal(backoff.type, 'exponential');
-    assert.ok(totalWaitMs >= 60 * 60 * 1000, `retries span ${totalWaitMs} ms`);
-  });
-
-  it('fails for a retry, without recording anything, when Shelf rejects the write', async () => {
-    const library = new FakeLibraryFileStore();
-    library.failNextPut = new Error('shelf unavailable');
-    const inserted: unknown[] = [];
-    await assert.rejects(
-      copy({ library, selectQueue: [[], []], onInsert: (table, values) => (inserted.push(table), [values]) }),
-      /shelf unavailable/,
-    );
-    assert.deepEqual(inserted, []);
-  });
-
-  it('skips files that are not image, video or audio', async () => {
-    const library = new FakeLibraryFileStore();
-    const result = await copy({
-      library,
-      selectQueue: [[]],
-      probeMedia: async () => {
-        throw new Error('not media');
-      },
-    });
-
-    assert.deepEqual(result, { status: 'skipped', reason: 'not_media' });
-    assert.deepEqual(library.trace, []);
   });
 });

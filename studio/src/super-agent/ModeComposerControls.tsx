@@ -15,8 +15,9 @@ import {
   type GameStyle,
 } from '../../../shared/game-contract';
 import { formatResolutionLabel } from '../../../shared/generation-options';
-import { isModelRunnableOnProvider, type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
+import { type GatewayStatus, type Modality, type Model } from '../../../shared/gateway';
 import type { SuperAgentContextTag, SuperAgentResourceAttachment } from '../../../shared/super-agent';
+import { cn } from '../components/ui/cn';
 import { Popover } from '../components/ui/Popover';
 import { Tooltip } from '../components/ui/Tooltip';
 import { PlayableAdPreview } from './PlayableAdPreview';
@@ -31,9 +32,9 @@ import {
   styleCovers,
   styleLabels,
   worldSettingLabels,
-} from '../motion/game/gameCatalog';
+} from '../motion/game/gameCatalogRuntime';
 import { providerRank, providerReady } from '../motion/imageMenuModels';
-import { ModelAvatar } from '../motion/settingsPrimitives';
+import { MediaModelPopover } from '../motion/MediaModelPopover';
 import { findPreferredTemplateModel } from '../motion/creationModels';
 import { useMediaCatalog } from '../motion/useMediaCatalog';
 import { Toggle } from '../ui';
@@ -194,9 +195,8 @@ export function canChoosePlayableAd(options: Partial<Pick<ModeComposerOptions, '
 /**
  * A portrait, single-player game brief with the ad option on is built as a playable ad
  * (shown to users as a money-making mini game). New briefs start with the option on and no
- * explicit layout; that unset layout counts as portrait when no template or a community template
- * is attached (the Game Studio switch decides the format), so only remixing a built-in template keeps
- * the template's own layout and format.
+ * explicit layout. An unset layout counts as portrait when the brief starts from scratch or uses a
+ * community template. Built-in template remixes keep the template's layout and format by default.
  */
 export function isPlayableAd(options: Pick<ModeComposerOptions, 'gameOrientation' | 'gamePlayableAd'> & Partial<Pick<ModeComposerOptions, 'gameTemplate'>>): boolean {
   const portrait = options.gameOrientation === 'portrait'
@@ -288,7 +288,7 @@ export const DEFAULT_MODE_COMPOSER_OPTIONS: ModeComposerOptions = {
   gameStyle: null,
   gameSetting: null,
   gameOrientation: null,
-  // New game briefs start as a money-making mini game (playable ad); users can switch it off.
+  // New game briefs default to the money-making mini-game format.
   gamePlayableAd: true,
   gameTemplate: null,
 
@@ -1217,18 +1217,6 @@ export function buildModeContextTags(
   return tags;
 }
 
-function modelShortDescription(model: Model, t: (text: string) => string): string {
-  if (model.description?.trim()) return t(model.description.trim());
-  const hints: string[] = [];
-  if (model.modality === 'image' && model.supportsImageReference) hints.push(t('Supports image reference & edit'));
-  if (model.modality === 'video' && (model.maxInputImages ?? 0) > 0) hints.push(t('Supports start-frame reference'));
-  if (model.modality === 'audio') {
-    hints.push(t(model.mode === 'text-to-speech' ? 'Text to speech' : 'Audio'));
-  }
-  if (hints.length) return hints.join(' · ');
-  return model.provider;
-}
-
 /**
  * Keeps model, generation route, and reference choices above the composer.
  */
@@ -1251,7 +1239,7 @@ export function ModeComposerTopBar({
   options: ModeComposerOptions;
   attachments?: SuperAgentResourceAttachment[];
   disabled?: boolean;
-  /** False while the Game Studio hero, which owns the money-making game switch, is on screen. */
+  /** False on the Game Studio landing screen where new briefs use the default portrait mini-game format; shown inside active conversations. */
   showPlayableAdSwitch?: boolean;
   /** Splits Design Studio controls into top-left inner header pill vs bottom toolbar controls. */
   designSlot?: 'all' | 'header' | 'footer';
@@ -1455,143 +1443,24 @@ export function ModeComposerTopBar({
       providers,
     );
     const selectedModel = selectedId !== 'auto' ? findPreferredTemplateModel(list, selectedId, undefined, providers) : undefined;
-    const displayModel = selectedModel ?? defaultRouteModel;
-    const label = displayModel?.label ?? fallbackLabel;
-    const settingsTitle = imageSettings ? t('Parameter settings') : undefined;
-    const triggerLabel = imageSettings ? `${label} · ${imageSettings.summary || settingsTitle}` : label;
-    const autoSelected = modelsActive && !selectedModel;
-
     return (
-      <Popover
+      <MediaModelPopover
         open={openMenu === menuKey}
         onOpenChange={next => setOpenMenu(next ? menuKey : null)}
-        side="top"
-        align="start"
-        initialFocus={false}
-        aria-label={settingsTitle ?? title}
-        tooltip={settingsTitle}
-        className={imageSettings
-          ? 'om-sa-mode-popover om-sa-ssot-popover om-sa-creation-settings'
-          : 'om-sa-mode-popover om-sa-mode-model-popover'}
-        trigger={
-          <Button
-            variant="plain"
-            type="button"
-            className="om-sa-composer-top-pill"
-            aria-label={imageSettings ? [settingsTitle, label, imageSettings.summary].filter(Boolean).join(' · ') : undefined}
-            data-active={!imageSettings || undefined}
-            data-open={openMenu === menuKey || undefined}
-            disabled={disabled}
-          >
-            {displayModel ? (
-              <span className="om-sa-mode-param-avatar" aria-hidden="true">
-                <ModelAvatar
-                  name={displayModel.label}
-                  modelId={displayModel.modelId}
-                  provider={{ id: displayModel.provider, custom: false }}
-                />
-              </span>
-            ) : modality === 'video' ? (
-              <span className="om-sa-mode-param-avatar" aria-hidden="true">
-                <RemixIcon name="movie-line" size={14} />
-              </span>
-            ) : (
-              <RemixIcon name="add-line" size={13} />
-            )}
-            <span className="om-sa-composer-top-pill-label">{triggerLabel}</span>
-            {imageSettings && imageParameters.activeAdvancedCount > 0 && (
-              <span className="om-sa-param-badge">+{imageParameters.activeAdvancedCount}</span>
-            )}
-            <RemixIcon name="arrow-down-s-line" size={14} className="om-sa-pill-chevron" />
-          </Button>
-        }
-      >
-        <div className="om-sa-mode-menu">
-          <div className="om-sa-mode-menu-head">
-            <span className="om-sa-popover-label">{title}</span>
-            <span className="om-sa-mode-menu-count">{list.length}</span>
-          </div>
-          <div className="om-sa-mode-model-list" role="listbox" aria-label={title}>
-            <Button
-              variant="plain"
-              type="button"
-              role="option"
-              aria-selected={autoSelected}
-              data-active={autoSelected || undefined}
-              className="om-sa-mode-model-row"
-              onClick={() => {
-                onSelect('auto', defaultRouteModel);
-                if (!imageSettings) setOpenMenu(null);
-              }}
-            >
-              <span className="om-sa-mode-model-avatar" aria-hidden="true">
-                <RemixIcon name="sparkling-fill" size={14} />
-              </span>
-              <span className="om-sa-mode-model-copy">
-                <strong>{t('Auto (Recommended)')}</strong>
-                <span>{defaultRouteModel ? t('Uses {model}', { model: defaultRouteModel.label }) : t('Pick best configured model automatically')}</span>
-              </span>
-              {autoSelected && <RemixIcon name="check-line" size={15} />}
-            </Button>
-
-            {list.map(model => {
-              const isSelected = modelsActive && selectedModel?.id === model.id;
-              const ready = isModelRunnableOnProvider(model, providers);
-              return (
-                <Button
-                  key={model.id}
-                  variant="plain"
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  data-active={isSelected || undefined}
-                  className="om-sa-mode-model-row"
-                  onClick={() => {
-                    onSelect(model.id, model);
-                    if (!imageSettings) setOpenMenu(null);
-                  }}
-                >
-                  <span className="om-sa-mode-model-avatar" aria-hidden="true">
-                    <ModelAvatar name={model.label} modelId={model.modelId} provider={{ id: model.provider, custom: false }} />
-                  </span>
-                  <span className="om-sa-mode-model-copy">
-                    <span className="om-sa-mode-model-title-line">
-                      <strong>{model.label}</strong>
-                      <span className="om-sa-model-group-dot" data-ready={ready || undefined} aria-hidden="true" />
-                    </span>
-                    <span>{modelShortDescription(model, t)}</span>
-                  </span>
-                  {isSelected && <RemixIcon name="check-line" size={15} />}
-                </Button>
-              );
-            })}
-
-            {list.length === 0 && (
-              <div className="om-sa-model-unavailable">
-                <p className="om-muted">{t(modelProvidersEnabled ? 'No configured models yet. Connect a provider in Settings.' : 'No models available')}</p>
-              </div>
-            )}
-          </div>
-          {modelProvidersEnabled && (
-            <div className="om-sa-model-menu-foot">
-              <Button
-                variant="plain"
-                type="button"
-                className="om-sa-popover-link-row"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onOpenModelSettings();
-                }}
-              >
-                <RemixIcon name="settings-3-line" size={15} />
-                <span>{t('Manage providers')}</span>
-                <RemixIcon name="arrow-right-up-line" size={14} />
-              </Button>
-            </div>
-          )}
-        </div>
-        {imageSettings?.panel}
-      </Popover>
+        title={title}
+        modality={modality}
+        list={list}
+        providers={providers}
+        defaultRouteModel={defaultRouteModel}
+        selectedModel={selectedModel}
+        parameterStyle={modeId === 'design'}
+        modelsActive={modelsActive}
+        fallbackLabel={fallbackLabel}
+        disabled={disabled}
+        imageSettings={imageSettings && { ...imageSettings, advancedCount: imageParameters.activeAdvancedCount }}
+        onSelect={onSelect}
+        onOpenModelSettings={modelProvidersEnabled ? onOpenModelSettings : undefined}
+      />
     );
   };
 
@@ -1736,10 +1605,16 @@ export function ModeComposerTopBar({
   );
 
   if (modeId === 'design') {
+    const settingsClass = 'om-sa-mode-popover om-parameter-popover om-sa-style-settings';
+    const pickerClass = 'om-sa-mode-popover om-parameter-popover om-sa-game-choice-popover';
     const isHtml = options.designFormat === 'html';
     const activeScenario = findDesignScenario(options.designScenario) ?? designScenarios[0];
     const showMotion = isHtml && hasDesignMotion(activeScenario.id);
     const activeViewport = DESIGN_VIEWPORT_CHOICES.find(v => v.id === options.designViewport) ?? DESIGN_VIEWPORT_CHOICES[0];
+    const hasCustomWebglSettings = activeScenario.id === 'webgl' && (
+      options.webglScene !== DEFAULT_MODE_COMPOSER_OPTIONS.webglScene
+      || options.webglInteraction !== DEFAULT_MODE_COMPOSER_OPTIONS.webglInteraction
+    );
 
     const slidesLabel = options.deckSlides === 'auto' ? t('Auto') : options.deckSlides;
     const docFormatLabel = DOC_PAPER_LABELS[options.docPaper];
@@ -1767,7 +1642,7 @@ export function ModeComposerTopBar({
     ) => (
       <div className="om-sa-mode-field">
         <span className="om-sa-popover-label">{label}</span>
-        <div className={groupClassName ? `om-sa-popover-pills ${groupClassName}` : 'om-sa-popover-pills'} role="group" aria-label={label}>
+        <div className={cn('om-sa-popover-pills om-parameter-choices', groupClassName)} role="group" aria-label={label}>
           {(Object.keys(labels) as Value[]).map(value => (
             <Button
               key={value}
@@ -1787,7 +1662,7 @@ export function ModeComposerTopBar({
 
     const renderMotionField = () => renderStyleField(
       t('Motion'), HTML_DESIGN_MOTION_LABELS, options.designMotion, designMotion => onChange({ designMotion }),
-      'om-sa-motion-choices',
+      'om-sa-two-column-choices',
     );
 
     const renderStyleMenu = () => (
@@ -1798,7 +1673,7 @@ export function ModeComposerTopBar({
         align="start"
         initialFocus={false}
         aria-label={styleTitle}
-        className="om-sa-mode-popover om-sa-ssot-popover om-sa-style-settings"
+        className={settingsClass}
         trigger={
           <Button
             variant="plain"
@@ -1864,16 +1739,16 @@ export function ModeComposerTopBar({
         align="start"
         initialFocus={false}
         aria-label={isWebClone ? t('Clone settings') : t('Viewport & layout')}
-        className="om-sa-mode-popover om-sa-ssot-popover om-sa-style-settings"
+        className={settingsClass}
         trigger={
           <Button
             variant="plain"
             type="button"
             className="om-sa-composer-top-pill"
             data-active={
-              options.designViewport !== 'responsive'
+              options.designViewport !== DEFAULT_MODE_COMPOSER_OPTIONS.designViewport
               || (isWebClone && (Boolean(cloneHost) || options.cloneFidelity !== DEFAULT_MODE_COMPOSER_OPTIONS.cloneFidelity))
-              || activeScenario.id === 'webgl'
+              || hasCustomWebglSettings
               || openMenu === 'design-viewport'
               || undefined
             }
@@ -1896,7 +1771,7 @@ export function ModeComposerTopBar({
             <>
               {renderStyleField(
                 t('3D scene'), WEBGL_SCENE_LABELS, options.webglScene, webglScene => onChange({ webglScene }),
-                'om-sa-webgl-scene-choices',
+                'om-sa-two-column-choices',
               )}
               {renderStyleField(
                 t('Interaction'), WEBGL_INTERACTION_LABELS, options.webglInteraction,
@@ -1932,7 +1807,7 @@ export function ModeComposerTopBar({
         align="start"
         initialFocus={false}
         aria-label={t('Image scene')}
-        className="om-sa-mode-popover om-sa-game-choice-popover"
+        className={pickerClass}
         trigger={
           <Button
             variant="plain"
@@ -2023,7 +1898,7 @@ export function ModeComposerTopBar({
         align="start"
         initialFocus={false}
         aria-label={t('Design module')}
-        className="om-sa-mode-popover om-sa-game-choice-popover"
+        className={pickerClass}
         trigger={
           <Button
             variant="plain"
@@ -2162,7 +2037,7 @@ export function ModeComposerTopBar({
               align="start"
               initialFocus={false}
               aria-label={t(activeScenario.id === 'deck' ? 'Slides' : 'Document')}
-              className="om-sa-mode-popover om-sa-ssot-popover om-sa-style-settings"
+              className={settingsClass}
               trigger={
                 <Button
                   variant="plain"
@@ -2230,7 +2105,7 @@ export function ModeComposerTopBar({
           align="start"
           initialFocus={false}
           aria-label={t('Design medium')}
-          className="om-sa-mode-popover om-sa-game-choice-popover"
+          className={pickerClass}
           trigger={
             <Button
               variant="plain"
@@ -2318,7 +2193,7 @@ export function ModeComposerTopBar({
               align="start"
               initialFocus={false}
               aria-label={t('Design module')}
-              className="om-sa-mode-popover om-sa-game-choice-popover"
+              className={pickerClass}
               trigger={
                 <Button
                   variant="plain"
@@ -2387,7 +2262,7 @@ export function ModeComposerTopBar({
                 align="start"
                 initialFocus={false}
                 aria-label={t(activeScenario.id === 'deck' ? 'Slides' : 'Document')}
-                className="om-sa-mode-popover"
+                className={settingsClass}
                 trigger={
                   <Button
                     variant="plain"
@@ -2412,7 +2287,7 @@ export function ModeComposerTopBar({
                     <>
                       <div className="om-sa-mode-field">
                         <span className="om-sa-popover-label">{t('Length')}</span>
-                        <div className="om-sa-popover-pills">
+                        <div className="om-sa-popover-pills om-parameter-choices om-sa-four-column-choices">
                           {(['5-7', '8-12', '12-16', 'auto'] as const).map(len => (
                             <Button
                               key={len}
@@ -2430,7 +2305,7 @@ export function ModeComposerTopBar({
                       </div>
                       <div className="om-sa-mode-field">
                         <span className="om-sa-popover-label">{t('Speaker notes')}</span>
-                        <div className="om-sa-popover-pills">
+                        <div className="om-sa-popover-pills om-parameter-choices om-sa-two-column-choices">
                           {([true, false] as const).map(include => (
                             <Button
                               key={String(include)}
@@ -2450,7 +2325,7 @@ export function ModeComposerTopBar({
                   ) : (
                     <div className="om-sa-mode-field">
                       <span className="om-sa-popover-label">{t('Page format')}</span>
-                      <div className="om-sa-popover-pills">
+                      <div className="om-sa-popover-pills om-parameter-choices">
                         {(['a4', 'letter', 'report'] as const).map(paper => (
                           <Button
                             key={paper}
@@ -2469,7 +2344,7 @@ export function ModeComposerTopBar({
                   )}
                   <div className="om-sa-mode-field">
                     <span className="om-sa-popover-label">{t('Density')}</span>
-                    <div className="om-sa-popover-pills">
+                    <div className="om-sa-popover-pills om-parameter-choices">
                       {(['visual', 'balanced', 'detailed'] as const).map(density => (
                         <Button
                           key={density}
@@ -2502,7 +2377,7 @@ export function ModeComposerTopBar({
               align="start"
               initialFocus={false}
               aria-label={t('Image scene')}
-              className="om-sa-mode-popover om-sa-game-choice-popover"
+              className={pickerClass}
               trigger={
                 <Button
                   variant="plain"
@@ -2613,6 +2488,7 @@ export function ModeComposerTopBar({
             {/* SSOT variable parameter pills derived from the active image model */}
             <ModelParameterPills
               modality="image"
+              popoverClassName="om-parameter-popover"
               model={effectiveImageModel}
               values={options.imageParams}
               hasInputImage={hasInputImage}
@@ -3760,8 +3636,6 @@ export function ModeComposerTopBar({
             </div>
           </div>
         </Popover>
-        {/* On a new task the Game Studio hero picks the money-making game option; this switch only
-            shows where the hero is not on screen, such as a conversation already under way. */}
         {showPlayableAdSwitch && canChoosePlayableAd(options) && (
           <Tooltip
             label={t('Create an instantly playable portrait game with “Play again” and “Go to store” buttons added automatically.')}
