@@ -22,6 +22,14 @@
       "nullable": false,
       "maxLength": 128
     },
+    "attribution_scope": {
+      "type": "enum",
+      "required": false,
+      "nullable": false,
+      "enumValues": [
+        "platform"
+      ]
+    },
     "browser": {
       "type": "string",
       "required": false,
@@ -473,7 +481,8 @@
             "render_queue",
             "media_generator",
             "feedback_card",
-            "offer_card"
+            "offer_card",
+            "plugins_library"
           ],
           "maxLength": 128,
           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -487,6 +496,7 @@
             "prompt",
             "gate",
             "banner",
+            "modal",
             "cta_primary",
             "cta_secondary",
             "sign_in",
@@ -638,7 +648,8 @@
             "manage_api_tokens",
             "cursor_deeplink",
             "card",
-            "open_external"
+            "open_external",
+            "install_plugin"
           ],
           "maxLength": 128,
           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -729,6 +740,7 @@
             "favorite_remove",
             "close_button",
             "backdrop",
+            "esc",
             "escape_key",
             "manual",
             "other",
@@ -763,7 +775,12 @@
             "explainers",
             "product_ads",
             "brand_covers",
-            "motion_techniques"
+            "motion_techniques",
+            "mcp",
+            "prev",
+            "next",
+            "preview_new_tab",
+            "use_with_agent"
           ],
           "maxLength": 128,
           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -822,7 +839,8 @@
             "research",
             "visualization",
             "workflows",
-            "model_hub"
+            "model_hub",
+            "plugins"
           ]
         },
         "share_id": {
@@ -942,7 +960,8 @@
             "render_queue",
             "media_generator",
             "feedback_card",
-            "offer_card"
+            "offer_card",
+            "plugins_library"
           ],
           "maxLength": 128,
           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -956,6 +975,7 @@
             "prompt",
             "gate",
             "banner",
+            "modal",
             "cta_primary",
             "cta_secondary",
             "sign_in",
@@ -1107,7 +1127,8 @@
             "manage_api_tokens",
             "cursor_deeplink",
             "card",
-            "open_external"
+            "open_external",
+            "install_plugin"
           ],
           "maxLength": 128,
           "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
@@ -1196,7 +1217,8 @@
             "research",
             "visualization",
             "workflows",
-            "model_hub"
+            "model_hub",
+            "plugins"
           ]
         },
         "share_id": {
@@ -1550,6 +1572,20 @@
           "nullable": false,
           "min": 0
         },
+        "error_code": {
+          "type": "string",
+          "required": false,
+          "nullable": false,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
+        },
+        "error_reason": {
+          "type": "string",
+          "required": false,
+          "nullable": false,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
+        },
         "failure_category": {
           "type": "enum",
           "required": false,
@@ -1573,6 +1609,8 @@
             "entitlement_required",
             "byok_auth_failed",
             "policy_blocked",
+            "input_policy_rejected",
+            "output_policy_rejected",
             "rate_limited",
             "queue_full",
             "upstream_error",
@@ -1602,6 +1640,13 @@
           "nullable": false,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9._:@/-]+$"
+        },
+        "invalid_field": {
+          "type": "string",
+          "required": false,
+          "nullable": false,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
         },
         "modality": {
           "type": "enum",
@@ -1766,7 +1811,8 @@
             "research",
             "visualization",
             "workflows",
-            "model_hub"
+            "model_hub",
+            "plugins"
           ]
         },
         "share_id": {
@@ -2409,6 +2455,8 @@
             "tool_execution_failed",
             "delivery_failed",
             "policy_blocked",
+            "input_policy_rejected",
+            "output_policy_rejected",
             "timeout",
             "internal_error",
             "unknown_error"

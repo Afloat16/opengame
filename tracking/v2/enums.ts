@@ -90,16 +90,11 @@ export type V2WorkspaceType = (typeof V2_WORKSPACE_TYPES)[number];
 export const V2_STUDIOS = ['game', 'motion', 'design', 'super_agent', 'none'] as const;
 export type V2Studio = (typeof V2_STUDIOS)[number];
 
-export const V2_WORK_TYPES = [
-  'game',
-  'motion',
-  'prototype',
-  'ppt',
-  'website',
-  'design',
-  'other',
-  'none',
-] as const;
+/** Platform marker for events outside any work or studio; a missing value is an attribution gap. */
+export const V2_ATTRIBUTION_SCOPES = ['platform'] as const;
+export type V2AttributionScope = (typeof V2_ATTRIBUTION_SCOPES)[number];
+
+export const V2_WORK_TYPES = ['game', 'motion', 'prototype', 'ppt', 'website', 'design', 'other', 'none'] as const;
 export type V2WorkType = (typeof V2_WORK_TYPES)[number];
 
 export const V2_DEVICE_TYPES = ['desktop', 'mobile', 'tablet', 'unknown'] as const;
@@ -204,8 +199,7 @@ export const V2_PAGE_SCENES = [
   'coding',
   'research',
   'visualization',
-  'workflows',
-  'model_hub',
+  'workflows', 'model_hub', 'plugins',
 ] as const;
 export type V2PageScene = (typeof V2_PAGE_SCENES)[number];
 
@@ -292,8 +286,7 @@ export const V2_AREAS = [
   'assets_library',
   'render_queue',
   'media_generator',
-  'feedback_card',
-  'offer_card',
+  'feedback_card', 'offer_card', 'plugins_library',
 ] as const;
 export type V2Area = string;
 
@@ -452,8 +445,7 @@ export const V2_ELEMENTS = [
   'toggle_setting',
   'manage_api_tokens',
   'cursor_deeplink',
-  'card',
-  'open_external',
+  'card', 'open_external', 'install_plugin',
 ] as const;
 export type V2Element = string;
 
@@ -526,8 +518,7 @@ export const V2_OPTION_VALUES = [
   'product_promos',
   'explainers',
   'product_ads',
-  'brand_covers',
-  'motion_techniques',
+  'brand_covers', 'motion_techniques', 'mcp', 'prev', 'next', 'preview_new_tab', 'use_with_agent',
 ] as const;
 export type V2OptionValue = string;
 
@@ -613,7 +604,7 @@ export const V2_TURN_FAILURE_CODES = [
   'context_overflow',
   'tool_execution_failed',
   'delivery_failed',
-  'policy_blocked',
+  'policy_blocked', 'input_policy_rejected', 'output_policy_rejected',
   'timeout',
   'internal_error',
   'unknown_error',
@@ -701,7 +692,7 @@ export const V2_GENERATION_FAILURE_CODES = [
   'insufficient_balance',
   'entitlement_required',
   'byok_auth_failed',
-  'policy_blocked',
+  'policy_blocked', 'input_policy_rejected', 'output_policy_rejected',
   'rate_limited',
   'queue_full',
   'upstream_error',
@@ -956,6 +947,7 @@ const ENUM_GROUP_SPECS: readonly EnumGroupSpec[] = [
   { group: 'env', scope: 'global', owner: 'shared', values: V2_ENVS, labels: { production: '生产环境', test: '测试环境', development: '开发环境' } },
   { group: 'workspace_type', scope: 'global', owner: 'shared', values: V2_WORKSPACE_TYPES, labels: { personal: '个人空间', team: '团队空间', none: '无空间/访客' } },
   { group: 'studio', scope: 'global', owner: 'opendesign', values: V2_STUDIOS, labels: { game: '游戏工作台', motion: '视频工作台', design: '设计工作台', super_agent: '综合助手', none: '非工作台' } },
+  { group: 'attribution_scope', scope: 'global', owner: 'opendesign', values: V2_ATTRIBUTION_SCOPES },
   { group: 'work_type', scope: 'global', owner: 'opendesign', values: V2_WORK_TYPES, labels: { game: '游戏', motion: '视频/动效', prototype: '原型', ppt: '演示文稿', website: '网页', design: '平面设计', other: '其他', none: '无作品' } },
   { group: 'device_type', scope: 'global', owner: 'shared', values: V2_DEVICE_TYPES, labels: { desktop: '桌面端', mobile: '手机', tablet: '平板', unknown: '未知' } },
   { group: 'outcome', scope: 'global', owner: 'shared', values: V2_OUTCOMES, labels: { success: '成功', failure: '失败', cancelled: '取消', lost: '超时丢失' } },

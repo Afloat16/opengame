@@ -1,5 +1,7 @@
+import { TurnTiming } from './super-agent-timing.ts';
 import { hasOriginalRemakeIntent } from '../shared/game-contract.ts';
 import { isGameRuntimeKitCatalogId, resolveAcquireGameKitRequest } from '../shared/game-runtime-kit.ts';
+import { normalizeSuperAgentUsage, sanitizeSuperAgentTokenCount } from './super-agent-usage.ts';
 import {
   describeExternalMcpOrigin,
   sanitizeExternalHandoff,
@@ -37,6 +39,7 @@ import { legacyToolName } from '../shared/public-names.mjs';
 import { isProviderSetupOpenTool, providerSetupOpenedFields, type OmTracking } from '../shared/tracking.ts';
 import { scheduleBackgroundSourceUpdate } from '../shared/source-update.ts';
 import { getCloudTrackingBridge, runWithCloudTrackingActor } from './cloud-tracking-context.ts';
+import { buildSuperAgentTurnTrackingActor, resolveSuperAgentTurnId, runWithSuperAgentTurnTrackingActor } from './super-agent-tracking-helpers.ts';
 import type { CloudBridgeTurnFinishedEvent, CloudTrackingBridgeActor } from '../shared/cloud-tracking-bridge.ts';
 import {
   canonicalV2TurnId,
@@ -47,15 +50,12 @@ import {
 import type {
   V2AttachmentKind,
   V2CanonicalToolName,
-  V2FailureCategory,
   V2FeedbackReasonTag,
   V2Studio,
-  V2TurnFailureCode,
-  V2TurnFailureStage,
   V2WorkType,
 } from '../tracking/v2/enums.ts';
 import { recordSuperAgentTurnTrace } from '../shared/super-agent-session-tracking.ts';
-import { recordSuperAgentTurn } from '../src/observability/metrics.ts';
+import { recordSuperAgentTurn } from '../src/observability/gateway-metrics.ts';
 import { modelId, slug, uuid } from '../tracking/core.ts';
 import { mcpRawToolNames, mcpToolNames } from '../tracking/events.ts';
 import { superAgentHostContext } from '../tracking/host.ts';
@@ -68,6 +68,7 @@ import {
   superAgentErrorSignature,
   toolFinishedFields,
   toolInputFields,
+  type SuperAgentErrorAttribution,
   type SuperAgentFailedStage,
 } from '../tracking/tool-fields.ts';
 import {
@@ -114,7 +115,7 @@ import {
   type AgentToolCallResponse,
 } from '../shared/agent-runtimes.ts';
 import { findCapability, type CapabilityDefinition } from '../shared/capability-registry.ts';
-import type { Modality } from '../shared/gateway.ts';
+import type { GenerationJob, Modality } from '../shared/gateway.ts';
 import { composerTurnOptions, renderComposerOptions, TURN_CONTEXT_MAX_OPTIONS, TURN_CONTEXT_MAX_OPTION_LENGTH } from '../shared/agent-turn-context.ts';
 import { COMPOSER_OPTION_PRECEDENCE } from '../shared/super-agent-business-instructions.ts';
 import { normalizeToolInput, phase1Tools, validateInput } from '../shared/phase1-tools.ts';
@@ -167,6 +168,7 @@ import {
   type SuperAgentArtifact,
   type SuperAgentChat,
   type SuperAgentPilotFailure,
+  type SuperAgentPilotInput,
   type SuperAgentChatSummary,
   type SuperAgentChoiceCard,
   type SuperAgentChoiceCardResponse,
@@ -207,6 +209,7 @@ import {
 } from '../shared/super-agent.ts';
 import { resolveProviderSetupEntry, type ProviderSetupEntry } from '../shared/workspace-url.ts';
 import { getWorkflow, readWorkflowResource, workflowNames, workflowResources, workflowSections } from '../shared/workflow.ts';
+import { stripWorkflowSummaryFence, stripWorkflowSummaryForDisplay } from '../shared/workflow-summary.ts';
 import type { WorkspaceStore } from '../workspace.ts';
 import { accountMediaState } from './account-media.ts';
 import { adoptAgentProcess, agentInvocation, claudeCliInvocation, normalizeAgentModels, withCallerSurfaceEnv } from './agent-discovery.ts';
@@ -252,19 +255,32 @@ import type {
   SuperAgentStreamPacket,
 } from '../src/contracts/super-agent-cluster.ts';
 import { executeRemoteServiceRun } from './agent-service-adapter.ts';
+import { pilotFailureReason } from './cloud/pilot/failure-reason.ts';
 import {
   cancelPilotInput,
   PILOT_MESSAGES,
   PILOT_STOP_CONFIRM_MS,
   pilotInputRequestId,
   pilotTurnLimitMs,
-  pilotTurnTokenAccess,
+  pilotTurnIdentity,
   resumePilotTurn,
   runPilotTurn,
+  type PilotInputClient,
   type PilotResumeOutcome,
   type PilotTurnDeps,
   type PilotTurnOutcome,
 } from './cloud/pilot/run.ts';
+import { pilotFailureWithCode, resolveSuperAgentTurnFailureTelemetry } from './super-agent-failure-attribution.ts';
+import {
+  APPROVAL_CONNECTION_MESSAGE,
+  createPilotApprovalSdk,
+  hasPilotApprovalReceipt,
+  isPilotApprovalCardId,
+  PILOT_APPROVAL_REQUEST_TIMEOUT_MS,
+  PilotApprovalLoop,
+  pilotApprovalEnabled,
+  type PilotApprovalSdk,
+} from './cloud/pilot/approvals.ts';
 import {
   confirmGameMedia,
   declaredMediaKinds,
@@ -275,25 +291,40 @@ import {
   type PilotDeliveryEvidence,
 } from './cloud/pilot/saved-delivery.ts';
 import { checkPilotDelivery, PILOT_DELIVERY_NOTICES, shouldNotifyPilotPresentFailure } from './cloud/pilot/delivery.ts';
-import { extractPilotMediaGenerationEvents, isPilotBuiltinMediaTool, type PilotMediaBoundProject } from './cloud/pilot/media-tracking.ts';
+import { extractPilotMediaGenerationEvents, isPilotBuiltinMediaTool, recordPilotMediaJobModels, type PilotMediaBoundProject, type PilotObservedRemoteCompletion } from './cloud/pilot/media-tracking.ts';
+import type { LiveMediaJobPatch, LiveMediaUpdateSource } from './cloud/pilot/live-media-state.ts';
+import type { ObservedMediaJobEvent, PilotMediaTurnObserver } from './cloud/pilot/media-observer.ts';
+import {
+  applyObservedPilotMediaBatch,
+  buildRetainedLiveMediaList,
+  cleanupActiveLiveMediaResources,
+  mapLocalGatewayPhaseToStage,
+  recordObservedRemoteCompletionOnTurn,
+  removeLiveMediaJobsFromTurn,
+  resolveLocalGatewayJobPatch,
+  scheduleLocalQueueGraceTimer,
+  seedPilotMediaObserverFromLiveJobs,
+  syncPilotMediaObserverForJob,
+  upsertLiveMediaJobOnTurn,
+} from './cloud/pilot/live-media-coordinator.ts';
 import { chatProjectStoreFor } from './chat-project-bindings.ts';
-import { gameShelf, listShelfFilesAt } from './cloud/shelf/client.ts';
+import { gameShelf } from './cloud/shelf/client.ts';
 import { libraryAccessFor } from './cloud/shelf/library-index.ts';
 import { motionProjectLookupFor } from './cloud/motion-projects.ts';
+import { cloudScenarioDesignStudioEnabled, createCloudWorkflowRunLookup, indexAndWriteBackPilotTurnOutputs, preserveUnsettledWorkflowOutputsBaseline, snapshotWorkflowOutputsBeforeTurn, validateWorkflowAttachments } from './cloud/scenario-runs.ts';
 import { diskAttachmentStore, type AttachmentLocation, type AttachmentStore } from './super-agent-attachments.ts';
 import { preparePilotAttachments, withMotionTitles, type CatalogKind, type PilotAttachmentSources } from './cloud/pilot/attachments.ts';
 import { designCatalog } from '../shared/design-catalog.ts';
 import { pilotCatalog } from './cloud/pilot/catalog.ts';
 import { ATTACHMENT_MESSAGES, shelfAttachmentStore, type ShelfAttachmentStore } from './cloud/shelf/attachments.ts';
-import { chatOutputsFileUrl, chatOutputsShelfProject, createChatOutputsProject, OUTPUTS_MOUNT } from './cloud/shelf/outputs.ts';
+import { chatOutputsFileUrl, chatOutputsShelfProject, createChatOutputsProject } from './cloud/shelf/outputs.ts';
 import { isClientRequestId, uuidForRequest } from './request-uuid.ts';
 import {
   configuredPilotSkills,
   createPilotSessions,
-  isEvalSkillOverrideAllowed,
   mountSessionProject,
+  parseCreateEvalOptions,
   pilotMcpUrl,
-  VALID_PILOT_SKILLS_VERSION,
   type PilotProjectMount,
   type PilotSessions,
   type PilotSessionsClient,
@@ -334,7 +365,8 @@ import {
 import { resolveLocalAgent } from './local-agents.ts';
 import { buildMediaSettingsHandoff, compactModelForDiscovery, MCP_DEFAULT_MODEL_PAGE_LIMIT, resolveMediaSetupEntry } from './media-use.ts';
 import { gatewayFor } from './service.ts';
-import { paidGenerationForbiddenError } from './settings-storage.ts';
+import { paidGenerationForbiddenError, readWorkspacePaidGenerationPolicy } from './settings-storage.ts';
+import { allowsAutomationPaidGeneration, paidMediaAction } from './paid-media-action.ts';
 import {
   AcpBootstrapError,
   agentExitError,
@@ -395,6 +427,7 @@ type StopOptions = {
   /** Pilot's answer for the turn's input is already known, or Pilot could not give one: end the turn here. */
   pilotAnswered?: boolean;
   pilotFailure?: SuperAgentPilotFailure;
+  pilotReason?: string;
   pilotTerminalCode?: Extract<PilotTurnOutcome, { state: 'failed' }>['terminalCode'];
 };
 type ApprovalDecision =
@@ -409,6 +442,7 @@ interface ActiveSuperAgentChat {
   pilotGrant?: PilotGrantLease;
   /** A cloud turn's attachments for Pilot, checked when the turn started (OPEND-6095). */
   pilotAttachments?: PilotTurnDeps['attachments'];
+  pilotApprovalLoop?: PilotApprovalLoop;
   /** The request ID of the input this turn sent to Pilot. */
   pilotRequestId?: string;
   /** The detached input being replaced, until its removal is saved. */
@@ -417,6 +451,8 @@ interface ActiveSuperAgentChat {
   skipPilotTurnMetric?: boolean;
   /** Set once Stop has asked Pilot to cancel the input; keeps what Stop was called with for the turn's end. */
   pilotStop?: { promise: Promise<SuperAgentChat>; error?: string | Error; options?: StopOptions };
+  /** The confirmed cancellation and the local Stop timeout can race to hand off the same project. */
+  cancelledOutputs?: Promise<void>;
   rpc?: AssetAgentRpc;
   abortController?: AbortController;
   chat: SuperAgentChat;
@@ -439,11 +475,14 @@ interface ActiveSuperAgentChat {
   /** Optional per-turn tightening (e.g. a queued on-request item) that does not overwrite chat.permissionMode. */
   permissionMode?: SuperAgentPermissionMode;
   failFastOnApproval?: boolean;
+  /** Server-owned authorization for a single headless automation execution. */
+  automationPaidRunApproved?: boolean;
   turnApprovalCount?: number;
   threadLockRecovered?: boolean;
   done: Promise<void>;
   finish: () => void;
   turnStartedAt: number;
+  timing: TurnTiming;
   turnIndex: number;
   isResume: boolean;
   resumedFromStale?: boolean;
@@ -481,16 +520,29 @@ interface ActiveSuperAgentChat {
   deliveredDesignIds?: Set<string>;
   mutatedDesignIds?: Set<string>;
   touchedMotionIds?: Set<string>;
+  deliveredMotionIds?: Set<string>;
+  mutatedMotionIds?: Set<string>;
   writtenGameCodeIds?: Set<string>;
   /** Games whose files were delivered in an earlier turn but could not be validated yet (OPEND-6782). */
   revalidateGameIds?: Set<string>;
   wroteGameFilesIds?: Set<string>;
   deliveredGameRevisions?: Map<string, string>;
+  /** True when this turn was picked up after a process restart (OPEND-6755). */
+  pilotPickedUp?: boolean;
+  /** True once post-commit media artifact URLs have been refreshed for this turn (OPEND-6755). */
+  refreshedPilotMediaArtifacts?: boolean;
   carriedDraftGameId?: string;
   initialGameFingerprints?: Map<string, string>;
   liveMediaJobs?: Map<string, SuperAgentLiveMediaJob>;
   mediaJobAliases?: Map<string, string>;
   unsubscribeMediaProgress?: () => void;
+  unsubscribeGatewayJobs?: () => void;
+  watchedGatewayJobIds?: Set<string>;
+  liveMediaTimers?: Map<string, ReturnType<typeof setTimeout>>;
+  pilotMediaObserver?: PilotMediaTurnObserver;
+  baseTurnLimitMs?: number;
+  turnDeadlineAt?: number;
+  lastMediaCompletionAt?: number;
   presentedArtifactIds?: Set<string>;
   turnArtifactIds?: Set<string>;
   turnUserMessageId?: string;
@@ -515,14 +567,14 @@ interface ActiveSuperAgentChat {
   v2Actor?: CloudTrackingBridgeActor;
   pilotDelivery?: PilotDeliveryEvidence;
   v2EmittedGenerationCallIds?: Set<string>;
+  v2PilotJobModels?: Map<string, string>;
+  v2PilotJobRemoteCompletedAt?: Map<string, PilotObservedRemoteCompletion>;
   /** Resolved interaction track (`direct` vs `creative-align`) for this turn. */
   interactionTrack?: SuperAgentInteractionTrack;
   /** Whether this turn's client supports rendering an interactive Choice Card. */
   supportsChoiceCard?: boolean;
 }
 
-/** Upper bound for token counts in telemetry (10B tokens), replacing the mistaken 24h duration cap. */
-export const MAX_SUPER_AGENT_TOKEN_COUNT = 10_000_000_000;
 
 export function resolveSuperAgentWorkContext(input: {
   latestGameId?: string;
@@ -583,13 +635,16 @@ export function resolveSuperAgentWorkContext(input: {
   return { workType, studio };
 }
 
+function turnFailureMetric(attribution: SuperAgentErrorAttribution) {
+  return attribution.error_detail === 'quota_exhausted' ? 'INSUFFICIENT_BALANCE' : attribution.error_code;
+}
+
 function settledPilotResult(outcome: SettledPilotTurn): string {
   if (outcome.state === 'idle') return 'COMPLETED';
   if (outcome.state === 'cancelled') return 'CANCELLED';
   if (outcome.terminalCode) return outcome.terminalCode;
-  return superAgentError(outcome.pilotFailure
-    ? Object.assign(new Error(outcome.error), { code: outcome.pilotFailure.code })
-    : outcome.error);
+  const failureCode = outcome.pilotFailure?.code ?? pilotFailureReason(outcome);
+  return turnFailureMetric(superAgentErrorAttribution(pilotFailureWithCode(outcome.error, failureCode)));
 }
 
 /** Count on the replica that saved the transition, independently of the tracking bridge. */
@@ -656,57 +711,15 @@ export function mapSuperAgentFeedbackReasonTag(code: string): V2FeedbackReasonTa
   return 'other';
 }
 
-export function sanitizeSuperAgentTokenCount(value: unknown): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
-  return Math.min(MAX_SUPER_AGENT_TOKEN_COUNT, Math.round(value));
-}
-
-export function normalizeSuperAgentUsage(raw: unknown): SuperAgentUsage | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const u = raw as Record<string, unknown>;
-  const inputTokens = sanitizeSuperAgentTokenCount(u.inputTokens ?? u.input_tokens);
-  const cachedInputTokens = sanitizeSuperAgentTokenCount(
-    u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadInputTokens ?? u.cache_read_input_tokens,
-  );
-  const outputTokens = sanitizeSuperAgentTokenCount(u.outputTokens ?? u.output_tokens);
-  const reasoningOutputTokens = sanitizeSuperAgentTokenCount(u.reasoningOutputTokens ?? u.reasoning_output_tokens);
-  const thoughtTokens = sanitizeSuperAgentTokenCount(u.thoughtTokens ?? u.thought_tokens ?? reasoningOutputTokens);
-  const totalTokens = sanitizeSuperAgentTokenCount(u.totalTokens ?? u.total_tokens ?? u.used)
-    ?? (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined);
-  if (
-    inputTokens === undefined
-    && cachedInputTokens === undefined
-    && outputTokens === undefined
-    && reasoningOutputTokens === undefined
-    && thoughtTokens === undefined
-    && totalTokens === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
-    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
-    ...(totalTokens !== undefined ? { totalTokens } : {}),
-  };
-}
+export { MAX_SUPER_AGENT_TOKEN_COUNT, normalizeSuperAgentUsage, sanitizeSuperAgentTokenCount } from './super-agent-usage.ts';
 
 export function computeTurnUsageDelta(cumulative: SuperAgentUsage, baseline?: SuperAgentUsage): SuperAgentUsage {
-  if (!baseline) return { ...cumulative };
-  if (
-    (cumulative.totalTokens !== undefined && baseline.totalTokens !== undefined && cumulative.totalTokens < baseline.totalTokens)
-    || (cumulative.inputTokens !== undefined && baseline.inputTokens !== undefined && cumulative.inputTokens < baseline.inputTokens)
-    || (cumulative.outputTokens !== undefined && baseline.outputTokens !== undefined && cumulative.outputTokens < baseline.outputTokens)
-  ) {
-    // Thread counters reset (e.g. backend rotated threads); treat cumulative as this turn's usage.
-    return { ...cumulative };
-  }
+  if (!baseline || usageCountersReset(cumulative, baseline)) return { ...cumulative };
   const sub = (curr?: number, prev?: number): number | undefined =>
     curr === undefined ? undefined : Math.max(0, curr - (prev ?? 0));
   const inputTokens = sub(cumulative.inputTokens, baseline.inputTokens);
   const cachedInputTokens = sub(cumulative.cachedInputTokens, baseline.cachedInputTokens);
+  const cacheWriteInputTokens = sub(cumulative.cacheWriteInputTokens, baseline.cacheWriteInputTokens);
   const outputTokens = sub(cumulative.outputTokens, baseline.outputTokens);
   const reasoningOutputTokens = sub(cumulative.reasoningOutputTokens, baseline.reasoningOutputTokens);
   const thoughtTokens = sub(cumulative.thoughtTokens, baseline.thoughtTokens);
@@ -715,11 +728,20 @@ export function computeTurnUsageDelta(cumulative: SuperAgentUsage, baseline?: Su
   return {
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
     ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
   };
+}
+
+function usageCountersReset(cumulative: SuperAgentUsage, baseline: SuperAgentUsage): boolean {
+  return (
+    (cumulative.totalTokens !== undefined && baseline.totalTokens !== undefined && cumulative.totalTokens < baseline.totalTokens)
+    || (cumulative.inputTokens !== undefined && baseline.inputTokens !== undefined && cumulative.inputTokens < baseline.inputTokens)
+    || (cumulative.outputTokens !== undefined && baseline.outputTokens !== undefined && cumulative.outputTokens < baseline.outputTokens)
+  );
 }
 
 export function addSuperAgentUsage(base: SuperAgentUsage | undefined, delta: SuperAgentUsage): SuperAgentUsage {
@@ -728,6 +750,7 @@ export function addSuperAgentUsage(base: SuperAgentUsage | undefined, delta: Sup
     a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
   const inputTokens = add(base.inputTokens, delta.inputTokens);
   const cachedInputTokens = add(base.cachedInputTokens, delta.cachedInputTokens);
+  const cacheWriteInputTokens = add(base.cacheWriteInputTokens, delta.cacheWriteInputTokens);
   const outputTokens = add(base.outputTokens, delta.outputTokens);
   const reasoningOutputTokens = add(base.reasoningOutputTokens, delta.reasoningOutputTokens);
   const thoughtTokens = add(base.thoughtTokens, delta.thoughtTokens);
@@ -736,6 +759,7 @@ export function addSuperAgentUsage(base: SuperAgentUsage | undefined, delta: Sup
   return {
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
     ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
@@ -753,7 +777,8 @@ const PILOT_GRANT_ADOPT_GRACE_MS = 2 * 60_000;
 
 /** A cloud turn whose input Pilot may still be running: it is picked up again instead of being marked failed. */
 function pilotTurnResumable(chat: SuperAgentChat): boolean {
-  return chat.state === 'running' && Boolean(chat.remote?.activeInput);
+  return Boolean(chat.remote?.activeInput) && (chat.state === 'running'
+    || (chat.state === 'waiting' && chat.approvals?.some(item => item.singleUse)));
 }
 
 const requiresNewerCodex = (model: unknown) => model === 'gpt-6.2-astra' || model === 'gpt-6.2-sol';
@@ -766,6 +791,17 @@ export function resolveGameArtifactPreviewUrl(gameId: string, cover: unknown): s
     return `/motion-api/games/${encodeURIComponent(gameId)}/play/${trimmed.replace(/^\/+/, '')}`;
   }
   return trimmed.replace(/^\/api\//, '/motion-api/');
+}
+
+function withUrlVersionParam(rawUrl: string, version: string): string {
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    parsed.searchParams.set('v', version);
+    if (/^[a-z][a-z\d+.-]*:/i.test(rawUrl)) return parsed.toString();
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return rawUrl;
+  }
 }
 
 function isCodexBeforeGpt62(userAgent: unknown): boolean {
@@ -1355,10 +1391,9 @@ export function extractActionCardFromTool(
     ) {
       return actionCardForProviderSetupEntry('agent_media_balance_low');
     }
-    if (
-      CONCURRENCY_LIMIT_ERROR_RE.test(errorText)
-      && isOpenDesignAccountMediaCall(args, payload, errorText, context)
-    ) {
+  const isProviderCapPayload =
+    payload?.code === 'provider_concurrency_exceeded' || payload?.errorCode === 'provider_concurrency_exceeded';
+  if (!isProviderCapPayload && CONCURRENCY_LIMIT_ERROR_RE.test(errorText) && isOpenDesignAccountMediaCall(args, payload, errorText, context)) {
       return {
         id: 'action:concurrency_limit:agent_media_balance_low',
         kind: 'concurrency_limit',
@@ -1583,6 +1618,7 @@ function validateTurnInput(
   if (input.attachments !== undefined && (!Array.isArray(input.attachments) || input.attachments.length > 30)) {
     throw new Error('Too many resource attachments (max 30)');
   }
+  validateWorkflowAttachments(input.attachments);
   if (input.followUpBehavior !== undefined && input.followUpBehavior !== 'steer' && input.followUpBehavior !== 'queue') {
     throw new Error('Invalid follow-up behavior');
   }
@@ -2470,7 +2506,7 @@ function removeChatArtifacts(chat: SuperAgentChat, ids: Set<string>) {
 }
 
 const MAX_CHAT_ARTIFACTS = 80;
-const MAX_LIVE_MEDIA_JOBS = 48;
+const MAX_LIVE_MEDIA_JOBS = 100;
 
 function artifactEvictionPriority(kind: SuperAgentArtifact['kind']): number {
   if (kind === 'workspace-file' || kind === 'web' || kind === 'model-catalog') return 0;
@@ -3093,6 +3129,10 @@ export class SuperAgentConversations {
     tracking?: OmTracking;
     /** Pilot session management for cloud turns; defaults to OPEND-5965's, bound to this workspace. */
     pilotSessions?: PilotSessions;
+    /** Optional override for Pilot paid-media approvals (defaults to Pilot SDK 0.8.0 methods). */
+    pilotApprovals?: (client: PilotInputClient) => PilotApprovalSdk;
+    pilotApprovalPollMs?: number;
+    pilotApprovalTimeoutMs?: number;
     /** How long Stop waits for Pilot's answer; defaults to `PILOT_STOP_CONFIRM_MS`. */
     pilotStopConfirmMs?: number;
     /** How long a mid-turn `updateSettings` call waits for Pilot; defaults to `PILOT_SETTINGS_DEADLINE_MS`. */
@@ -3221,7 +3261,18 @@ export class SuperAgentConversations {
       }
 
       if (command.kind === 'approve') {
-        if (!ownsActive) return { ok: false, message: 'Approval is no longer pending' };
+        if (!ownsActive) {
+          if (!isPilotApprovalCardId(command.approvalId) || !pilotApprovalEnabled()) {
+            return { ok: false, message: 'Approval is no longer pending' };
+          }
+          for (let i = 0; i < 40 && this.preparingHoldTokens.get(id) === holdToken; i += 1) {
+            if (this.active.get(id)?.holdToken === holdToken) break;
+            await delay(25);
+          }
+          if (this.active.get(id)?.holdToken !== holdToken) {
+            return { ok: false, status: 503, code: 'PILOT_APPROVAL_UNAVAILABLE', message: APPROVAL_CONNECTION_MESSAGE };
+          }
+        }
         const chat = await this.answer(id, command.approvalId, command.accepted, command.alwaysAllow);
         return { ok: true, chat: chat as unknown as StoredChat };
       }
@@ -3560,6 +3611,7 @@ export class SuperAgentConversations {
 
   private resolveFailFastOnApproval(active: ActiveSuperAgentChat | undefined, prefs: SuperAgentPreferences): boolean {
     if (typeof active?.failFastOnApproval === 'boolean') return active.failFastOnApproval;
+    if (active?.chat.remote?.evalMode || active?.chat.remote?.evalSkillsVersion) return true;
     if (typeof this.options.failFastOnApproval === 'boolean') return this.options.failFastOnApproval;
     if (typeof prefs.failFastOnApproval === 'boolean') return prefs.failFastOnApproval;
     const rawEnv = process.env.OPENMOTION_FAIL_FAST_ON_APPROVAL?.trim().toLowerCase();
@@ -3734,6 +3786,14 @@ export class SuperAgentConversations {
   /** Marks a stored turn that no process runs as interrupted, and fills in what is derived from the conversation. */
   private async prepareStoredChat(chat: SuperAgentChat, hydrateFiles: boolean): Promise<SuperAgentChat> {
     const id = chat.id;
+    if (chat.approvals?.some(item => item.singleUse)
+      && (!pilotApprovalEnabled() || !chat.remote?.activeInput?.approvalUiEnabled || chat.remote.activeInput.stopRequested)) {
+      chat.approvals = chat.approvals.filter(item => !item.singleUse);
+      if (chat.state === 'waiting' && !chat.approvals.length && chat.remote?.activeInput) {
+        chat.state = 'running';
+        if (chat.turnActivity?.phase === 'waiting_approval') chat.turnActivity = { ...chat.turnActivity, phase: 'thinking' };
+      }
+    }
     if (chat.state === 'running' || chat.state === 'waiting') {
       const ownedElsewhere = !this.starting.has(id) && !this.steering.has(id)
         ? await this.turns.heldElsewhere(id)
@@ -3755,25 +3815,21 @@ export class SuperAgentConversations {
   }
 
   private prepareLiveDisplaySnapshot(snapshot: SuperAgentChat, isLiveTurn: boolean): SuperAgentChat {
-    if (!snapshot.messages.some(msg => msg.role === 'assistant' && msg.text)) {
-      return snapshot;
-    }
+    if (!snapshot.messages.some(msg => msg.role === 'assistant' && msg.text)) return snapshot;
     let mutated = false;
     const messages = snapshot.messages.map(msg => {
       if (msg.role !== 'assistant' || !msg.text) return msg;
       let sanitized = this.sanitizeAssistantTextForChat(snapshot, msg.text);
       let streamingCard = false;
-      if (isLiveTurn || msg.status === 'streaming') {
+      const streaming = isLiveTurn || msg.status === 'streaming';
+      if (streaming) {
         streamingCard = !msg.choiceCard && hasStreamingChoiceCardFence(sanitized);
         sanitized = stripStreamingChoiceCardFence(sanitized);
       }
+      sanitized = stripWorkflowSummaryForDisplay(sanitized, streaming);
       if (sanitized === msg.text && !streamingCard) return msg;
       mutated = true;
-      return {
-        ...msg,
-        text: sanitized,
-        ...(streamingCard ? { choiceCardStreaming: true } : {}),
-      };
+      return { ...msg, text: sanitized, ...(streamingCard ? { choiceCardStreaming: true } : {}) };
     });
     return mutated ? { ...snapshot, messages } : snapshot;
   }
@@ -3930,8 +3986,9 @@ export class SuperAgentConversations {
     engine?: SuperAgentEngine;
     model?: string;
     permissionMode?: SuperAgentPermissionMode;
-    /** Optional candidate Prism Skills version for non-production evaluation runs. */
+    /** Optional candidate Prism Skills version or explicit evalMode (gated by `APP_PILOT_ALLOW_EVAL_SKILL_OVERRIDE`). */
     pilotSkillsVersion?: string;
+    evalMode?: boolean;
     /** Optional initial interaction track hint for interactive 0->1 Studio sessions. */
     interactionTrack?: SuperAgentInteractionTrack;
     /** Whether the calling client can render an interactive Choice Card on Turn 1. */
@@ -3939,21 +3996,7 @@ export class SuperAgentConversations {
     /** Creating again with the same request ID returns the conversation it created (OPEND-6092). */
     requestId?: string;
   } = {}): Promise<SuperAgentChat> {
-    let evalSkillsVersion: string | undefined;
-    if (input.pilotSkillsVersion !== undefined && input.pilotSkillsVersion !== null) {
-      if (!isEvalSkillOverrideAllowed()) {
-        throw new CloudTurnError(
-          403,
-          'EVAL_SKILL_OVERRIDE_DISABLED',
-          'Candidate Pilot Skills overrides are disabled on this server.',
-        );
-      }
-      const trimmed = typeof input.pilotSkillsVersion === 'string' ? input.pilotSkillsVersion.trim() : '';
-      if (!trimmed || !VALID_PILOT_SKILLS_VERSION.test(trimmed)) {
-        throw new CloudTurnError(400, 'INVALID_PILOT_SKILLS_VERSION', 'Invalid pilotSkillsVersion.');
-      }
-      evalSkillsVersion = trimmed;
-    }
+    const { evalSkillsVersion, evalMode } = parseCreateEvalOptions(input);
     if (input.requestId !== undefined) {
       if (!isClientRequestId(input.requestId)) throw new Error('Invalid requestId');
       const id = uuidForRequest('og-chat', input.requestId);
@@ -3966,7 +4009,7 @@ export class SuperAgentConversations {
           if ((error as Error).message !== 'CONVERSATION_NOT_FOUND') throw error;
         }
         try {
-          return await this.createChat(input, id, evalSkillsVersion);
+          return await this.createChat(input, id, evalSkillsVersion, evalMode);
         } catch (error) {
           // Another replica created it for the same request meanwhile.
           if ((error as Error).message !== CHAT_SAVE_CONFLICT) throw error;
@@ -3980,7 +4023,7 @@ export class SuperAgentConversations {
         this.creatingChats.delete(id);
       }
     }
-    return this.createChat(input, randomUUID(), evalSkillsVersion);
+    return this.createChat(input, randomUUID(), evalSkillsVersion, evalMode);
   }
 
   /**
@@ -4029,6 +4072,7 @@ export class SuperAgentConversations {
     input: NonNullable<Parameters<SuperAgentConversations['create']>[0]>,
     id: string,
     evalSkillsVersion?: string,
+    evalMode?: boolean,
   ): Promise<SuperAgentChat> {
     const now = Date.now();
     const runtimeId =
@@ -4058,6 +4102,7 @@ export class SuperAgentConversations {
       externalHandoff
       || input.initialArtifact?.kind
       || evalSkillsVersion
+      || evalMode
       || normalizedIntent === 'coding',
     );
     const initialSupportsChoiceCard = lockedDirectAtCreate
@@ -4093,7 +4138,14 @@ export class SuperAgentConversations {
       artifacts: [],
       approvals: [],
       ...(externalHandoff ? { externalHandoff } : {}),
-      ...(evalSkillsVersion ? { remote: { evalSkillsVersion } } : {}),
+      ...(evalSkillsVersion || evalMode
+        ? {
+            remote: {
+              ...(evalSkillsVersion ? { evalSkillsVersion } : {}),
+              ...(evalMode ? { evalMode: true } : {}),
+            },
+          }
+        : {}),
     };
     if (input.initialArtifact?.kind) {
       const stored = upsertChatArtifact(chat, buildValidatedArtifact(input.initialArtifact, now), true);
@@ -4549,6 +4601,8 @@ export class SuperAgentConversations {
     const live = this.active.get(id);
     if (live) {
       live.deleted = true;
+      live.pilotMediaObserver?.stop();
+      live.pilotMediaObserver = undefined;
       if (live.persistTimer) {
         clearTimeout(live.persistTimer);
         live.persistTimer = undefined;
@@ -4880,6 +4934,111 @@ export class SuperAgentConversations {
     const meta = (await this.stores.uploads.read(uploadId)) as unknown as UploadMeta | null;
     if (!meta) return null;
     return { ...meta, relativePath: meta.relativePath || path.basename(meta.name) };
+  }
+
+  /**
+   * Lists uploaded files belonging to `chatId` for `+` / `@` file lookup, preserving each file's
+   * relative path so files uploaded from nested folders remain searchable and distinguishable across
+   * sessions and devices (OPEND-6386).
+   */
+  async listUploadedFiles(
+    chatId: string,
+    options: { query?: string; limit?: number; chat?: SuperAgentChat | null } = {},
+  ): Promise<SuperAgentResourceAttachment[]> {
+    const normalizedChatId = chatId.trim().toLowerCase();
+    if (!isSuperAgentId(normalizedChatId)) return [];
+    const query = typeof options.query === 'string' ? options.query.trim().toLowerCase() : '';
+    const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+    const limit = Number.isFinite(Number(options.limit))
+      ? Math.max(1, Math.min(200, Math.floor(Number(options.limit))))
+      : 80;
+
+    const ordered: UploadMeta[] = [];
+    const seenIds = new Set<string>();
+    const addMeta = (raw: UploadMeta | null | undefined) => {
+      if (!raw || typeof raw.id !== 'string' || !isSuperAgentId(raw.id)) return;
+      const id = raw.id.toLowerCase();
+      if (seenIds.has(id)) return;
+      if (raw.chatId && raw.chatId.toLowerCase() !== normalizedChatId) return;
+      seenIds.add(id);
+      ordered.push({
+        ...raw,
+        id,
+        relativePath: raw.relativePath || path.basename(raw.name || 'uploaded-file.txt'),
+      });
+    };
+
+    const stored = await this.stores.uploads.listByChat?.(normalizedChatId).catch(() => []) ?? [];
+    for (const item of stored) {
+      addMeta(item as unknown as UploadMeta);
+    }
+
+    // Also include upload attachments already recorded on historical messages in this conversation,
+    // in case an older upload predated explicit chatId binding.
+    const messages = options.chat?.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const attachments = messages[i]?.attachments ?? [];
+      for (let j = attachments.length - 1; j >= 0; j -= 1) {
+        const att = attachments[j];
+        if (att.kind !== 'file' || att.rootKey !== 'upload' || !isSuperAgentId(att.id)) continue;
+        if (seenIds.has(att.id.toLowerCase())) continue;
+        const meta = await this.uploadMeta(att.id).catch(() => null);
+        addMeta(meta);
+      }
+    }
+
+    // Keep the newest upload per normalized relative path so re-uploads don't duplicate entries,
+    // while same-named files in different subdirectories (e.g. a/color.json vs b/color.json) stay distinct.
+    const seenPaths = new Set<string>();
+    const candidates: Array<{ item: SuperAgentResourceAttachment; score: number; order: number }> = [];
+    for (let index = 0; index < ordered.length; index += 1) {
+      const meta = ordered[index];
+      const relPath = uploadRelativePath(meta.relativePath, meta.name || 'uploaded-file.txt');
+      const pathKey = relPath.toLowerCase();
+      if (seenPaths.has(pathKey)) continue;
+      seenPaths.add(pathKey);
+
+      const baseName = path.posix.basename(relPath);
+      const lowerBase = baseName.toLowerCase();
+      const lowerRel = relPath.toLowerCase();
+      const hay = `${lowerBase} ${lowerRel}`;
+      if (terms.length > 0 && !terms.every(term => hay.includes(term))) continue;
+
+      const dotIdx = lowerBase.lastIndexOf('.');
+      const stem = dotIdx > 0 ? lowerBase.slice(0, dotIdx) : lowerBase;
+      const depth = Math.max(0, relPath.split('/').length - 1);
+      const score = terms.length === 0
+        ? index
+        : lowerBase === query || stem === query || lowerRel === query
+          ? 0 + depth * 0.15
+          : lowerBase.startsWith(query) || lowerRel.startsWith(query)
+            ? 1 + depth * 0.15
+            : lowerBase.includes(terms[0])
+              ? 2 + depth * 0.15
+              : 4 + depth * 0.1;
+
+      candidates.push({
+        score,
+        order: index,
+        item: {
+          id: meta.id,
+          kind: 'file',
+          title: relPath,
+          subtitle: 'Uploaded file',
+          filePath: meta.filePath || relPath,
+          rootKey: 'upload',
+          sizeBytes: meta.sizeBytes,
+          mimeType: meta.mimeType,
+          ...(meta.assetId ? { assetId: meta.assetId } : {}),
+          ...(meta.versionId ? { versionId: meta.versionId } : {}),
+          ...(meta.modality ? { modality: meta.modality } : {}),
+          previewUrl: `${SUPER_AGENT_API}/uploads/${encodeURIComponent(meta.id)}`,
+        },
+      });
+    }
+
+    candidates.sort((a, b) => a.score - b.score || a.order - b.order || a.item.title.localeCompare(b.item.title));
+    return candidates.slice(0, limit).map(entry => entry.item);
   }
 
   async readUploadedFile(uploadId: string): Promise<{
@@ -5489,7 +5648,7 @@ export class SuperAgentConversations {
    */
   private async saveTurnEnd(
     active: ActiveSuperAgentChat,
-    pilotCode?: StopOptions['pilotTerminalCode'],
+    failureCode?: StopOptions['pilotTerminalCode'] | ReturnType<typeof turnFailureMetric>,
   ): Promise<CloudBridgeTurnFinishedEvent['savedDelivery']> {
     const id = active.chat.id;
     clearTimeout(this.emitTimers.get(id));
@@ -5516,7 +5675,7 @@ export class SuperAgentConversations {
       const result = state === 'idle' ? 'COMPLETED'
         : state === 'cancelled' ? 'CANCELLED'
         : turnLimitReached ? 'TURN_LIMIT'
-        : pilotCode ?? errorCode;
+        : failureCode ?? errorCode;
       countTurnEnd(active.chat, result, active);
     }
     this.scheduleNotify(active, true);
@@ -5556,6 +5715,10 @@ export class SuperAgentConversations {
 
   private pushMessage(active: ActiveSuperAgentChat, msg: SuperAgentMessage, immediate = false) {
     if (active.stopped || active.deleted) return;
+    if (msg.toolEvent) {
+      const { startedAt, finishedAt } = msg.toolEvent;
+      active.timing.recordWait(msg.id, startedAt, finishedAt);
+    }
     const nextText = (msg.role === 'assistant' && msg.status === 'completed'
       ? this.sanitizeAssistantTextForChat(active.chat, msg.text)
       : msg.text).slice(0, 100_000);
@@ -5617,6 +5780,7 @@ export class SuperAgentConversations {
       done,
       finish,
       turnStartedAt: init.startedAt,
+      timing: new TurnTiming(),
       turnIndex: chat.turnCount ?? 1,
       isResume: Boolean(chat.threadId),
       turnStartThreadUsage: chat.threadId && chat.threadUsage ? { ...chat.threadUsage } : undefined,
@@ -5633,6 +5797,8 @@ export class SuperAgentConversations {
       } : {}),
       bin: init.bin,
       abortController: new AbortController(),
+      baseTurnLimitMs: init.limitMs,
+      turnDeadlineAt: init.startedAt + init.limitMs,
       timer: setTimeout(
         () => void this.stop(chat.id, Object.assign(new Error('Agent session timed out. Existing projects and assets remain saved.'), {
           turnLimitReached: true,
@@ -5707,7 +5873,7 @@ export class SuperAgentConversations {
     id: string,
     input: SuperAgentTurnInput,
     runtime: SuperAgentRuntimeContext,
-    internalOptions?: { consumeQueuedId?: string },
+    internalOptions?: { consumeQueuedId?: string; automationPaidRunApproved?: boolean },
   ): Promise<SuperAgentChat> {
     const sanitizedContextTags = validateTurnInput(input);
     if (!isSuperAgentId(id)) throw new Error('CONVERSATION_NOT_FOUND');
@@ -5865,7 +6031,7 @@ export class SuperAgentConversations {
       let motionTitles: ReadonlyMap<string, string> | undefined;
       if (deploymentMode() === 'cloud') {
         // Check the attachments before anything runs: one the cloud Agent cannot get fails the send (OPEND-6095).
-        const preparedAttachments = await preparePilotAttachments(input.attachments, this.pilotAttachmentSources(id));
+        const preparedAttachments = await preparePilotAttachments(input.attachments, this.pilotAttachmentSources(id), { contextTags: sanitizedContextTags });
         // The cloud runs every turn on Pilot with a model from the cloud model list (OPEND-5964).
         startingPilot?.abort.signal.throwIfAborted();
         pilotGrant = await pilotAccess?.open();
@@ -6071,7 +6237,7 @@ export class SuperAgentConversations {
         requestedTrack: effectiveInput.interactionTrack,
         requestedSupportsChoiceCard: effectiveInput.supportsChoiceCard,
         chatInteractionTrack: chat.interactionTrack,
-        failFastOnApproval: effectiveInput.failFastOnApproval === true || Boolean(chat.remote?.evalSkillsVersion),
+        failFastOnApproval: effectiveInput.failFastOnApproval ?? Boolean(chat.remote?.evalSkillsVersion || chat.remote?.evalMode),
         isFollowUpTurn,
         hasExternalHandoff: Boolean(chat.externalHandoff),
         isTemplateOrRemix,
@@ -6089,7 +6255,7 @@ export class SuperAgentConversations {
       let turnOptions: Pick<SuperAgentTurnInput, 'approvalTimeoutMs' | 'paidGenerationPolicy' | 'failFastOnApproval' | 'permissionMode'> = {
         approvalTimeoutMs: effectiveInput.approvalTimeoutMs,
         paidGenerationPolicy: effectiveInput.paidGenerationPolicy,
-        failFastOnApproval: effectiveInput.failFastOnApproval,
+        failFastOnApproval: effectiveInput.failFastOnApproval ?? (chat.remote?.evalSkillsVersion || chat.remote?.evalMode ? true : undefined),
         ...(queuedPermissionMode ? { permissionMode: queuedPermissionMode } : {}),
       };
       if (internalOptions?.consumeQueuedId && effectiveInput.paidGenerationPolicy !== undefined) {
@@ -6107,6 +6273,7 @@ export class SuperAgentConversations {
       // A Stop that arrived while waiting above has revoked the turn's grant: the turn must not start with it, and a
       // queued message it would have sent stays queued (OPEND-6671).
       startingPilot?.abort.signal.throwIfAborted();
+      const queuedAt = chat.queuedMessages?.find(item => item.id === internalOptions?.consumeQueuedId)?.createdAt;
       if (internalOptions?.consumeQueuedId) {
         this.queuedPilot.delete(internalOptions.consumeQueuedId);
         const remaining = (chat.queuedMessages ?? []).filter(item => item.id !== internalOptions.consumeQueuedId);
@@ -6134,6 +6301,9 @@ export class SuperAgentConversations {
         supportsChoiceCard: resolvedTrack.supportsChoiceCard,
         ...(turnClarification ? { clarification: turnClarification } : {}),
       });
+      if (internalOptions?.automationPaidRunApproved !== undefined) {
+        active.automationPaidRunApproved = internalOptions.automationPaidRunApproved;
+      }
       if (chat.remote?.activeInput && this.hasPendingPilotTurn(chat)) {
         active.replacingPilotInput = { requestId: chat.remote.activeInput.requestId };
       }
@@ -6157,7 +6327,13 @@ export class SuperAgentConversations {
               ...(event.progress !== undefined ? { progress: event.progress } : {}),
             },
             true,
+            undefined,
+            'gateway_live',
           );
+        });
+        active.unsubscribeGatewayJobs = gatewayFor(this.store).subscribeJobUpdates(updated => {
+          if (active.stopped || active.deleted) return;
+          this.handleLocalGatewayJobUpdate(active, updated);
         });
       }
       if (active.stopped) {
@@ -6177,6 +6353,9 @@ export class SuperAgentConversations {
       chat.lastTurnDiagnostics = undefined;
       chat.approvals = [];
       chat.lastTurnDurationMs = undefined;
+      chat.modelDurationMs = undefined;
+      chat.prepareDurationMs = undefined;
+      chat.queueDurationMs = queuedAt !== undefined && startedAt >= queuedAt ? startedAt - queuedAt : undefined;
       chat.lastTurnUsage = undefined;
       chat.turnActivity = {
         phase: 'connecting',
@@ -6258,7 +6437,10 @@ export class SuperAgentConversations {
       active.deliveredDesignIds = new Set();
       active.mutatedDesignIds = new Set();
       active.touchedMotionIds = new Set();
+      active.deliveredMotionIds = new Set();
+      active.mutatedMotionIds = new Set();
       active.v2EmittedGenerationCallIds = new Set();
+      active.v2PilotJobModels = new Map();
       this.syncProjectDir(chat);
       chat.interactionTrack = resolvedTrack.interactionTrack;
       chat.supportsChoiceCard = resolvedTrack.supportsChoiceCard;
@@ -6626,9 +6808,25 @@ export class SuperAgentConversations {
     const failFast = this.resolveFailFastOnApproval(active, prefs);
     const timeoutMs = this.resolveApprovalTimeoutMs(active, prefs);
 
+    // Read the persisted hard policy too: automation may run in a different
+    // manager from the one that last changed preferences.
+    const workspacePolicy = kind === 'generation' ? await readWorkspacePaidGenerationPolicy(this.store.directory) : undefined;
+    if (active.stopped) return { accepted: false, reason: 'stopped' };
+    if (signal?.aborted) return { accepted: false, reason: 'aborted' };
+
     // Hard zero-spend policy: paid generation is immediately forbidden regardless of chat auto-approval flags.
-    if (kind === 'generation' && paidPolicy === 'forbid') {
+    if (kind === 'generation' && (paidPolicy === 'forbid' || workspacePolicy === 'forbid')) {
       return { accepted: false, reason: 'forbidden' };
+    }
+
+    // Headless automation has no approval UI. Its explicit launch authorizes this
+    // run only; an unattended run must satisfy the current workspace policy.
+    if (kind === 'generation' && active.automationPaidRunApproved !== undefined) {
+      if (meta?.forcePrompt) return { accepted: false, reason: 'budget_cap_fail_fast' };
+      return allowsAutomationPaidGeneration(paidPolicy, active.automationPaidRunApproved)
+        && allowsAutomationPaidGeneration(workspacePolicy ?? 'ask', active.automationPaidRunApproved)
+        ? { accepted: true }
+        : { accepted: false, reason: 'forbidden' };
     }
 
     // Multimodal generation runs automatically by default when workspace preference is enabled and the chat is in auto mode;
@@ -6660,6 +6858,7 @@ export class SuperAgentConversations {
       resolvePending = decision => {
         if (settled) return;
         settled = true;
+        active.timing.recordWait('approval:' + id, requestedAt, Date.now());
         if (approvalTimer) {
           clearTimeout(approvalTimer);
           approvalTimer = undefined;
@@ -6751,6 +6950,12 @@ export class SuperAgentConversations {
     if (!this.cluster) await this.assertNotOwnedExternally(id);
     if (typeof accepted !== 'boolean') throw new Error('Approval is no longer pending');
     const active = this.active.get(id);
+    const remoteApproval = isPilotApprovalCardId(approvalId) && pilotApprovalEnabled() && !alwaysAllow;
+    const approvalChat = remoteApproval ? active?.chat ?? await this.get(id) : undefined;
+    if (approvalChat && hasPilotApprovalReceipt(approvalChat.messages, approvalId, accepted)) return this.get(id);
+    const waitingForOwner = () => approvalChat?.remote?.activeInput?.approvalUiEnabled && !approvalChat.remote.activeInput.stopRequested
+      && approvalChat.approvals?.some(item => item.id === approvalId);
+    const unavailable = () => new CloudTurnError(503, 'PILOT_APPROVAL_UNAVAILABLE', APPROVAL_CONNECTION_MESSAGE);
     if (!active) {
       if (this.cluster && await this.turns.heldElsewhere(id)) {
         const ack = await this.requestRemoteChatControl(id, {
@@ -6758,7 +6963,8 @@ export class SuperAgentConversations {
           approvalId,
           accepted,
           alwaysAllow,
-        });
+        }, remoteApproval ? 4 * (this.options.pilotApprovalTimeoutMs ?? PILOT_APPROVAL_REQUEST_TIMEOUT_MS)
+          + CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS : undefined);
         if (!ack) {
           if (await this.turns.heldElsewhere(id)) {
             throw new CloudTurnError(
@@ -6767,6 +6973,7 @@ export class SuperAgentConversations {
               'Could not reach the running conversation right now. Try again in a moment.',
             );
           }
+          if (waitingForOwner()) throw unavailable();
           throw new Error('Approval is no longer pending');
         }
         if (!ack.ok) throw this.controlResultError(ack);
@@ -6775,7 +6982,17 @@ export class SuperAgentConversations {
         }
         return this.get(id);
       }
+      if (waitingForOwner()) throw unavailable();
       throw new Error('Approval is no longer pending');
+    }
+    if (isPilotApprovalCardId(approvalId)) {
+      if (!remoteApproval || active.stopped || active.pilotStop) throw new Error('Approval is no longer pending');
+      if (!active.pilotApprovalLoop) {
+        if (waitingForOwner()) throw unavailable();
+        throw new Error('Approval is no longer pending');
+      }
+      await active.pilotApprovalLoop.answer(approvalId, accepted);
+      return this.get(id);
     }
     const answer = active.approvals.get(approvalId);
     if (!answer) throw new Error('Approval is no longer pending');
@@ -6861,7 +7078,9 @@ export class SuperAgentConversations {
     if (active.stopped || active.deleted) return;
     const now = Date.now();
     const prev = active.chat.turnActivity;
-    const nextPhase = patch.phase ?? prev?.phase ?? 'thinking';
+    const nextPhase = active.chat.approvals?.some(item => item.singleUse)
+      ? 'waiting_approval'
+      : patch.phase ?? prev?.phase ?? 'thinking';
     const leavingToolPhase = prev?.phase === 'tool' && nextPhase !== 'tool';
     active.chat.turnActivity = {
       startedAt: prev?.startedAt ?? active.turnStartedAt,
@@ -6892,112 +7111,101 @@ export class SuperAgentConversations {
     void this.persist(active, immediate);
   }
 
+  private cleanupActiveLiveMedia(active: ActiveSuperAgentChat): void { cleanupActiveLiveMediaResources(active); }
+
+  private scheduleLocalQueueGraceCheck(active: ActiveSuperAgentChat, key: string, jobId: string, acceptedAt: number): void {
+    scheduleLocalQueueGraceTimer({
+      active, key, jobId, acceptedAt, isUuid: uuid.test(jobId),
+      getJob: id => gatewayFor(this.store).getJob(id),
+      onJob: fresh => this.handleLocalGatewayJobUpdate(active, fresh),
+      onFallbackQueued: () => this.upsertLiveMediaJob(active, key, { state: 'queued', stage: 'queued' }, true, undefined, 'gateway_live'),
+    });
+  }
+
+  private mapLocalGatewayPhaseToStage(state: SuperAgentLiveMediaState, rawPhase: unknown, queueReason?: SuperAgentLiveMediaJob['queueReason'], rawState?: string): string {
+    return mapLocalGatewayPhaseToStage(state, rawPhase, queueReason, rawState);
+  }
+
+  private handleLocalGatewayJobUpdate(active: ActiveSuperAgentChat, updated: GenerationJob): void {
+    const resolved = resolveLocalGatewayJobPatch({ active, updated, inferModality: inferLiveMediaModality, sanitizeError: sanitizeMediaErrorSummary });
+    if (!resolved) return;
+    const nextJob = this.upsertLiveMediaJob(active, resolved.key, resolved.patch, true, resolved.aliases, 'gateway_live');
+    if (nextJob && nextJob.stage === 'submitting' && resolved.rawState === 'queued' && !resolved.queueReason) {
+      this.scheduleLocalQueueGraceCheck(active, nextJob.id, updated.id, nextJob.acceptedAt ?? nextJob.startedAt);
+    }
+  }
+
+  private recordObservedRemoteCompletion(active: ActiveSuperAgentChat, remoteTaskId: string | undefined, completion: PilotObservedRemoteCompletion): void {
+    recordObservedRemoteCompletionOnTurn(active, remoteTaskId, completion);
+  }
+
+  private syncObserverWatchForJob(active: ActiveSuperAgentChat, job: SuperAgentLiveMediaJob): void {
+    syncPilotMediaObserverForJob({ active, job, pilotRuntimeId: PILOT_RUNTIME_ID, directory: this.store.directory, onUpdates: batch => this.applyObservedPilotMediaUpdates(active, batch) });
+  }
+
+  private applyObservedPilotMediaUpdates(active: ActiveSuperAgentChat, updates: readonly ObservedMediaJobEvent[]): void {
+    applyObservedPilotMediaBatch({
+      active, updates, sanitizeError: sanitizeMediaErrorSummary,
+      upsert: (key, patch, options) => this.upsertLiveMediaJobInternal(active, key, patch, options),
+      publish: immediate => this.publishLiveMediaSnapshot(active, immediate),
+    });
+  }
+
+  private publishLiveMediaSnapshot(active: ActiveSuperAgentChat, immediate: boolean): void {
+    if (active.stopped || active.deleted || !active.liveMediaJobs) return;
+    const allJobs = [...active.liveMediaJobs.values()];
+    this.extendTurnDeadlineForMediaQueue(active, allJobs, Date.now());
+    this.updateActivity(active, { liveMediaJobs: buildRetainedLiveMediaList(allJobs, MAX_LIVE_MEDIA_JOBS) }, immediate);
+  }
+
+  private upsertLiveMediaJobInternal(
+    active: ActiveSuperAgentChat,
+    rawKey: string,
+    patch: LiveMediaJobPatch,
+    options: { source: LiveMediaUpdateSource; immediate?: boolean; aliases?: string[]; skipPublish?: boolean },
+  ): { job: SuperAgentLiveMediaJob; changed: boolean; stageOrStateChanged: boolean } | undefined {
+    return upsertLiveMediaJobOnTurn({
+      active,
+      rawKey,
+      patch,
+      ...options,
+      publish: immediate => this.publishLiveMediaSnapshot(active, immediate),
+    });
+  }
+
   private upsertLiveMediaJob(
     active: ActiveSuperAgentChat,
     rawKey: string,
-    patch: Partial<SuperAgentLiveMediaJob> & { modality?: SuperAgentLiveMediaModality; title?: string },
+    patch: LiveMediaJobPatch,
     immediate = false,
     aliases?: string[],
+    source: LiveMediaUpdateSource = 'gateway_live',
   ): SuperAgentLiveMediaJob | undefined {
-    if (active.stopped || active.deleted) return undefined;
-    active.liveMediaJobs ??= new Map();
-    active.mediaJobAliases ??= new Map();
-    const key = active.mediaJobAliases.get(rawKey) ?? rawKey;
-    if (aliases) {
-      for (const alias of aliases) {
-        if (alias) active.mediaJobAliases.set(alias, key);
-      }
-    }
-    const existing = active.liveMediaJobs.get(key);
-    const now = Date.now();
-    const nextState: SuperAgentLiveMediaState = patch.state ?? existing?.state ?? 'running';
-    const nextModality: SuperAgentLiveMediaModality = patch.modality ?? existing?.modality ?? 'image';
-    const nextJob: SuperAgentLiveMediaJob = {
-      id: key,
-      modality: nextModality,
-      title: patch.title || existing?.title || 'Media asset',
-      ...(patch.capabilityId !== undefined
-        ? { capabilityId: patch.capabilityId }
-        : existing?.capabilityId
-          ? { capabilityId: existing.capabilityId }
-          : {}),
-      state: nextState,
-      ...(patch.stage !== undefined
-        ? { stage: patch.stage }
-        : existing?.stage
-          ? { stage: existing.stage }
-          : {}),
-      ...(patch.progress !== undefined
-        ? { progress: patch.progress }
-        : nextState === 'completed'
-          ? { progress: 100 }
-          : existing?.progress !== undefined
-            ? { progress: existing.progress }
-            : {}),
-      startedAt: existing?.startedAt ?? patch.startedAt ?? now,
-      updatedAt: now,
-      ...(patch.finishedAt !== undefined
-        ? { finishedAt: patch.finishedAt }
-        : existing?.finishedAt !== undefined
-          ? { finishedAt: existing.finishedAt }
-          : nextState === 'completed' || nextState === 'failed'
-            ? { finishedAt: now }
-            : {}),
-      ...(patch.artifactId !== undefined
-        ? { artifactId: patch.artifactId }
-        : existing?.artifactId
-          ? { artifactId: existing.artifactId }
-          : {}),
-      ...(patch.assetId !== undefined
-        ? { assetId: patch.assetId }
-        : existing?.assetId
-          ? { assetId: existing.assetId }
-          : {}),
-      ...(patch.versionId !== undefined
-        ? { versionId: patch.versionId }
-        : existing?.versionId
-          ? { versionId: existing.versionId }
-          : {}),
-      ...(patch.previewUrl !== undefined
-        ? { previewUrl: patch.previewUrl }
-        : existing?.previewUrl
-          ? { previewUrl: existing.previewUrl }
-          : {}),
-      ...(patch.mimeType !== undefined
-        ? { mimeType: patch.mimeType }
-        : existing?.mimeType
-          ? { mimeType: existing.mimeType }
-          : {}),
-      ...(patch.superseded !== undefined
-        ? { superseded: patch.superseded }
-        : existing?.superseded
-          ? { superseded: existing.superseded }
-          : {}),
-      ...(patch.errorSummary !== undefined
-        ? { errorSummary: patch.errorSummary }
-        : nextState === 'failed' && existing?.errorSummary
-          ? { errorSummary: existing.errorSummary }
-          : {}),
-    };
-    active.liveMediaJobs.set(key, nextJob);
-    // When a follow-up media generation starts or completes in the same turn, mark earlier failed attempts as superseded so they de-emphasize gracefully.
-    if (nextState === 'running' || nextState === 'queued' || nextState === 'completed') {
-      for (const [otherKey, otherJob] of active.liveMediaJobs.entries()) {
-        if (otherKey !== key && otherJob.state === 'failed' && !otherJob.superseded) {
-          active.liveMediaJobs.set(otherKey, { ...otherJob, superseded: true });
-        }
-      }
-    }
-    const allJobs = [...active.liveMediaJobs.values()];
-    const activeJobs = allJobs.filter(item => item.state === 'running' || item.state === 'queued');
-    const settledBudget = Math.max(0, MAX_LIVE_MEDIA_JOBS - activeJobs.length);
-    const settledJobs = settledBudget > 0
-      ? allJobs.filter(item => item.state !== 'running' && item.state !== 'queued').slice(-settledBudget)
-      : [];
-    const retainedIds = new Set([...activeJobs, ...settledJobs].map(item => item.id));
-    const list = allJobs.filter(item => retainedIds.has(item.id));
-    this.updateActivity(active, { liveMediaJobs: list }, immediate);
-    return nextJob;
+    return this.upsertLiveMediaJobInternal(active, rawKey, patch, { source, immediate, aliases })?.job;
+  }
+
+  /** Extends active turn deadline in 10m leases for queued media (+20m cap if stalled; up to 90m while completions land). */
+  private extendTurnDeadlineForMediaQueue(active: ActiveSuperAgentChat, allJobs: readonly SuperAgentLiveMediaJob[], now: number): void {
+    if (active.stopped || active.deleted || !active.baseTurnLimitMs || !allJobs.some(job => job.state === 'queued')) return;
+    const leaseMs = 10 * 60_000;
+    const progressCeilingAt = active.turnStartedAt + Math.max(active.baseTurnLimitMs, 90 * 60_000);
+    const stalledCeilingAt = Math.min(progressCeilingAt, active.turnStartedAt + active.baseTurnLimitMs + 20 * 60_000);
+    const hasRecentCompletion = typeof active.lastMediaCompletionAt === 'number'
+      && Number.isFinite(active.lastMediaCompletionAt) && now - active.lastMediaCompletionAt <= leaseMs;
+    const ceilingAt = hasRecentCompletion ? progressCeilingAt : stalledCeilingAt;
+    const currentDeadline = active.turnDeadlineAt ?? (active.turnStartedAt + active.baseTurnLimitMs);
+    const candidateDeadline = Math.min(ceilingAt, now + leaseMs);
+    if (candidateDeadline <= currentDeadline + 5_000) return;
+    active.turnDeadlineAt = candidateDeadline;
+    const effectiveLimitMs = Math.max(active.baseTurnLimitMs, candidateDeadline - active.turnStartedAt);
+    clearTimeout(active.timer);
+    active.timer = setTimeout(
+      () => void this.stop(active.chat.id, Object.assign(new Error('Agent session timed out. Existing projects and assets remain saved.'), {
+        turnLimitReached: true,
+        turnLimitMs: effectiveLimitMs,
+      })),
+      Math.max(0, candidateDeadline - now),
+    );
   }
 
   private removeLiveMediaJob(
@@ -7005,35 +7213,12 @@ export class SuperAgentConversations {
     rawKeys: readonly (string | undefined)[],
     immediate = false,
   ): void {
-    if (active.stopped || active.deleted || !active.liveMediaJobs?.size) return;
-    const keysToDelete = new Set<string>();
-    for (const raw of rawKeys) {
-      if (!raw) continue;
-      keysToDelete.add(raw);
-      const aliased = active.mediaJobAliases?.get(raw);
-      if (aliased) keysToDelete.add(aliased);
-    }
-    let removed = false;
-    for (const key of keysToDelete) {
-      if (active.liveMediaJobs.delete(key)) removed = true;
-    }
-    if (active.mediaJobAliases) {
-      for (const [alias, target] of active.mediaJobAliases.entries()) {
-        if (keysToDelete.has(alias) || keysToDelete.has(target)) {
-          active.mediaJobAliases.delete(alias);
-        }
-      }
-    }
-    if (!removed) return;
-    const allJobs = [...active.liveMediaJobs.values()];
-    const activeJobs = allJobs.filter(item => item.state === 'running' || item.state === 'queued');
-    const settledBudget = Math.max(0, MAX_LIVE_MEDIA_JOBS - activeJobs.length);
-    const settledJobs = settledBudget > 0
-      ? allJobs.filter(item => item.state !== 'running' && item.state !== 'queued').slice(-settledBudget)
-      : [];
-    const retainedIds = new Set([...activeJobs, ...settledJobs].map(item => item.id));
-    const list = allJobs.filter(item => retainedIds.has(item.id));
-    this.updateActivity(active, { liveMediaJobs: list }, immediate);
+    removeLiveMediaJobsFromTurn({
+      active,
+      rawKeys,
+      immediate,
+      publish: imm => this.publishLiveMediaSnapshot(active, imm),
+    });
   }
 
   private resolveActivePilotGameId(active: ActiveSuperAgentChat): string | undefined {
@@ -7118,7 +7303,15 @@ export class SuperAgentConversations {
     const activeGameId = this.resolveActivePilotGameId(active);
     const keepGameFocus = active.chat.intent === 'game' || active.chat.artifacts.some(item => item.kind === 'game-project');
     let artifactsChanged = false;
+    let anyLiveChanged = false;
+    let anyLiveImmediate = false;
     const now = Date.now();
+    const mergeSource: LiveMediaUpdateSource =
+      source === 'started'
+        ? 'started'
+        : source === 'progress'
+          ? 'pilot_progress'
+          : 'pilot_settled';
 
     for (const update of updates) {
       const job = source === 'finished' && active.pilotDelivery
@@ -7170,7 +7363,7 @@ export class SuperAgentConversations {
       // A job that overwrites a file another job saved gets its own preview URL, so the card shows the new file
       // instead of the image the browser already loaded from the same URL (OPEND-6755).
       const resolvedPreviewUrl = filePreviewUrl && state === 'completed'
-        ? filePreviewUrl + (filePreviewUrl.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(key)
+        ? withUrlVersionParam(filePreviewUrl, key)
         : filePreviewUrl;
 
       let artifactId: string | undefined;
@@ -7230,15 +7423,29 @@ export class SuperAgentConversations {
           ? sanitizeMediaErrorSummary(update.error)
           : undefined;
 
-      this.upsertLiveMediaJob(
+      if (update.remoteTaskId && update.remoteCompletedAt !== undefined) {
+        this.recordObservedRemoteCompletion(active, update.remoteTaskId, {
+          completedAtMs: update.remoteCompletedAt,
+          exactFromAmr: true,
+        });
+      }
+
+      const merged = this.upsertLiveMediaJobInternal(
         active,
         key,
         {
           modality: update.modality,
           ...(update.title ? { title: update.title } : {}),
           ...(update.capabilityId ? { capabilityId: update.capabilityId } : {}),
+          ...(update.requestId ? { requestId: update.requestId } : {}),
+          ...(update.remoteTaskId ? { remoteTaskId: update.remoteTaskId } : {}),
+          ...(update.remoteEndpoint ? { remoteEndpoint: update.remoteEndpoint } : {}),
+          ...(update.remoteCompletedAt !== undefined ? { remoteCompletedAt: update.remoteCompletedAt } : {}),
+          ...(update.attemptNo !== undefined ? { attemptNo: update.attemptNo } : {}),
           state,
           stage,
+          ...(update.queueReason ? { queueReason: update.queueReason } : {}),
+          ...(update.concurrencyLimit !== undefined ? { concurrencyLimit: update.concurrencyLimit } : {}),
           ...(update.progress !== undefined ? { progress: update.progress } : {}),
           ...(update.createdAt !== undefined ? { startedAt: update.createdAt } : {}),
           ...(artifactId && !slotPath ? { artifactId } : {}),
@@ -7247,11 +7454,26 @@ export class SuperAgentConversations {
           ...(update.state === 'cancelled' ? { superseded: true } : {}),
           ...(errorSummary ? { errorSummary } : {}),
         },
-        true,
-        aliasList,
+        {
+          source: mergeSource,
+          aliases: aliasList,
+          skipPublish: true,
+        },
       );
+      if (merged) {
+        if (merged.changed) {
+          anyLiveChanged = true;
+          if (merged.stageOrStateChanged || mergeSource === 'started' || mergeSource === 'pilot_settled') {
+            anyLiveImmediate = true;
+          }
+        }
+        this.syncObserverWatchForJob(active, merged.job);
+      }
     }
 
+    if (anyLiveChanged) {
+      this.publishLiveMediaSnapshot(active, anyLiveImmediate);
+    }
     if (artifactsChanged) {
       await this.persist(active, true);
     }
@@ -7312,6 +7534,10 @@ export class SuperAgentConversations {
         if (trimmed && trimmed !== 'default') {
           active.effectiveModel = trimmed;
         }
+      },
+      onPromptTiming: (startedAt, finishedAt) => {
+        active.timing.startedAt = startedAt;
+        active.timing.finishedAt = finishedAt;
       },
       onStage: stage => {
         active.stage = stage;
@@ -7494,16 +7720,18 @@ export class SuperAgentConversations {
   }
 
   private recordCumulativeThreadUsage(active: ActiveSuperAgentChat, cumulative: SuperAgentUsage): void {
+    const previous = active.chat.threadUsage;
+    if (previous && usageCountersReset(cumulative, previous)) {
+      active.turnStartThreadUsage = undefined;
+      active.turnUsage = undefined;
+      active.chat.threadUsage = undefined;
+    }
     active.hasCumulativeThreadUsage = true;
-    active.chat.threadUsage = cumulative;
-    const delta = computeTurnUsageDelta(cumulative, active.turnStartThreadUsage);
-    active.turnUsage = delta;
-    active.chat.lastTurnUsage = delta;
-    this.storeTurnUsageDelta(active, delta);
-    this.updateActivity(active, { usage: delta }, false);
+    // Subtract only reported fields. A totals-only update cannot establish a cache delta.
+    this.recordTurnUsage(active, computeTurnUsageDelta(cumulative, active.turnStartThreadUsage), cumulative);
   }
 
-  private recordTurnUsage(active: ActiveSuperAgentChat, rawUsage: SuperAgentUsage): void {
+  private recordTurnUsage(active: ActiveSuperAgentChat, rawUsage: SuperAgentUsage, cumulative?: SuperAgentUsage): void {
     const merged: SuperAgentUsage = {
       ...(active.turnUsage ?? {}),
       ...rawUsage,
@@ -7514,8 +7742,17 @@ export class SuperAgentConversations {
     active.turnUsage = merged;
     active.chat.lastTurnUsage = merged;
     this.storeTurnUsageDelta(active, merged);
-    if (!active.hasCumulativeThreadUsage) {
+    if (cumulative) {
+      active.chat.threadUsage = { ...active.chat.threadUsage, ...cumulative };
+    } else if (!active.hasCumulativeThreadUsage) {
       active.chat.threadUsage = addSuperAgentUsage(active.turnStartThreadUsage, merged);
+    } else if (active.chat.threadUsage) {
+      // A turn result can supply cache details missing from the thread totals.
+      for (const key of ['cachedInputTokens', 'cacheWriteInputTokens'] as const) {
+        if (rawUsage[key] !== undefined) {
+          active.chat.threadUsage[key] = (active.turnStartThreadUsage?.[key] ?? 0) + rawUsage[key];
+        }
+      }
     }
     this.updateActivity(active, { usage: merged }, false);
   }
@@ -7744,6 +7981,9 @@ export class SuperAgentConversations {
     }
     const fullPrompt = blocks.join('\n\n');
     if (active.stopped) return;
+
+    const preparedAt = Date.now();
+    if (preparedAt >= active.turnStartedAt) active.chat.prepareDurationMs = preparedAt - active.turnStartedAt;
 
     if (active.runtimeId && isBridgeRuntimeId(active.runtimeId)) {
       await this.runOverRuntime('local-bridge', active, fullPrompt, runtime, isCoding, isCoding && !hasNonBrowserAttachments);
@@ -8034,6 +8274,7 @@ export class SuperAgentConversations {
       { type: 'text', text: turnPromptText },
       ...localImagePaths.map(imagePath => ({ type: 'localImage' as const, path: imagePath })),
     ];
+    active.timing.startedAt = Date.now();
     const submitted = rpc.request('turn/start', {
       threadId: result.thread.id,
       ...(turnModel ? { model: turnModel } : {}),
@@ -8063,9 +8304,16 @@ export class SuperAgentConversations {
    */
   private async runPilot(active: ActiveSuperAgentChat, input: SuperAgentTurnInput, runtime: SuperAgentRuntimeContext) {
     active.pilotRequestId = pilotInputRequestId(active.chat.id, input.requestId);
+    await snapshotWorkflowOutputsBeforeTurn(this.store.directory, active.chat, active.turnUserMessageId, active.pilotRequestId, () => this.persist(active, true));
+    const prefs = await this.getPreferences();
+    const failFast = input.failFastOnApproval === true || this.resolveFailFastOnApproval(active, prefs);
+    const approvalTimeoutMs = this.resolveApprovalTimeoutMs(active, prefs);
+    const approvalUiEnabled = pilotApprovalEnabled() && !failFast;
     await this.endPilotTurn(active, await runPilotTurn(active, {
       ...input,
-      ...(input.failFastOnApproval === true || active.failFastOnApproval === true ? { failFastOnApproval: true } : {}),
+      ...(failFast ? { failFastOnApproval: true } : {}),
+      approvalTimeoutMs,
+      approvalUiEnabled: approvalUiEnabled ? true : undefined,
       mediaPolicy: await this.resolvePilotMediaPolicy(active),
     }, {
       ...this.pilotTurnDeps(active, runtime),
@@ -8143,6 +8391,10 @@ export class SuperAgentConversations {
         ? { libraryVersion: (assetId: string, versionId: string) => libraryAccessFor(this.store.directory)!.versionFile(assetId, versionId) }
         : {}),
       ...(motionProjectLookupFor(this.store.directory) ? { motionProject: motionProjectLookupFor(this.store.directory)! } : {}),
+      ...(createCloudWorkflowRunLookup(this.store.directory) ? { workflowRun: createCloudWorkflowRunLookup(this.store.directory)! } : {}),
+      ...(cloudScenarioDesignStudioEnabled(this.store.directory) !== undefined
+        ? { designStudioEnabled: cloudScenarioDesignStudioEnabled(this.store.directory) }
+        : {}),
       copyToGame: async (projectId, files) => {
         const shelf = this.shelfAttachmentStore();
         if (!shelf) throw new CloudTurnError(503, 'attachments_unavailable', ATTACHMENT_MESSAGES.unavailable);
@@ -8200,8 +8452,62 @@ export class SuperAgentConversations {
       : (this.pilotSessions ??= this.options.pilotSessions ?? makeSessions());
   }
 
+  private watchPilotApprovals(active: ActiveSuperAgentChat, record: SuperAgentPilotInput, client: PilotInputClient) {
+    if (!pilotApprovalEnabled() || !record.approvalUiEnabled
+      || record.mediaPolicy?.mode !== 'ask' || record.stopRequested) return;
+    const sdk = this.options.pilotApprovals?.(client) ?? createPilotApprovalSdk(client);
+    if (!sdk) return;
+    const live = () => !active.stopped && !active.deleted && !active.pilotStop
+      && active.chat.remote?.activeInput === record && !record.stopRequested;
+    let needsSave = false;
+    const loop = new PilotApprovalLoop({
+      sdk,
+      scope: { sessionId: record.sessionId, requestId: record.requestId },
+      publish: async view => {
+        const prefs = view.pending.length ? await this.getPreferences().catch(() => null) : undefined;
+        if (!live()) return;
+        const chat = active.chat;
+        const allowed = prefs === undefined || (prefs !== null
+          && this.resolveEffectivePaidPolicy(active, prefs) !== 'forbid'
+          && !this.resolveFailFastOnApproval(active, prefs));
+        const unavailable = view.unavailable || prefs === null;
+        const pending = [...chat.approvals.filter(item => !item.singleUse), ...(allowed ? view.pending : [])];
+        const previousPhase = chat.turnActivity?.phase;
+        const previousLabel = chat.turnActivity?.label;
+        const phase = pending.length ? 'waiting_approval' : unavailable ? 'tool'
+          : previousPhase === 'waiting_approval' || previousLabel === APPROVAL_CONNECTION_MESSAGE ? 'thinking' : previousPhase;
+        const label = unavailable ? APPROVAL_CONNECTION_MESSAGE : '';
+        const receipts = view.receipts.filter(receipt => !chat.messages.some(message => message.id === receipt.id));
+        if (!needsSave && receipts.length === 0 && JSON.stringify(pending) === JSON.stringify(chat.approvals) && phase === previousPhase
+          && (unavailable ? previousLabel === label : previousLabel !== APPROVAL_CONNECTION_MESSAGE)) return;
+        chat.messages.push(...receipts);
+        chat.approvals = pending;
+        chat.state = pending.length ? 'waiting' : 'running';
+        if (phase) this.updateActivity(active, {
+          phase,
+          ...(unavailable || previousPhase === 'waiting_approval' || previousLabel === APPROVAL_CONNECTION_MESSAGE || pending.length
+            ? { label } : {}),
+        }, false);
+        // Pilot's snapshot is authoritative; local save failures are not transport
+        // failures or evidence that a canonical decision was rolled back.
+        needsSave = (await this.persist(active, true)) !== 'saved';
+      },
+      mayDecide: async accepted => {
+        if (!live() || !pilotApprovalEnabled() || !await this.turns.hold(active.chat.id, active.holdToken)) return false;
+        if (!accepted) return live();
+        const prefs = await this.getPreferences();
+        return live() && this.resolveEffectivePaidPolicy(active, prefs) !== 'forbid'
+          && !this.resolveFailFastOnApproval(active, prefs);
+      },
+      parent: active.abortController!.signal,
+      intervalMs: this.options.pilotApprovalPollMs,
+      timeoutMs: this.options.pilotApprovalTimeoutMs,
+    });
+    active.pilotApprovalLoop = loop;
+    return loop;
+  }
+
   private pilotTurnDeps(active: ActiveSuperAgentChat, runtime: SuperAgentRuntimeContext): PilotTurnDeps {
-    const turnToken = pilotTurnTokenAccess(this.store.directory, runtimeEnv.get('dataDir'));
     return {
       appOrigin: resolvePublicOrigin(runtime.origin),
       readPublishRevision: async projectId => (await gameShelf()?.getRevision({ projectId }))?.revision,
@@ -8211,12 +8517,16 @@ export class SuperAgentConversations {
       record: () => this.persistOrThrow(active),
       signal: active.abortController!.signal,
       onEvent: this.runEventHandler(active, runtime).handle,
+      ...(pilotApprovalEnabled()
+        ? { watchApprovals: (record: SuperAgentPilotInput, client: PilotInputClient) => this.watchPilotApprovals(active, record, client) }
+        : {}),
       onMediaJobs: (jobs, source) => this.syncPilotMediaJobs(active, jobs, source),
+      onCancelled: () => this.indexPilotOutputs(active, { state: 'cancelled' }, true),
       getGameId: () => this.resolveActivePilotGameId(active),
       outputsFileUrl: filePath => chatOutputsFileUrl(active.chat.id, filePath),
       onGameBound: (gameId, game) => this.ensurePilotBuildStage(active, gameId, game),
       ...(active.pilotAttachments ? { attachments: active.pilotAttachments } : {}),
-      ...(turnToken ? { turnToken } : {}),
+      ...pilotTurnIdentity(this.store.directory, runtimeEnv.get('dataDir'), active.pilotGrant?.grant),
       stopConfirmMs: this.options.pilotStopConfirmMs,
       log: (message, detail) => console.warn(`[super-agent] ${message}`, detail ?? {}),
     };
@@ -8235,8 +8545,10 @@ export class SuperAgentConversations {
       return;
     }
     this.pilotResumeRetryAt.delete(active.chat.id);
-    // The library listing of the conversation outputs comes after the turn's end, so a Stop is not held up by it.
+    // Cancellation can already have queued the project before clearing the input. The worker
+    // waits for the save independently of Stop, including when the local deadline wins.
     if (outcome.state === 'stopped' || active.stopped) return this.indexPilotOutputs(active, outcome);
+    let outputsIndexed = false;
     if (outcome.state === 'idle') {
       if (active.pilotDelivery) active.pilotDelivery.committed = outcome.revisions;
       const selection = publishTurnAttachment(active);
@@ -8248,39 +8560,113 @@ export class SuperAgentConversations {
       await this.deliverPilotDesigns(active, outcome);
     }
     if (active.stopped) return this.indexPilotOutputs(active, outcome);
+    await this.refreshPilotMediaArtifacts(active, outcome);
+    if (active.stopped) return this.indexPilotOutputs(active, outcome);
+    if (outcome.state === 'idle') {
+      outputsIndexed = true;
+      await this.indexPilotOutputs(active, outcome);
+    }
     const stop = active.pilotStop;
     const pilotFailure = outcome.state === 'failed' ? outcome.pilotFailure : undefined;
+    const pilotReason = outcome.state === 'failed' ? pilotFailureReason(outcome) : undefined;
     const error = outcome.state === 'failed' ? outcome.error : outcome.state === 'cancelled' ? stop?.error : undefined;
-    const failure = typeof error === 'string' && pilotFailure ? Object.assign(new Error(error), { code: pilotFailure.code }) : error;
+    const failureCode = pilotFailure?.code ?? pilotReason;
+    const failure = error !== undefined ? pilotFailureWithCode(error, failureCode) : undefined;
     const pilotTerminalCode = outcome.state === 'failed' ? outcome.terminalCode : undefined;
-    await this.stop(active.chat.id, failure, outcome.state, { ...stop?.options, pilotAnswered: true, pilotFailure, pilotTerminalCode });
-    await this.indexPilotOutputs(active, outcome);
+    if (outcome.state !== 'idle') preserveUnsettledWorkflowOutputsBaseline(this.store.directory, active.chat, active.turnUserMessageId, active.pilotRequestId);
+    await this.stop(active.chat.id, failure, outcome.state, {
+      ...stop?.options, pilotAnswered: true, pilotFailure, pilotReason, pilotTerminalCode,
+    });
+    if (!outputsIndexed) await this.indexPilotOutputs(active, outcome);
+  }
+
+  private turnPilotMediaArtifacts(active: ActiveSuperAgentChat): SuperAgentArtifact[] {
+    return active.chat.artifacts.filter(artifact =>
+      artifact.id.startsWith('pilot-asset:')
+      && (active.turnArtifactIds?.has(artifact.id) || (active.pilotPickedUp === true && artifact.updatedAt >= active.turnStartedAt)),
+    );
+  }
+
+  private applyPilotMediaArtifactVersions(
+    active: ActiveSuperAgentChat,
+    artifacts: readonly SuperAgentArtifact[],
+    versionFor: (artifact: SuperAgentArtifact) => string,
+  ): void {
+    const now = Date.now();
+    const media = active.pilotDelivery?.media.values();
+    const jobs = media ? [...media] : [];
+    for (const artifact of artifacts) {
+      const version = versionFor(artifact);
+      if (artifact.url) {
+        const previousUrl = artifact.url;
+        artifact.url = withUrlVersionParam(previousUrl, version);
+        // The saved-delivery ledger matches retained cards by exact URL, so follow the card it recorded to the
+        // post-commit version. A card a later job already replaced keeps its old URL and stays unmatched.
+        for (const job of jobs) {
+          if (job.card?.id === artifact.id && job.card.url === previousUrl) job.card.url = artifact.url;
+        }
+      }
+      if (artifact.previewUrl) artifact.previewUrl = withUrlVersionParam(artifact.previewUrl, version);
+      artifact.updatedAt = Math.max(now, artifact.updatedAt);
+    }
+    active.refreshedPilotMediaArtifacts = true;
+  }
+
+  private refreshPilotMediaArtifactsFallback(active: ActiveSuperAgentChat): void {
+    if (active.refreshedPilotMediaArtifacts) return;
+    const turnArtifacts = this.turnPilotMediaArtifacts(active);
+    if (!turnArtifacts.length) return;
+    const fallbackVersion = `settled-${active.pilotRequestId ?? active.turnStartedAt}`;
+    this.applyPilotMediaArtifactVersions(active, turnArtifacts, () => fallbackVersion);
   }
 
   /**
-   * Lists the media the Agent saved into the conversation's outputs project in the workspace's library (OPEND-6755),
-   * however the turn ended: a turn stopped or failed after generating media still made it. A completed turn reports
-   * the revision Pilot committed, and lists nothing when it did not commit the project; otherwise the latest revision
-   * is listed. The library points at the files where they are; files whose content was already listed are skipped.
-   * A failure only leaves them out of the library.
+   * Pilot commits mounted project writes to Shelf only when the turn ends, whereas `syncPilotMediaJobs` updates
+   * the media card mid-turn as soon as the job finishes inside the sandbox (OPEND-6755). A browser that requested
+   * the card's mid-turn URL therefore read either the previous turn's bytes (on overwrite) or 404 (on a new file)
+   * and kept it under that `v` parameter. Once the turn settles and Shelf holds the committed bytes, advance `v`
+   * to a post-commit version so the thumbnail and lightbox re-fetch the newly committed file without a reload.
    */
-  private async indexPilotOutputs(active: ActiveSuperAgentChat, outcome: PilotTurnOutcome) {
-    const projectId = chatOutputsShelfProject(active.chat);
-    const index = libraryAccessFor(this.store.directory)?.index;
-    const shelf = gameShelf();
-    if (!projectId || !index || !shelf) return;
-    const committed = outcome.state === 'idle' ? outcome.revisions?.[projectId] : undefined;
-    if (outcome.state === 'idle' && !committed) return;
-    // A turn that did not complete lists the project only when the Agent could write it.
-    const writable = active.chat.remote?.session?.mounts?.some(mount => mount.projectId === OUTPUTS_MOUNT && mount.access === 'rw');
-    if (outcome.state !== 'idle' && !writable) return;
-    try {
-      const { revision, files } = await listShelfFilesAt(shelf, projectId, undefined, committed);
-      const visible = files.filter(file => !file.path.split('/').some(part => part.startsWith('.')));
-      if (visible.length) await index({ projectId, revision, files: visible, source: 'generated' });
-    } catch (error) {
-      console.warn('[super-agent] Could not add the conversation outputs to the library', { chatId: active.chat.id, error: (error as Error)?.message });
+  private async refreshPilotMediaArtifacts(active: ActiveSuperAgentChat, outcome: PilotTurnOutcome): Promise<void> {
+    if (active.refreshedPilotMediaArtifacts) return;
+    const turnArtifacts = this.turnPilotMediaArtifacts(active);
+    if (!turnArtifacts.length) return;
+
+    const revisions = outcome.state === 'idle' ? outcome.revisions : undefined;
+    const outputsProjectId = chatOutputsShelfProject(active.chat);
+    const outputsRevision = outputsProjectId ? revisions?.[outputsProjectId] : undefined;
+    const gameRevisions = new Map<string, string | undefined>();
+    if (revisions) {
+      const games = gameProjectsFor(this.store.directory);
+      for (const artifact of turnArtifacts) {
+        if (!artifact.projectId || gameRevisions.has(artifact.projectId)) continue;
+        const shelf = await games.shelfProject(artifact.projectId).catch(() => undefined);
+        gameRevisions.set(artifact.projectId, shelf?.projectId ? revisions[shelf.projectId] : undefined);
+      }
     }
+    if (active.stopped || active.refreshedPilotMediaArtifacts) return;
+    const fallbackVersion = `settled-${active.pilotRequestId ?? active.turnStartedAt}`;
+    this.applyPilotMediaArtifactVersions(active, turnArtifacts, artifact => {
+      // Prefer the Shelf revision Pilot just committed this turn over `deliveredGameRevisions`, which may still
+      // carry an earlier revision when a cover/media overwrite did not change the playable digest.
+      const committedRevision = artifact.projectId
+        ? (gameRevisions.get(artifact.projectId) ?? active.deliveredGameRevisions?.get(artifact.projectId))
+        : outputsRevision;
+      return committedRevision ? `rev-${committedRevision}` : fallbackVersion;
+    });
+  }
+
+  /** Indexes conversation `_outputs` media into the library and reconciles cards/workflow state (OPEND-6755). */
+  private async indexPilotOutputs(active: ActiveSuperAgentChat, outcome: PilotTurnOutcome, skipWriteback = false): Promise<void> {
+    await indexAndWriteBackPilotTurnOutputs({
+      directory: this.store.directory, chat: active.chat, deleted: active.deleted, hasPilotStop: Boolean(active.pilotStop),
+      cancelledOutputs: active.cancelledOutputs, setCancelledOutputs: next => { active.cancelledOutputs = next; },
+      turnStartedAt: active.turnStartedAt, turnUserMessageId: active.turnUserMessageId,
+      turnArtifactIds: active.turnArtifactIds, presentedArtifactIds: active.presentedArtifactIds,
+      pilotRequestId: active.pilotRequestId, pilotDelivery: active.pilotDelivery, outcome,
+      designProjects: designProjectsFor(this.store.directory),
+      skipWriteback,
+    });
   }
 
   /** Whether Pilot holds, or may hold, the input of the turn that is running here. */
@@ -8297,8 +8683,17 @@ export class SuperAgentConversations {
     if (active.pilotStop) return active.pilotStop.promise;
     const id = active.chat.id;
     const run = async () => {
+      active.pilotMediaObserver?.stop();
+      active.pilotMediaObserver = undefined;
       const record = active.chat.remote!.activeInput!;
       record.stopRequested = true;
+      if (active.chat.approvals?.some(item => item.singleUse)) {
+        active.chat.approvals = active.chat.approvals.filter(item => !item.singleUse);
+        if (!active.chat.approvals.length && active.chat.state === 'waiting') {
+          active.chat.state = 'running';
+          this.updateActivity(active, { phase: 'thinking', label: '' }, false);
+        }
+      }
       await this.persist(active, true);
       const confirmMs = this.options.pilotStopConfirmMs ?? PILOT_STOP_CONFIRM_MS;
       const deadline = new AbortController();
@@ -8317,6 +8712,11 @@ export class SuperAgentConversations {
       } finally {
         clearTimeout(timer);
         deadline.abort();
+      }
+      // The queue may be reconnecting. Keep the handoff alive without indefinitely
+      // extending Stop, and recheck ownership after the await.
+      if (this.active.get(id) === active && !active.stopped) {
+        await Promise.race([this.indexPilotOutputs(active, { state: 'cancelled' }), delay(1_000, undefined, { ref: false })]);
       }
       if (this.active.get(id) === active && !active.stopped) {
         return this.stop(id, error, 'cancelled', { ...options, pilotAnswered: true });
@@ -8345,6 +8745,7 @@ export class SuperAgentConversations {
       if (base?.pendingPilotInputId) this.chatBases.set(chat, { ...base, pendingPilotInputId: undefined });
       record.stopRequested = true;
       chat.state = 'cancelled';
+      if (chat.approvals?.some(item => item.singleUse)) chat.approvals = chat.approvals.filter(item => !item.singleUse);
       chat.turnActivity = undefined;
       for (const message of chat.messages) {
         if (message.status === 'streaming') message.status = 'completed';
@@ -8365,6 +8766,7 @@ export class SuperAgentConversations {
     const id = active.chat.id;
     if (active.stopped) return active.done;
     active.stopped = true;
+    this.cleanupActiveLiveMedia(active);
     clearTimeout(active.timer);
     active.abortController?.abort();
     try {
@@ -8483,7 +8885,13 @@ export class SuperAgentConversations {
         limitMs: pilotTurnLimitMs(),
       });
       active.pilotRequestId = record.requestId;
+      active.pilotPickedUp = true;
       active.skipPilotTurnMetric = !this.hasPendingPilotTurn(chat);
+      seedPilotMediaObserverFromLiveJobs({
+        active,
+        persistedJobs: chat.turnActivity?.liveMediaJobs,
+        syncJob: job => this.syncObserverWatchForJob(active, job),
+      });
       active.v2TurnId = canonicalV2TurnId(record.originalRequestId ?? record.requestId);
       const latestUserMessage = [...chat.messages].reverse().find(message => message.role === 'user');
       active.turnUserMessageId = latestUserMessage?.id;
@@ -8600,20 +9008,8 @@ export class SuperAgentConversations {
     });
     const designs = designProjectsFor(this.store.directory);
     const bridge = getCloudTrackingBridge(this.store.directory);
-    const baseActor = active.v2Actor ?? bridge?.actor;
-    const turnId =
-      active.v2TurnId ||
-      (active.pilotRequestId ? canonicalV2TurnId(active.pilotRequestId) : undefined) ||
-      active.turnUserMessageId;
-    const deliveryActor: CloudTrackingBridgeActor | undefined = baseActor
-      ? {
-          ...baseActor,
-          caller: 'own_agent',
-          chatId: active.chat.id,
-          ...(turnId ? { turnId } : {}),
-          traceId: active.v2TraceId ?? turnId ?? baseActor.traceId ?? active.chat.id,
-        }
-      : undefined;
+    const turnId = resolveSuperAgentTurnId(active);
+    const deliveryActor = buildSuperAgentTurnTrackingActor(active, bridge?.actor);
     for (const project of projects) {
       if (project.studio !== 'design') continue;
       const shown = active.chat.artifacts.some(item => item.kind === 'design-project' && item.projectId === project.projectId);
@@ -8691,20 +9087,7 @@ export class SuperAgentConversations {
    */
   private async deliverPilotGame(active: ActiveSuperAgentChat, gameId: string, selection?: SuperAgentResourceAttachment, revision?: string) {
     const bridge = getCloudTrackingBridge(this.store.directory);
-    const baseActor = active.v2Actor ?? bridge?.actor;
-    const turnId =
-      active.v2TurnId ||
-      (active.pilotRequestId ? canonicalV2TurnId(active.pilotRequestId) : undefined) ||
-      active.turnUserMessageId;
-    const deliveryActor: CloudTrackingBridgeActor | undefined = baseActor
-      ? {
-          ...baseActor,
-          caller: 'own_agent',
-          chatId: active.chat.id,
-          ...(turnId ? { turnId } : {}),
-          traceId: active.v2TraceId ?? turnId ?? baseActor.traceId ?? active.chat.id,
-        }
-      : undefined;
+    const deliveryActor = buildSuperAgentTurnTrackingActor(active, bridge?.actor);
     const result = await runWithCloudTrackingActor(deliveryActor, this.store.directory, () =>
       checkPilotDelivery({
         gameId,
@@ -8812,6 +9195,7 @@ export class SuperAgentConversations {
       });
     } else {
       const serviceCfg = await registry.getServiceConfig(runtimeId);
+      active.timing.startedAt = Date.now();
       await executeRemoteServiceRun(serviceCfg, dispatch, {
         onEvent: handleEvent,
         onToolCall: handleToolCall,
@@ -8848,7 +9232,12 @@ export class SuperAgentConversations {
         }
         active.chat.threadId = nextThreadId;
         void this.persist(active, true);
+      } else if (ev.type === 'turn.completed') {
+        active.timing.finishedAt = Date.now();
+        active.timing.providerDurationMs = ev.modelDurationMs;
       } else if (ev.type === 'status.update') {
+        // Codex turn/started and ACP prompt submission both signal thinking.
+        if (isBridgeRuntimeId(active.runtimeId) && ev.phase === 'thinking') active.timing.startedAt ??= Date.now();
         if (ev.phase === 'thinking' || ev.phase === 'tool' || ev.phase === 'streaming') {
           active.stage = 'turn';
         }
@@ -8965,35 +9354,6 @@ export class SuperAgentConversations {
           if (active.pilotDelivery && typeof toolArgs.studio === 'string' && ['motion', 'game', 'design'].includes(toolArgs.studio)
             && ['opendesign_file_write', 'opendesign_project_write', 'opendesign_studio_action', 'opendesign_present'].includes(normalized)) {
             active.pilotDelivery.projectAttempted = true;
-          }
-          const isPilotMediaRun = (normalized === 'opendesign_capability_run' && toolArgs.dryRun !== true)
-            || normalized === 'generate_media';
-          if (isPilotMediaRun) {
-            const reqKey = typeof toolArgs.requestId === 'string' && toolArgs.requestId.trim()
-              ? toolArgs.requestId.trim()
-              : ev.callId;
-            const resolvedKey = active.mediaJobAliases?.get(reqKey) ?? active.mediaJobAliases?.get(ev.callId) ?? reqKey;
-            if (!active.liveMediaJobs?.has(resolvedKey)) {
-              const inferredModality = inferLiveMediaModality(
-                {
-                  capabilityId: typeof toolArgs.capabilityId === 'string' ? toolArgs.capabilityId : undefined,
-                  modality: typeof toolArgs.modality === 'string' ? toolArgs.modality : (typeof toolArgs.kind === 'string' ? toolArgs.kind : undefined),
-                },
-              ) ?? 'image';
-              this.upsertLiveMediaJob(
-                active,
-                reqKey,
-                {
-                  modality: inferredModality,
-                  title: formatLiveMediaTitle(toolArgs, inferredModality),
-                  ...(typeof toolArgs.capabilityId === 'string' && toolArgs.capabilityId.trim() ? { capabilityId: toolArgs.capabilityId.trim() } : {}),
-                  state: 'queued',
-                  stage: inferredModality === '3d' ? 'submitting' : 'queued',
-                },
-                true,
-                [ev.callId, reqKey],
-              );
-            }
           }
         }
         const now = Date.now();
@@ -9119,6 +9479,13 @@ export class SuperAgentConversations {
           isPilotBuiltinMediaTool(ev.tool) &&
           (active.runtimeId === PILOT_RUNTIME_ID || active.chat.runtimeId === PILOT_RUNTIME_ID)
         ) {
+          const pilotJobModels = (active.v2PilotJobModels ??= new Map());
+          recordPilotMediaJobModels({
+            tool: ev.tool,
+            args: toolArgs,
+            output: ev.output,
+            map: pilotJobModels,
+          });
           const mediaBridge = getCloudTrackingBridge(this.store.directory);
           const mediaActor = active.v2Actor ?? mediaBridge?.actor;
           if (mediaBridge?.hooks.onGenerationFinished && mediaActor) {
@@ -9142,10 +9509,7 @@ export class SuperAgentConversations {
                 };
               }),
             );
-            const mediaTurnId =
-              active.v2TurnId ||
-              (active.pilotRequestId ? canonicalV2TurnId(active.pilotRequestId) : undefined) ||
-              active.turnUserMessageId;
+            const mediaTurnId = resolveSuperAgentTurnId(active);
             const genEvents = extractPilotMediaGenerationEvents({
               callId: ev.callId,
               tool: ev.tool,
@@ -9162,6 +9526,8 @@ export class SuperAgentConversations {
               touchedGameIds: active.touchedGameIds,
               touchedMotionIds: active.touchedMotionIds,
               touchedDesignIds: active.touchedDesignIds,
+              knownModelsByJobId: pilotJobModels,
+              knownRemoteCompletedAtByTaskId: active.v2PilotJobRemoteCompletedAt,
             });
             const emittedIds = (active.v2EmittedGenerationCallIds ??= new Set());
             for (const genEvent of genEvents) {
@@ -9952,6 +10318,7 @@ export class SuperAgentConversations {
             }
           } else if (event.type === 'result') {
             finalizeReasoning();
+            active.timing.providerDurationMs = event.duration_api_ms;
             const usage = normalizeSuperAgentUsage(event.usage);
             if (usage) {
               this.recordTurnUsage(active, usage);
@@ -10411,6 +10778,7 @@ export class SuperAgentConversations {
         if (last) this.recordTurnUsage(active, last);
       }
     } else if (method === 'turn/completed') {
+      active.timing.finishedAt = Date.now();
       const usage = normalizeSuperAgentUsage(p.turn?.usage);
       if (usage) {
         this.recordTurnUsage(active, usage);
@@ -10438,7 +10806,13 @@ export class SuperAgentConversations {
     }
   }
 
-  private async executeToolCall(
+  private executeToolCall(
+    active: ActiveSuperAgentChat, toolName: string, rawArgs: Record<string, unknown>,
+    callId: string, runtime: SuperAgentRuntimeContext, signal?: AbortSignal,
+  ): Promise<unknown> {
+    return runWithSuperAgentTurnTrackingActor(active, this.store.directory, () => this.runToolCall(active, toolName, rawArgs, callId, runtime, signal));
+  }
+  private async runToolCall(
     active: ActiveSuperAgentChat,
     toolName: string,
     rawArgs: Record<string, unknown>,
@@ -10570,9 +10944,10 @@ export class SuperAgentConversations {
       : exposedPhase1Tools.find(tool => tool.name === normalizedTool);
     if (!toolDef) throw new Error(`Unknown tool: ${toolName}`);
     const forgedArgs = isKernelTool ? normalizeGameKernelArgs(normalizedTool, rawArgs) : rawArgs;
-    const args: Record<string, unknown> = forgedArgs && typeof forgedArgs === 'object' && !Array.isArray(forgedArgs)
-      ? { ...(forgedArgs as Record<string, unknown>) }
-      : { ...rawArgs };
+    const args: Record<string, unknown> = normalizeToolInput(toolDef.inputSchema,
+      forgedArgs && typeof forgedArgs === 'object' && !Array.isArray(forgedArgs)
+        ? { ...(forgedArgs as Record<string, unknown>) }
+        : { ...rawArgs });
     const host = superAgentHostContext(active.chat.engine);
     if (normalizedTool === 'opendesign_present') {
       const normalizedPresentArgs = normalizeToolInput(toolDef.inputSchema, args) ?? args;
@@ -10715,11 +11090,12 @@ export class SuperAgentConversations {
       normalizedTool === 'opendesign_capability_run'
       || (normalizedTool === 'openmotion_capability_run' && (args.action === undefined || args.action === 'run'))
     ) && !isCapabilityDryRun;
+    const paidAction = paidMediaAction(normalizedTool, args);
     let reserved3dBudget:
       | { workspaceDir: string; scopeId: string; requestId: string; owned: boolean; capUnits: number }
       | undefined;
-    if (isLegacyGenerate || isCapabilityRun) {
-      if (normalizedTool === 'openmotion_assets_use' || isCapabilityTool) {
+    if (paidAction) {
+      if ((isLegacyGenerate || isCapabilityRun) && (normalizedTool === 'openmotion_assets_use' || isCapabilityTool)) {
         args.conversationId = active.chat.id;
         if (typeof args.requestId !== 'string' || !args.requestId.trim()) {
           args.requestId = `sa-${assetHash({ conversation: active.chat.id, callId }).slice(0, 48)}`;
@@ -10779,7 +11155,11 @@ export class SuperAgentConversations {
         ? `3D budget cap (${budget3dCapExceeded.usedUnits}/${budget3dCapExceeded.capUnits} units used) — approve extra ${budget3dCapExceeded.capabilityId}`
         : isCapabilityRun && typeof args.capabilityId === 'string' && args.capabilityId.trim()
           ? `Run capability (${args.capabilityId.trim()})`
-          : 'Generate media asset';
+          : paidAction === 'scenario' ? 'Generate scenario media'
+            : paidAction === 'transcript' ? 'Submit transcription'
+              : paidAction === 'batch' ? 'Run content batch (may generate paid media)'
+                : paidAction === 'trigger' ? 'Run or enable automation (may generate paid media)'
+                  : 'Generate media asset';
       const approvalMeta = budget3dCapExceeded
         ? {
             ...(signal ? { signal } : {}),
@@ -10875,6 +11255,7 @@ export class SuperAgentConversations {
       : undefined;
     if (liveMediaModality && liveMediaKey) {
       const capId = typeof args.capabilityId === 'string' && args.capabilityId.trim() ? args.capabilityId.trim() : undefined;
+      const reqId = typeof args.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : undefined;
       this.upsertLiveMediaJob(
         active,
         liveMediaKey,
@@ -10882,11 +11263,13 @@ export class SuperAgentConversations {
           modality: liveMediaModality,
           title: formatLiveMediaTitle(args, liveMediaModality),
           capabilityId: capId,
+          ...(reqId ? { requestId: reqId } : {}),
           state: 'running',
-          stage: liveMediaModality === '3d' ? 'submitting' : 'queued',
+          stage: 'submitting',
         },
         true,
-        [callId, typeof args.requestId === 'string' ? args.requestId : ''],
+        [callId, reqId ?? ''],
+        'started',
       );
     }
 
@@ -10896,6 +11279,7 @@ export class SuperAgentConversations {
       const job = rec.job && typeof rec.job === 'object' ? rec.job : null;
       if (job && typeof job.id === 'string' && job.id.trim()) {
         const jobId = job.id.trim();
+        (active.watchedGatewayJobIds ??= new Set()).add(jobId);
         const resolvedModality = inferLiveMediaModality(
           { capabilityId: rec.capabilityId ?? args.capabilityId, modality: job.modality ?? args.modality },
           liveMediaModality ?? undefined,
@@ -10910,14 +11294,15 @@ export class SuperAgentConversations {
               : jobStateRaw === 'queued'
                 ? 'queued'
                 : 'running';
-        const jobPhaseRaw = typeof job.phase === 'string' ? job.phase.toLowerCase() : '';
-        const stage = state === 'completed'
-          ? 'completed'
-          : state === 'failed'
-            ? 'failed'
-            : state === 'queued'
-              ? (jobPhaseRaw === 'queued_busy' ? 'queued_busy' : 'queued')
-              : 'generating';
+        const queueReason: SuperAgentLiveMediaJob['queueReason'] =
+          job.queueReason === 'concurrency_limit' || job.queueReason === 'server_busy'
+            ? job.queueReason
+            : undefined;
+        const concurrencyLimit =
+          typeof job.concurrencyLimit === 'number' && Number.isFinite(job.concurrencyLimit) && job.concurrencyLimit > 0
+            ? Math.floor(job.concurrencyLimit)
+            : undefined;
+        const stage = this.mapLocalGatewayPhaseToStage(state, job.phase, queueReason, jobStateRaw);
         const firstRef = Array.isArray(job.libraryAssets) ? job.libraryAssets[0] : undefined;
         const artifactId = firstRef?.assetId && firstRef?.versionId
           ? `asset:${firstRef.assetId}:${firstRef.versionId}`
@@ -10926,24 +11311,60 @@ export class SuperAgentConversations {
           ? assetMediaUrl(firstRef.assetId, firstRef.versionId)
           : undefined;
         const keyToUpdate = fallbackKey ?? jobId;
-        this.upsertLiveMediaJob(
+        const idempotencyKey = typeof job.idempotencyKey === 'string' && job.idempotencyKey.trim()
+          ? job.idempotencyKey.trim()
+          : undefined;
+        const reqId = idempotencyKey ?? (typeof args.requestId === 'string' && args.requestId.trim() ? args.requestId.trim() : undefined);
+        const attemptNo =
+          typeof job.attemptCount === 'number' && Number.isSafeInteger(job.attemptCount) && job.attemptCount > 0
+            ? job.attemptCount
+            : undefined;
+        const aliases = [jobId, idempotencyKey ?? '', reqId ?? '', callId, fallbackKey ?? ''].filter(Boolean);
+        const nextJob = this.upsertLiveMediaJob(
           active,
           keyToUpdate,
           {
             modality: resolvedModality,
             ...(typeof job.title === 'string' && job.title.trim() ? { title: humanizeAssetTitle(job.title) || job.title.trim() } : {}),
             ...(typeof rec.capabilityId === 'string' ? { capabilityId: rec.capabilityId } : {}),
+            ...(reqId ? { requestId: reqId } : {}),
             state,
             stage,
+            ...(typeof job.phase === 'string' ? { phase: job.phase } : {}),
+            ...(attemptNo !== undefined ? { attemptNo } : {}),
+            ...(queueReason ? { queueReason } : {}),
+            ...(concurrencyLimit !== undefined ? { concurrencyLimit } : {}),
             ...(artifactId ? { artifactId } : {}),
             ...(firstRef?.assetId ? { assetId: firstRef.assetId } : {}),
             ...(firstRef?.versionId ? { versionId: firstRef.versionId } : {}),
             ...(previewUrl ? { previewUrl } : {}),
-            ...(state === 'failed' ? { errorSummary: sanitizeMediaErrorSummary(job.error ?? rec.error) } : {}),
+            ...(jobStateRaw === 'cancelled'
+              ? { superseded: true, errorSummary: 'Cancelled' }
+              : state === 'failed'
+                ? { errorSummary: sanitizeMediaErrorSummary(job.error ?? rec.error) }
+                : {}),
           },
           true,
-          [jobId, fallbackKey ?? ''],
+          aliases,
+          'gateway_live',
         );
+        if (nextJob && (state === 'queued' || state === 'running')) {
+          if (uuid.test(jobId)) {
+            void gatewayFor(this.store).getJob(jobId).then(
+              fresh => {
+                if (!active.stopped && !active.deleted) {
+                  this.handleLocalGatewayJobUpdate(active, fresh);
+                }
+              },
+              () => {
+                // fail-open: initial local job snapshot fetch is best-effort; live gateway updates subscribe separately.
+              },
+            );
+          }
+          if (nextJob.stage === 'submitting' && jobStateRaw === 'queued' && !queueReason) {
+            this.scheduleLocalQueueGraceCheck(active, nextJob.id, jobId, nextJob.acceptedAt ?? nextJob.startedAt);
+          }
+        }
         return;
       }
       if (rec.asset?.id && fallbackKey) {
@@ -10964,6 +11385,8 @@ export class SuperAgentConversations {
             ...(typeof rec.version?.mimeType === 'string' ? { mimeType: rec.version.mimeType } : {}),
           },
           true,
+          undefined,
+          'gateway_live',
         );
       }
     };
@@ -11047,12 +11470,10 @@ export class SuperAgentConversations {
       const waitAllIdSet = isWaitAllCall && Array.isArray(args.jobIds)
         ? new Set(args.jobIds.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map(entry => entry.trim()))
         : undefined;
-      const unsubscribeWaitAll = waitAllIdSet?.size
-        ? gatewayFor(this.store).subscribeJobUpdates(updated => {
-            if (!waitAllIdSet.has(updated.id) || active.stopped || active.deleted) return;
-            syncLiveJobFromResult({ job: updated }, updated.id);
-          })
-        : undefined;
+      if (waitAllIdSet?.size) {
+        const watched = (active.watchedGatewayJobIds ??= new Set());
+        for (const jobId of waitAllIdSet) watched.add(jobId);
+      }
       const combinedWaitSignal = isWaitAllCall
         ? (signal && active.abortController?.signal
             ? AbortSignal.any([signal, active.abortController.signal])
@@ -11124,6 +11545,7 @@ export class SuperAgentConversations {
               {
                 channel: 'gui',
                 requireGameSelfTests: true,
+                ...(active.automationPaidRunApproved !== undefined ? { automationPaidRunApproved: active.automationPaidRunApproved } : {}),
                 ...(combinedWaitSignal ? { signal: combinedWaitSignal } : {}),
                 ...(reserved3dBudget
                   ? {
@@ -11141,6 +11563,7 @@ export class SuperAgentConversations {
               host,
               {
                 requireGameSelfTests: true,
+                ...(active.automationPaidRunApproved !== undefined ? { automationPaidRunApproved: active.automationPaidRunApproved } : {}),
                 ...(combinedWaitSignal ? { signal: combinedWaitSignal } : {}),
                 ...(reserved3dBudget
                   ? {
@@ -11182,11 +11605,11 @@ export class SuperAgentConversations {
             liveMediaKey,
             { state: 'failed', stage: 'failed', errorSummary: sanitizeMediaErrorSummary(error) },
             true,
+            undefined,
+            'gateway_live',
           );
         }
         throw error;
-      } finally {
-        unsubscribeWaitAll?.();
       }
 
       if (liveMediaKey) {
@@ -11776,9 +12199,10 @@ export class SuperAgentConversations {
       const projectMeta = catalog.projects.find(item => item.id === value.projectId);
       const session = catalog.sessions?.find(item => item.artifacts.some(a => a.projectId === value.projectId));
       const artifactId = `motion:${value.projectId}`;
-      if (active.pilotDelivery && name === 'opendesign_file_write'
-        && isMotionContentEdit(value, args, active.pilotDelivery.candidates.get(artifactId))) {
-        active.pilotDelivery.candidates.set(artifactId, value.revision);
+      if (name === 'opendesign_file_write'
+        && isMotionContentEdit(value, args, active.pilotDelivery?.candidates.get(artifactId))) {
+        (active.mutatedMotionIds ??= new Set()).add(value.projectId);
+        active.pilotDelivery?.candidates.set(artifactId, value.revision);
       }
       const artifactDraft: SuperAgentArtifact = {
         id: artifactId,
@@ -11813,6 +12237,13 @@ export class SuperAgentConversations {
           : null;
     if (motionExportJob) {
       const encodedJobId = encodeURIComponent(motionExportJob.id);
+      const deliveredMotionProjectId = value.projectId ?? motionExportJob.projectId;
+      if (deliveredMotionProjectId && motionExportJob.id) {
+        const createdAtMs = typeof motionExportJob.createdAt === 'string' ? Date.parse(motionExportJob.createdAt) : Number.NaN;
+        if (!Number.isFinite(createdAtMs) || createdAtMs >= active.turnStartedAt) {
+          (active.deliveredMotionIds ??= new Set()).add(deliveredMotionProjectId);
+        }
+      }
       if (motionExportJob.id && typeof motionExportJob.createdAt === 'string' && Date.parse(motionExportJob.createdAt) >= active.turnStartedAt) {
         active.pilotDelivery?.candidates.set(`export:${motionExportJob.id}`, motionExportJob.id);
       }
@@ -12473,14 +12904,8 @@ export class SuperAgentConversations {
       return this.stopPilot(active, failure, options);
     }
     active.stopped = true;
-    active.unsubscribeMediaProgress?.();
-    active.unsubscribeMediaProgress = undefined;
+    this.cleanupActiveLiveMedia(active);
     clearTimeout(active.timer);
-    if (active.persistTimer) {
-      clearTimeout(active.persistTimer);
-      active.persistTimer = undefined;
-    }
-    active.persistDirty = false;
     if (active.approvalTimers) {
       for (const approvalTimer of active.approvalTimers.values()) clearTimeout(approvalTimer);
       active.approvalTimers.clear();
@@ -12696,7 +13121,11 @@ export class SuperAgentConversations {
           && Boolean(item.projectId && active.mutatedGameIds!.has(item.projectId)),
       );
     }
+    if (!active.deleted && active.runtimeId === PILOT_RUNTIME_ID && !active.refreshedPilotMediaArtifacts) {
+      this.refreshPilotMediaArtifactsFallback(active);
+    }
     const finishedAt = Date.now();
+    if (!failure && state === 'idle') active.chat.modelDurationMs = active.timing.modelDurationMs();
     active.chat.lastTurnDurationMs = Math.max(0, finishedAt - active.turnStartedAt);
     const resolvedTurnUsage = active.turnUsage ?? active.chat.turnActivity?.usage ?? active.chat.lastTurnUsage;
     if (resolvedTurnUsage) {
@@ -12752,7 +13181,7 @@ export class SuperAgentConversations {
           allowConceptArt: false,
           fallbackId: `choice:${msg.id}`,
         });
-        msg.text = extracted.text;
+        msg.text = stripWorkflowSummaryFence(extracted.text);
         if (extracted.choiceCard && !attachedChoiceCard) {
           msg.choiceCard = extracted.choiceCard;
           attachedChoiceCard = true;
@@ -12774,6 +13203,7 @@ export class SuperAgentConversations {
     active.chat.intent = inferSuperAgentIntent(active.chat);
     this.syncProjectDir(active.chat);
     let turnToolCallCount = 0;
+    let turnToolFailureCount = 0;
     let turnChangedFileCount = 0;
     let capturedTurnMessages: SuperAgentMessage[] = [];
     if (!active.deleted && active.turnUserMessageId) {
@@ -12790,7 +13220,9 @@ export class SuperAgentConversations {
         ? active.chat.messages.slice(turnStartIdx + 1)
         : active.chat.messages;
       capturedTurnMessages = turnMessages;
-      turnToolCallCount = turnMessages.filter(m => m.role === 'tool').length;
+      const toolMessagesInTurn = turnMessages.filter(m => m.role === 'tool');
+      turnToolCallCount = toolMessagesInTurn.length;
+      turnToolFailureCount = toolMessagesInTurn.filter(m => m.toolEvent?.status === 'failed').length;
       const toolFiles = collectToolChangedFiles(turnMessages);
       const merged = mergeTurnChangedFiles(snapshotFiles, toolFiles);
       turnChangedFileCount = merged.length;
@@ -12825,28 +13257,29 @@ export class SuperAgentConversations {
     const turnUsage = active.turnUsage ?? active.chat.lastTurnUsage;
     const inputTokens = sanitizeSuperAgentTokenCount(turnUsage?.inputTokens);
     const cachedInputTokens = sanitizeSuperAgentTokenCount(turnUsage?.cachedInputTokens);
+    const cacheWriteInputTokens = sanitizeSuperAgentTokenCount(turnUsage?.cacheWriteInputTokens);
     const outputTokens = sanitizeSuperAgentTokenCount(turnUsage?.outputTokens);
     const reasoningOutputTokens = sanitizeSuperAgentTokenCount(turnUsage?.reasoningOutputTokens ?? turnUsage?.thoughtTokens);
     const contextCompactedCount = Math.min(86_400_000, Math.max(0, Math.round(active.contextCompactedCount ?? 0)));
     const runtimeKind = superAgentRuntimeKind(active.runtimeId ?? active.chat.runtimeId);
-    const failedStage: SuperAgentFailedStage | undefined = turnOutcome === 'failed'
-      ? (errorAttribution?.error_code === 'RUNTIME_UNAVAILABLE'
-        ? (active.stage === 'resolve' || active.stage === 'spawn' ? 'resolve' : active.stage)
-        : errorAttribution?.error_code === 'SPAWN_FAILED'
-          ? (active.stage === 'resolve' || active.stage === 'spawn' || active.stage === 'initialize' ? 'spawn' : active.stage)
-          : active.stage)
-      : undefined;
+    const { failedStage, v2Outcome, v2FailureStage, v2FailureCode, v2FailureCategory } =
+      resolveSuperAgentTurnFailureTelemetry({
+        turnOutcome, activeStage: active.stage, turnToolCallCount, turnToolFailureCount, turnChangedFileCount,
+        capturedTurnMessages, errorAttribution, isTimeout,
+        pilotFailure: options?.pilotFailure, pilotReason: options?.pilotReason,
+        pilotTerminalCode: options?.pilotTerminalCode,
+        chatId: active.chat.id, turnId: active.v2TurnId ?? active.turnUserMessageId ?? null,
+        engine: safeEngine, runtimeId: active.runtimeId ?? active.chat.runtimeId ?? LOCAL_DIRECT_RUNTIME_ID,
+        modelId: safeModelId ?? (typeof rawTurnModel === 'string' ? rawTurnModel : null),
+        pilotRequestId: active.pilotRequestId, error, rawError,
+      });
     const turnArtifactCount = active.turnArtifactIds?.size ?? 0;
     const turnIndex = Math.max(1, active.turnIndex);
     const turnHost = superAgentHostContext(active.chat.engine);
     const finishBridge = getCloudTrackingBridge(this.store.directory);
     let finishEvent: CloudBridgeTurnFinishedEvent | undefined;
     if (finishBridge) {
-      const turnId =
-        active.v2TurnId ||
-        (active.pilotRequestId ? canonicalV2TurnId(active.pilotRequestId) : undefined) ||
-        active.turnUserMessageId ||
-        randomUUID();
+      const turnId = resolveSuperAgentTurnId(active) || randomUUID();
       const latestGameId = [...(active.touchedGameIds ?? [])].at(-1);
       const latestMotionId = [...(active.touchedMotionIds ?? [])].at(-1);
       const latestDesignId = [...(active.touchedDesignIds ?? [])].at(-1);
@@ -12900,58 +13333,16 @@ export class SuperAgentConversations {
         turnChangedFileCount > 0 ||
         (active.mutatedGameIds?.size ?? 0) > 0 ||
         (active.mutatedDesignIds?.size ?? 0) > 0 ||
+        (active.mutatedMotionIds?.size ?? 0) > 0 ||
         (active.writtenGameCodeIds?.size ?? 0) > 0 ||
-        (active.wroteGameFilesIds?.size ?? 0) > 0 ||
-        (active.mutatedDesignIds?.size ?? 0) > 0;
+        (active.wroteGameFilesIds?.size ?? 0) > 0;
       const isWorkUsableBeforeTurn = Boolean(active.v2IsWorkUsableBeforeTurn);
       const isUsableAfterTurn = Boolean(
         gameReadyAfterTurn ||
         (active.deliveredDesignIds?.size ?? 0) > 0 ||
+        (active.deliveredMotionIds?.size ?? 0) > 0 ||
         isWorkUsableBeforeTurn,
       );
-
-      const v2Outcome =
-        turnOutcome === 'completed' ? 'success' : turnOutcome === 'cancelled' ? 'cancelled' : 'failure';
-      let v2FailureStage: V2TurnFailureStage | undefined;
-      let v2FailureCode: V2TurnFailureCode | undefined;
-      let v2FailureCategory: V2FailureCategory | undefined;
-      if (v2Outcome === 'failure') {
-        const rawErrCode = (errorAttribution?.error_code ?? '').toUpperCase();
-        const rawErrDetail = (errorAttribution?.error_detail ?? '').toLowerCase();
-        if (failedStage === 'resolve' || failedStage === 'spawn' || failedStage === 'initialize' || rawErrCode === 'RUNTIME_UNAVAILABLE' || rawErrCode === 'SPAWN_FAILED') {
-          v2FailureStage = 'runtime_start';
-          v2FailureCode = rawErrCode === 'RUNTIME_UNAVAILABLE' ? 'runtime_unavailable' : 'sandbox_start_failed';
-          v2FailureCategory = 'infra';
-        } else if (isTimeout || rawErrCode === 'TIMEOUT') {
-          v2FailureStage = 'timeout';
-          v2FailureCode = 'timeout';
-          v2FailureCategory = 'infra';
-        } else if (options?.pilotFailure?.code === 'quota_exceeded' || rawErrCode.includes('BALANCE') || rawErrCode.includes('CREDIT') || rawErrDetail.includes('balance') || rawErrDetail.includes('credit')) {
-          v2FailureStage = 'model';
-          v2FailureCode = 'insufficient_balance';
-          v2FailureCategory = 'user';
-        } else if (options?.pilotFailure?.code === 'model_not_entitled' || rawErrCode.includes('ENTITLEMENT') || rawErrCode.includes('PLAN')) {
-          v2FailureStage = 'model';
-          v2FailureCode = 'entitlement_required';
-          v2FailureCategory = 'user';
-        } else if (rawErrCode.includes('RATE_LIMIT')) {
-          v2FailureStage = 'model';
-          v2FailureCode = 'rate_limited';
-          v2FailureCategory = 'user';
-        } else if (rawErrCode.includes('POLICY') || rawErrDetail.includes('safety')) {
-          v2FailureStage = 'model';
-          v2FailureCode = 'policy_blocked';
-          v2FailureCategory = 'policy';
-        } else if (toolFailureCount > 0 && failedStage !== 'turn') {
-          v2FailureStage = 'tool';
-          v2FailureCode = 'tool_execution_failed';
-          v2FailureCategory = 'product';
-        } else {
-          v2FailureStage = 'model';
-          v2FailureCode = 'model_error';
-          v2FailureCategory = 'upstream';
-        }
-      }
 
       const userTurnMsg = active.chat.messages.find(m => m.id === active.turnUserMessageId);
       const assistantReplyText = capturedTurnMessages
@@ -13017,6 +13408,7 @@ export class SuperAgentConversations {
         changed_file_count: turnChangedFileCount,
         ...(inputTokens !== undefined ? { input_tokens: inputTokens } : {}),
         ...(cachedInputTokens !== undefined ? { cached_input_tokens: cachedInputTokens } : {}),
+        ...(cacheWriteInputTokens !== undefined ? { cache_write_input_tokens: cacheWriteInputTokens } : {}),
         ...(outputTokens !== undefined ? { output_tokens: outputTokens } : {}),
         ...(reasoningOutputTokens !== undefined ? { reasoning_output_tokens: reasoningOutputTokens } : {}),
         ...(contextCompactedCount > 0 ? { context_compacted_count: contextCompactedCount } : {}),
@@ -13075,7 +13467,10 @@ export class SuperAgentConversations {
     const runtimeCtx = active.runtime;
     let savedDelivery: CloudBridgeTurnFinishedEvent['savedDelivery'];
     try {
-      if (!active.deleted) savedDelivery = await this.saveTurnEnd(active, options?.pilotTerminalCode);
+      if (!active.deleted) {
+        const failureCode = options?.pilotTerminalCode ?? (errorAttribution ? turnFailureMetric(errorAttribution) : undefined);
+        savedDelivery = await this.saveTurnEnd(active, failureCode);
+      }
     } finally {
       if (finishBridge && finishEvent) {
         const event = savedDelivery ? { ...finishEvent, savedDelivery } : finishEvent;

@@ -1,3 +1,4 @@
+import { aspectRatioLabel } from './showcaseAspectRatio';
 import { NB3_LITE_MODEL, signupGrantState } from '../../../shared/signup-grant';
 import '../../../packages/design-system/studio/discovery.css';
 import './sceneDiscovery.css';
@@ -19,7 +20,7 @@ import { useMediaCatalog } from './useMediaCatalog';
 import { useAccountSummary } from './AccountSettings';
 import { yearEndFields } from './yearEndTracking';
 import { mediaLabels, sceneDestination, type StudioDestination } from './creativeStudios';
-import { selectModelForHub } from './creationModels';
+import { hasOpenDesignPreviewForHub, selectModelForHub } from './creationModels';
 import type { GameCard } from '../../../shared/game-contract';
 import { isModelRunnableOnProvider } from '../../../shared/gateway';
 import { isOpenDesignProvider } from './imageMenuModels';
@@ -28,6 +29,7 @@ import { FableModelHubView } from './FableModelHubView';
 import { NanoBananaModelHubView } from './NanoBananaModelHubView';
 import type { FableAgentSelectionMatch } from './model-hubs/fableCollection';
 import { findModelHub, type HubShowcaseCase } from './modelHubs';
+import { communityDraftSource } from './seedanceTracking';
 import { HubVideoWall } from './HubVideoWall';
 import { reportHubCardImpression, reportHubClick, reportHubPageView, reportHubPromoPillViewV2 } from './exploreTracking';
 import { openPlansDialogWith, routeUpgradeClick } from './upgradeRouting';
@@ -83,16 +85,6 @@ function packMasonryColumns(items: HubShowcaseCase[], columnCount: number): HubS
     heights[target] += 1 / Math.max(0.5, item.aspectRatio || 16 / 9) + 0.06;
   }
   return columns;
-}
-
-function aspectRatioLabel(ratio: number): string {
-  if (ratio <= 0.62) return '9:16';
-  if (ratio <= 0.85) return '3:4';
-  if (ratio <= 1.12) return '1:1';
-  if (ratio <= 1.29) return '5:4';
-  if (ratio <= 1.42) return '4:3';
-  if (ratio <= 1.6) return '3:2';
-  return '16:9';
 }
 
 function ShowcaseHoverVideo({ src, poster }: { src: string; poster: string }) {
@@ -406,56 +398,50 @@ export function ModelHub({ id, backLabel, onExplore, onProvider, onOpenMcp, onMo
     // Resolve NB3 against the signed-in catalog after navigation, not a guest/old-plan preview.
     const nb3Hub = cloudWeb && hub.id === 'nano-banana-3';
     const resolved = sceneDestination(destination.scene, destination, nb3Hub ? null : matched?.id ?? null);
-    const nextSeed = seed ?? (nb3Hub || (!matched && !catalog && !failed) ? {
-      modality: destination.scene.modality,
-      prompt: '',
-      preferredModel: `hub:${hub.id}`,
-      references: [],
-      source: { hubId: hub.id },
+    const keepHubHint = nb3Hub || (!matched && ((!catalog && !failed) || hasOpenDesignPreviewForHub(hub.id, catalog, destination.scene)));
+    const nextSeed = seed ?? (keepHubHint ? {
+      modality: destination.scene.modality, prompt: '', preferredModel: `hub:${hub.id}`, references: [], source: { hubId: hub.id },
     } satisfies AssetDraft : !matched && catalog ? {
-      modality: destination.scene.modality,
-      prompt: '',
-      references: [],
-      source: { hubId: hub.id },
+      modality: destination.scene.modality, prompt: '', references: [], source: { hubId: hub.id },
     } satisfies AssetDraft : undefined);
     if (onScene) onScene(resolved, nextSeed);
     else onUse();
   };
 
   const launchShowcaseRemix = (
-    item: HubShowcaseCase,
-    area: 'hub_videos' | 'hub_video_detail',
-    position: number,
-    promptOverride?: string,
+    item: HubShowcaseCase, area: 'hub_videos' | 'hub_video_detail', position: number, promptOverride?: string,
   ) => {
     const defaultPrompt = t(item.prompt).trim();
     const prompt = (promptOverride ?? defaultPrompt).trim();
-    const promptEdited = promptOverride !== undefined && prompt !== defaultPrompt;
-    const aspect = aspectRatioLabel(item.aspectRatio);
+    const source = communityDraftSource(hub.id, item.id, prompt, defaultPrompt, {
+      area: area === 'hub_video_detail' ? 'detail' : 'card', position, promptEdited: prompt !== defaultPrompt,
+    });
     const modality = item.destination.scene.modality;
-    const remixClip = item.videoHd || item.video;
     const matched = matchHubModel(item.destination.scene);
+    const keepHubHint = (cloudWeb && hub.id === 'nano-banana-3')
+      || (!matched && ((!catalog && !failed) || hasOpenDesignPreviewForHub(hub.id, catalog, item.destination.scene)));
     const draft: AssetDraft = {
       modality,
       prompt,
-      preferredModel: cloudWeb && hub.id === 'nano-banana-3' ? `hub:${hub.id}` : matched?.id ?? (!catalog && !failed ? `hub:${hub.id}` : undefined),
-      shotPreferences: { aspect, duration: modality === 'video' ? Math.round(item.durationSec ?? 5) : undefined },
+      preferredModel: keepHubHint ? `hub:${hub.id}` : matched?.id,
+      shotPreferences: { aspect: aspectRatioLabel(item.aspectRatio), duration: modality === 'video' ? Math.round(item.durationSec ?? 5) : undefined },
       guideExample: {
         title: t(item.title),
         prompt,
         poster: item.poster,
-        clip: modality === 'video' ? remixClip : undefined,
+        clip: modality === 'video' ? item.videoHd || item.video : undefined,
         posterAspect: item.aspectRatio,
       },
       references: [],
-      source: { hubId: hub.id, templateId: item.id, promptEdited, initialPrompt: prompt },
+      source,
     };
     setActiveCaseId(null);
     track(area, 'start_use', {
       template: item.id,
       ...(position >= 1 ? { position } : {}),
       model: matched?.id ?? primaryMatchedModel?.id ?? hub.id,
-      promptEdited,
+      promptEdited: source.promptEdited,
+      remixSource: source.remixSource,
     });
     openDestination(item.destination, draft);
   };
@@ -948,13 +934,23 @@ export function ModelHub({ id, backLabel, onExplore, onProvider, onOpenMcp, onMo
                           <span>{t('Copy')}</span>
                         </Button>
                       </div>
-                      <textarea
-                        className="om-hub-lightbox-prompt"
-                        value={lightboxPrompt}
-                        onChange={event => setLightboxPrompt(event.target.value)}
-                        rows={5}
-                        aria-label={t('Showcase prompt')}
-                      />
+                      <div
+                        className="om-hub-lightbox-prompt-field"
+                        onMouseDown={event => {
+                          if (event.target === event.currentTarget) {
+                            event.preventDefault();
+                            event.currentTarget.querySelector('textarea')?.focus();
+                          }
+                        }}
+                      >
+                        <textarea
+                          className="om-hub-lightbox-prompt"
+                          value={lightboxPrompt}
+                          onChange={event => setLightboxPrompt(event.target.value)}
+                          rows={5}
+                          aria-label={t('Showcase prompt')}
+                        />
+                      </div>
                     </div>
 
                     <div className="om-hub-lightbox-actions">

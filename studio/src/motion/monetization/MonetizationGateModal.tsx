@@ -2,17 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } fr
 import { Dialog } from '@base-ui/react/dialog';
 import { Button } from 'open-design-ui/button';
 import { planMediaEntitlement } from '../../../../shared/account-plan';
+import { classifyBalanceGateAudience } from '../../../../shared/plan-audience';
 import { directAttributedBillingUrl } from '../../../../shared/product-identity';
 import type { AccountSummary } from '../../../../shared/provider-directory';
 import { useI18n } from '../../i18n/I18n';
 import { isDesktopApp, openExternalUrl } from '../../utils/platformHost';
 import { RemixIcon } from '../../icons/RemixIcons';
-import { useAccountSummary } from '../AccountSettings';
+import { useAccountSummary, type CloudAccountSummary } from '../AccountSettings';
+import { buildCloudSubscriptionUrl, getHostedSubscriptionAccount } from '../accountOffer';
 import { useOptionalWorkspaceChrome } from '../WorkspaceChromeContext';
 import { workspacePageHref } from '../workspacePageRouting';
 import { yearEndFields } from '../yearEndTracking';
 import { formatBalance, planLabel, quotaShare } from '../BalanceEntry';
-import { campaignPricingUrl, newCampaignEntryId, useBlackFridayActive } from '../campaignAttribution';
+import { campaignPlansAttribution, campaignPricingUrl, newCampaignEntryId, useBlackFridayActive } from '../campaignAttribution';
 import { useCloudWebMode } from '../entitlementModalBus';
 import { routeUpgradeClick } from '../upgradeRouting';
 import { isGoOrPlusPlanTier, isMaxPlanTier, isProPlanTier, isUltraPlanTier } from '../yearEndFlagships';
@@ -35,6 +37,7 @@ import {
   type MonetizationGateKind,
   type MonetizationGateRequest,
 } from './monetizationGateBus';
+import { describePlanGate, resolvePlanGateTier, type GatePresentation, type PlanGateTier } from './planGatePresentation';
 import './monetizationGate.css';
 
 const POLL_INTERVAL_MS = 5000;
@@ -45,14 +48,9 @@ function parseBalanceNumber(balance: string | null | undefined): number | null {
   const num = Number(balance);
   return Number.isFinite(num) ? num : null;
 }
-
 function hasEntitlementImproved(
-  gateKind: MonetizationGateKind,
-  prevPlan: string | undefined,
-  prevBalance: number | null,
-  prevQuota: number | null,
-  updated: AccountSummary | null | undefined,
-  options?: { reason?: MonetizationGateRequest['reason']; requiredPlan?: MonetizationGateRequest['requiredPlan'] },
+  gateKind: MonetizationGateKind, prevPlan: string | undefined, prevBalance: number | null, prevQuota: number | null,
+  updated: AccountSummary | null | undefined, options?: { reason?: MonetizationGateRequest['reason']; requiredPlan?: MonetizationGateRequest['requiredPlan'] },
 ): boolean {
   if (!updated || updated.state !== 'signed-in' || updated.billingUnavailable) return false;
   const { planChanged } = evaluateEntitlementRefresh(prevPlan, updated);
@@ -61,9 +59,10 @@ function hasEntitlementImproved(
     gateKind === 'balance' && options?.reason === 'plan_not_included' ? 'plan' : gateKind;
   switch (effectiveKind) {
     case 'plan':
-      if (options?.requiredPlan === 'pro') {
-        return planChanged && !['free', 'go', 'plus'].includes(nextPlan ?? '');
-      }
+      if (options?.requiredPlan === 'go') return planChanged && Boolean(nextPlan && nextPlan !== 'free');
+      if (options?.requiredPlan === 'pro') return planChanged && !['free', 'go', 'plus'].includes(nextPlan ?? '');
+      if (options?.requiredPlan === 'max') return planChanged && !['free', 'go', 'plus', 'pro'].includes(nextPlan ?? '');
+      if (options?.requiredPlan === 'ultra') return planChanged && isUltraPlanTier(nextPlan);
       return planChanged && planMediaEntitlement(nextPlan) !== 'not-included';
     case 'resolution':
       return planChanged && !['free', 'go', 'plus'].includes(nextPlan ?? '');
@@ -79,42 +78,14 @@ function hasEntitlementImproved(
   }
 }
 
-type GatePresentation = {
-  tone: 'accent' | 'warning' | 'danger';
-  icon: 'sparkling-line' | 'lock-line' | 'flashlight-line' | 'image-line' | 'stack-line';
-  badge: string;
-  title: string;
-  description: string;
-  perksTitle: string;
-  ctaLabel: string;
-};
-
 function describeGatePresentation(
   gate: MonetizationGateRequest,
   t: ReturnType<typeof useI18n>['t'],
+  planTier?: PlanGateTier,
 ): GatePresentation {
   switch (gate.kind) {
     case 'plan':
-      if (gate.requiredPlan === 'pro') {
-        return {
-          tone: 'accent',
-          icon: 'sparkling-line',
-          badge: t('Pro or above'),
-          title: t('Upgrade to Pro'),
-          description: t('Upgrade to Pro to unlock flagship image models like Seedream 5.5, higher resolutions, and larger quotas. Max and Ultra include them too.'),
-          perksTitle: t('Included with OpenDesign Pro & above'),
-          ctaLabel: t('Upgrade plan'),
-        };
-      }
-      return {
-        tone: 'accent',
-        icon: 'sparkling-line',
-        badge: t('Plus and above'),
-        title: t('Upgrade to Plus'),
-        description: t('Upgrade to Plus to generate 3D assets, game art, SFX, music, and video. Pro and Max include them too.'),
-        perksTitle: t('Included with OpenDesign Plus & above'),
-        ctaLabel: t('Upgrade plan'),
-      };
+      return describePlanGate(planTier, t);
     case 'balance': {
       const isPastDue = gate.reason === 'billing_past_due';
       return {
@@ -403,7 +374,8 @@ export function MonetizationGateModal() {
   if (!gate) return null;
 
   const isPlanNotIncluded = gate.kind === 'plan' || (gate.kind === 'balance' && gate.reason === 'plan_not_included');
-  const requiresProPlan = isPlanNotIncluded && gate.requiredPlan === 'pro';
+  const chatModel = gate.hookId === 'model_picker_upgrade' && gate.modality === 'all' && isPlanNotIncluded;
+  const requiresGoPlan = chatModel && gate.requiredPlan === 'go';
   const isBalance = gate.kind === 'balance';
   const isResolution = gate.kind === 'resolution';
   const isPastDue = gate.kind === 'balance' && gate.reason === 'billing_past_due';
@@ -412,27 +384,71 @@ export function MonetizationGateModal() {
   const hookId = gate.hookId ?? (isPlanNotIncluded ? 'studio_free_gate' : defaultGateHookId(gate.kind));
   const source = gateEntrySource(gate);
   const pageName = gate.pageName ?? 'creative_studio';
-  const pricingHref = isMediaTopUp ? directAttributedBillingUrl({
-    target: 'r', entryId: resolvedEntryId, touchpoint: hookId, studioId: gate.studioId, modality: gate.modality,
-  }) : campaignPricingUrl(locale, source, resolvedEntryId, {
-    hookId,
-    studioId: gate.studioId ?? 'unknown',
-    modality: gate.modality ?? 'all',
-    ...(isPlanNotIncluded ? { recommendedPlan: (requiresProPlan ? 'pro' : 'plus') as 'plus' | 'pro' } : {}),
-  });
+  const storedHostedAccount = getHostedSubscriptionAccount();
+  const rawCloudAccount = account as CloudAccountSummary | null;
+  const hostedAccount = rawCloudAccount
+    ? {
+        ...storedHostedAccount,
+        ...rawCloudAccount,
+        appUserId: rawCloudAccount.appUserId ?? storedHostedAccount?.appUserId,
+        activeWorkspace: rawCloudAccount.activeWorkspace ?? storedHostedAccount?.activeWorkspace,
+        authMode: rawCloudAccount.authMode ?? storedHostedAccount?.authMode,
+      }
+    : storedHostedAccount;
   const accountPlanRaw = account?.state === 'signed-in' ? account.plan : undefined;
+  const isPaidAccount = classifyBalanceGateAudience(accountPlanRaw) === 'paid';
   const isUltra = isUltraPlanTier(accountPlanRaw);
-  const isUltraMediaQuota = isUltra && isMediaQuota;
   const isMax = isMaxPlanTier(accountPlanRaw);
   const isPro = isProPlanTier(accountPlanRaw);
   const isGoOrPlus = isGoOrPlusPlanTier(accountPlanRaw);
+  const effectivePlanTier = isPlanNotIncluded
+    ? resolvePlanGateTier({ requiredPlan: gate.requiredPlan, isPaidAccount, isGoOrPlus, isPro, isMax, isUltra })
+    : undefined;
+  const explicitTargetTier = gate.requiredPlan === 'pro' || gate.requiredPlan === 'max' || gate.requiredPlan === 'ultra'
+    ? gate.requiredPlan
+    : undefined;
+  const resolvedRecommendedPlan = gate.recommendedPlan
+    ?? (isPlanNotIncluded && !requiresGoPlan
+      ? (explicitTargetTier ?? (!isPaidAccount ? 'plus' : undefined))
+      : undefined);
+  const useHostedRechargeHandoff = Boolean(isMediaTopUp && cloudWeb && !isDesktopApp() && hostedAccount?.authMode !== 'dev');
+  const pricingHref = isMediaTopUp
+    ? useHostedRechargeHandoff
+      ? buildCloudSubscriptionUrl(
+          { hookId, entryId: resolvedEntryId, studioId: gate.studioId, modality: gate.modality },
+          hostedAccount,
+          { requireAuth: true, billing: 'recharge', persistAuthContext: false },
+        )
+      : directAttributedBillingUrl({
+          target: 'r', entryId: resolvedEntryId, touchpoint: hookId, studioId: gate.studioId, modality: gate.modality,
+        })
+    : campaignPricingUrl(locale, source, resolvedEntryId, {
+        hookId,
+        studioId: gate.studioId ?? 'unknown',
+        modality: gate.modality ?? 'all',
+        ...(resolvedRecommendedPlan ? { recommendedPlan: resolvedRecommendedPlan } : {}),
+        ...(gate.billingCycle ? { billingCycle: gate.billingCycle } : {}),
+      });
+  const useCloudNativeHandoff = cloudWeb && !isDesktopApp() && !isMediaTopUp;
+  const primaryHref = useCloudNativeHandoff
+    ? buildCloudSubscriptionUrl(
+      campaignPlansAttribution(source, resolvedEntryId, {
+        hookId,
+        studioId: gate.studioId ?? 'unknown',
+        modality: gate.modality ?? 'all',
+      }),
+      undefined,
+      { requireAuth: true, persistAuthContext: false, ...(resolvedRecommendedPlan ? { recommendedPlan: resolvedRecommendedPlan } : {}), ...(gate.billingCycle ? { billingCycle: gate.billingCycle } : {}) },
+    )
+    : pricingHref;
+  const isUltraMediaQuota = isUltra && isMediaQuota;
   const currentPlan = account?.state === 'signed-in' && account.plan ? planLabel(account.plan, t) : t('Free plan');
   const balanceText = account?.state === 'signed-in' && account.balance != null ? formatBalance(account.balance) : null;
   const quotaPercent = account?.state === 'signed-in' ? quotaShare(account.quota) : null;
   const isUltraTopUpOnly = isUltra && isBalance && !isPlanNotIncluded && !isPastDue && !isMediaQuota;
-  const presentation = describeGatePresentation(isPlanNotIncluded ? { ...gate, kind: 'plan' } : gate, t);
-  const title = isMediaQuota ? t('Plan quota') : presentation.title;
-  let description: string | undefined = presentation.description;
+  const presentation = describeGatePresentation(isPlanNotIncluded ? { ...gate, kind: 'plan' } : gate, t, effectivePlanTier);
+  const title = chatModel ? t('Upgrade plan for this model') : isMediaQuota ? t('Plan quota') : presentation.title;
+  let description: string | undefined = chatModel ? undefined : presentation.description;
   if (isMediaQuota) {
     description = isUltraMediaQuota ? undefined : t('Higher weekly quota and parallel builds with zero API key setup');
   } else if (isMediaTopUp) {
@@ -482,10 +498,41 @@ export function MonetizationGateModal() {
       { studio: gate?.studioId },
     );
     if (isMediaTopUp) {
-      if (isDesktopApp()) {
+      if (useHostedRechargeHandoff) {
+        event.currentTarget.href = buildCloudSubscriptionUrl(
+          { hookId, entryId: activeEntryId, studioId: gate?.studioId, modality: gate?.modality },
+          hostedAccount,
+          { requireAuth: true, billing: 'recharge', persistAuthContext: true },
+        );
+      } else if (isDesktopApp()) {
         event.preventDefault();
         void openExternalUrl(pricingHref).catch(() => {});
       }
+      setPollTimedOut(false);
+      setPolling(true);
+      return;
+    }
+    if (useCloudNativeHandoff) {
+      event.currentTarget.href = buildCloudSubscriptionUrl(
+        campaignPlansAttribution(source, activeEntryId, {
+          hookId,
+          studioId: gate?.studioId ?? 'unknown',
+          modality: gate?.modality ?? 'all',
+          ...(activeTpl?.gameId ? { gameId: activeTpl.gameId } : {}),
+          ...(activeTpl?.templateId ? { templateId: activeTpl.templateId } : {}),
+        }),
+        undefined,
+        { requireAuth: true, ...(resolvedRecommendedPlan ? { recommendedPlan: resolvedRecommendedPlan } : {}), ...(gate?.billingCycle ? { billingCycle: gate.billingCycle } : {}) },
+      );
+      reportEntitlementModalClick(pageName, 'open_pricing', hookId, {
+        ...(gate?.studioId ? { studio_id: gate.studioId } : {}),
+        ...(gate?.modality ? { modality: gate.modality } : {}),
+        ...(activeTpl?.gameId ? { game_id: activeTpl.gameId } : {}),
+        ...(activeTpl?.templateId ? { template_id: activeTpl.templateId } : {}),
+        entry_id: activeEntryId,
+        destination: 'amr_plans',
+        ...yearEndFields('ye_11', { account, fallbackPlan: cachedAccountPlan(), campaign }),
+      });
       setPollTimedOut(false);
       setPolling(true);
       return;
@@ -495,7 +542,8 @@ export function MonetizationGateModal() {
       hookId,
       studioId: gate?.studioId,
       modality: gate?.modality,
-      ...(isPlanNotIncluded ? { recommendedPlan: (requiresProPlan ? 'pro' : 'plus') as 'plus' | 'pro' } : {}),
+      ...(resolvedRecommendedPlan ? { recommendedPlan: resolvedRecommendedPlan } : {}),
+      ...(gate?.billingCycle ? { billingCycle: gate.billingCycle } : {}),
       ...(cloudWeb ? { persistAuthContext: true } : {}),
     });
     routeUpgradeClick(event, source, activeEntryId, {
@@ -531,7 +579,7 @@ export function MonetizationGateModal() {
     void checkEntitlementNow(false);
   }
 
-  const showPerks = !isPastDue && !isUltraTopUpOnly && !isMediaTopUp && !isUltraMediaQuota;
+  const showPerks = !chatModel && !isPastDue && !isUltraTopUpOnly && !isMediaTopUp && !isUltraMediaQuota && !(isPaidAccount && !isResolution && !isMax && !isPro && !isGoOrPlus);
   const showCampaignPromo = campaign && !isPastDue && !isUltra && !isMediaTopUp;
 
   const gatePerks = !showPerks
@@ -621,16 +669,16 @@ export function MonetizationGateModal() {
           ? 'image-line'
           : 'stack-line';
 
-  const headerTag = isPastDue
+  const headerTag = requiresGoPlan ? { label: 'Go', tone: 'neutral' as const } : isPastDue
     ? { label: t('Payment due'), tone: 'danger' as const }
     : isMediaQuota
       ? { label: t('Weekly quota'), tone: 'warn' as const }
       : isBalance && !isPlanNotIncluded
         ? { label: t('Credits required'), tone: 'warn' as const }
-        : isResolution || requiresProPlan
+        : isResolution
           ? { label: t('Pro or above'), tone: 'neutral' as const }
           : isPlanNotIncluded
-            ? { label: t('Plus or above'), tone: 'neutral' as const }
+            ? { label: presentation.badge, tone: 'neutral' as const }
             : { label: t('Parallel Builds'), tone: 'neutral' as const };
 
   const kvRows: Array<{ label: string; value: string; tone?: 'warn' | 'danger' }> = [
@@ -638,10 +686,10 @@ export function MonetizationGateModal() {
   ];
   if (isPastDue) {
     kvRows.push({ label: t('Billing status'), value: t('Payment method required'), tone: 'danger' });
-  } else if (requiresProPlan) {
-    kvRows.push({ label: t('Required plan'), value: t('Pro or above') });
   } else if (isPlanNotIncluded) {
-    kvRows.push({ label: t('Required plan'), value: t('Plus or above') });
+    if (presentation.requiredPlanLabel) {
+      kvRows.push({ label: t('Required plan'), value: presentation.requiredPlanLabel });
+    }
   } else if (isResolution) {
     kvRows.push({ label: t('Required plan'), value: t('Pro or above') });
   } else if (!isBalance && gate.activeCount != null && gate.limitCount != null) {
@@ -817,7 +865,7 @@ export function MonetizationGateModal() {
               {t('Subscription & usage')}
             </a> : <a
               className="om-mg-primary"
-              href={pricingHref}
+              href={primaryHref}
               target="_blank"
               rel="noopener noreferrer"
               onClick={handleOpenPricing}

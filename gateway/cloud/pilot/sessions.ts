@@ -31,13 +31,39 @@ import type {
   PilotProjectMountInput,
   SessionConfig,
   SessionMountSnapshot,
-  SessionSkillPackageConfig,
 } from '@powerformer-internal/pilot-sdk';
-import { MCP_HTTP_PATH } from '../../../shared/mcp-http.ts';
 import { runtimeEnv, type RuntimeEnv } from '../../../shared/runtime-env.ts';
 import type { SuperAgentChat, SuperAgentPilotMount, SuperAgentPilotSession } from '../../../shared/super-agent.ts';
+import {
+  CLOUD_PILOT_ENABLED_STUDIOS,
+  configuredPilotSkills,
+  DEFAULT_PILOT_SKILLS_RESOURCE_ID,
+  describePilotDefaultSkills,
+  effectivePilotSkills,
+  isEvalSkillOverrideAllowed,
+  isGameArchiveImportEnabled,
+  parseCreateEvalOptions,
+  pilotMcpUrl,
+  pilotSkillsKey,
+  serializeSessionSkillEntry,
+  type PilotSkills,
+} from './skills.ts';
+
+export {
+  CLOUD_PILOT_ENABLED_STUDIOS,
+  configuredPilotSkills,
+  DEFAULT_PILOT_SKILLS_RESOURCE_ID,
+  describePilotDefaultSkills,
+  effectivePilotSkills,
+  isEvalSkillOverrideAllowed,
+  isGameArchiveImportEnabled,
+  parseCreateEvalOptions,
+  pilotMcpUrl,
+  pilotSkillsKey,
+  type PilotSkills,
+};
 import { conversationDigest } from '../../conversation-digest.ts';
-import { observePilotRequest } from '../../../src/observability/metrics.ts';
+import { observePilotRequest } from '../../../src/observability/gateway-metrics.ts';
 import { projectMountPath, type ProjectAccess } from '../../../shared/agent-projects.ts';
 import type { ChatProjectRecord, ChatProjectStore } from '../../../src/contracts/agent-chat-projects.ts';
 import { chatProjectStoreFor, pilotWriteAccessFor } from '../../chat-project-bindings.ts';
@@ -69,60 +95,6 @@ export type PilotSessionGame = { gameId: string; shelfProjectId?: string };
  * when the conversation has no game to copy attachments into (OPEND-6562). Project IDs never start with `_`.
  */
 export const ATTACHMENTS_MOUNT = '_attachments';
-
-/** OpenDesign's generalized System Prompt + Skills package in Prism, pinned to one version per environment. */
-export type PilotSkills = SessionSkillPackageConfig;
-
-/** The Prism resource of OpenGame's Skills package, unless `APP_PILOT_SKILLS_RESOURCE_ID` names another. */
-export const DEFAULT_PILOT_SKILLS_RESOURCE_ID = '01306d95-1eac-45cd-a2f4-35759cd20c0d';
-
-/** Studios currently exposed to a cloud Pilot Agent turn (`src/mcp/pilot-game-kernel.ts` + `instructions.ts`). */
-export const CLOUD_PILOT_ENABLED_STUDIOS = ['game', 'design', 'motion'] as const;
-
-export const VALID_PILOT_SKILLS_VERSION = /^[A-Za-z0-9._+-]{1,128}$/;
-
-/** True only when the deployment explicitly enables candidate Skills version overrides for strategy evaluations. */
-export function isEvalSkillOverrideAllowed(env: RuntimeEnv = runtimeEnv): boolean {
-  return env.bool('pilotAllowEvalSkillOverride', false);
-}
-
-/** True only when the deployment explicitly enables headless ZIP archive import in cloud mode. */
-export function isGameArchiveImportEnabled(env: RuntimeEnv = runtimeEnv): boolean {
-  return env.bool('gameArchiveImportEnabled', false);
-}
-
-/** The configured Skills package; none without a pinned `APP_PILOT_SKILLS_VERSION`. */
-export function configuredPilotSkills(env: RuntimeEnv = runtimeEnv): PilotSkills | undefined {
-  const version = env.get('pilotSkillsVersion');
-  return version ? { resourceId: env.get('pilotSkillsResourceId') ?? DEFAULT_PILOT_SKILLS_RESOURCE_ID, version } : undefined;
-}
-
-/** Resolves the effective Skills package for a conversation, applying a per-chat candidate version only when allowed. */
-export function effectivePilotSkills(
-  base: PilotSkills | undefined,
-  chat: Pick<SuperAgentChat, 'remote'>,
-  env: RuntimeEnv = runtimeEnv,
-): PilotSkills | undefined {
-  const override = chat.remote?.evalSkillsVersion;
-  if (override && VALID_PILOT_SKILLS_VERSION.test(override) && isEvalSkillOverrideAllowed(env)) {
-    return {
-      resourceId: base?.resourceId ?? env.get('pilotSkillsResourceId') ?? DEFAULT_PILOT_SKILLS_RESOURCE_ID,
-      version: override,
-    };
-  }
-  return base;
-}
-
-/** OpenGame's cloud MCP endpoint at the public origin; none without a valid public origin. */
-export function pilotMcpUrl(env: RuntimeEnv = runtimeEnv): string | undefined {
-  const origin = env.get('publicOrigin');
-  if (!origin) return undefined;
-  try {
-    return `${new URL(origin).origin}${MCP_HTTP_PATH}`;
-  } catch {
-    return undefined;
-  }
-}
 
 export type PilotSession = {
   sessionId: string;
@@ -164,6 +136,7 @@ export type PilotSessionErrorCode =
   | 'model_unavailable'
   | 'model_not_entitled'
   | 'quota_exceeded'
+  | 'rate_limited'
   | 'no_workspace_access'
   | 'pilot_unavailable'
   | 'skills_unavailable'
@@ -230,6 +203,27 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+// Preserve explicit Pilot rejections on session creation, reuse and attachment mounts.
+// The turn handler already distinguishes them from a transport outage.
+function sessionRequestError(error: unknown): PilotSessionError {
+  const code = errorCode(error);
+  // Only the SDK can tell an all-429 retry sequence from a lost write receipt.
+  // Use its hint for guidance only. Keep the original error and recovery state.
+  const sdk = error as { uncertain?: unknown; rejectionCode?: unknown } | null;
+  const throttled = code === 'result_uncertain' && sdk?.uncertain === true && sdk.rejectionCode === 'rate_limited';
+  switch (throttled ? 'rate_limited' : code) {
+    case 'model_not_entitled':
+      return new PilotSessionError('model_not_entitled', "The account's plan does not include the selected cloud model.", { cause: error });
+    case 'insufficient_balance':
+    case 'quota_exceeded':
+      return new PilotSessionError('quota_exceeded', 'The account has used up its cloud model balance or plan quota.', { cause: error });
+    case 'rate_limited':
+      return new PilotSessionError('rate_limited', 'The cloud Agent is receiving too many requests.', { cause: error });
+    default:
+      return new PilotSessionError('pilot_unavailable', 'The cloud Agent is unavailable.', { cause: error });
+  }
+}
+
 /** The game store rejects a missing or malformed game ID with a `GameError`, which carries an HTTP status. */
 function isGameStoreError(error: unknown): error is Error & { status: number } {
   return error instanceof Error && typeof (error as { status?: unknown }).status === 'number';
@@ -265,7 +259,7 @@ function sameMounts(a: readonly SuperAgentPilotMount[] | undefined, b: readonly 
 
 /** Whether the session was created with the current instructions and Skills package. */
 function currentSetup(record: SuperAgentPilotSession, skills: PilotSkills | undefined): boolean {
-  return record.instructionsVersion === PILOT_INSTRUCTIONS_VERSION && record.skillsVersion === skills?.version;
+  return record.instructionsVersion === PILOT_INSTRUCTIONS_VERSION && record.skillsVersion === pilotSkillsKey(skills);
 }
 
 /** Whether Pilot reports `mount` where the contract puts it. */
@@ -379,7 +373,7 @@ function sessionConfig(
     ...(mounts.length
       ? { projects: mounts.map(mount => ({ shelfProjectId: mount.shelfProjectId, name: mount.projectId, access: mount.access })) }
       : {}),
-    ...(skills ? { skills: [{ resourceId: skills.resourceId, version: skills.version }] } : {}),
+    ...(skills ? { skills: [serializeSessionSkillEntry(skills)] } : {}),
     ...(mcpUrl ? { mcp: { url: mcpUrl } } : {}),
   };
 }
@@ -575,6 +569,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
     for (let attempt = 0; ; attempt += 1) {
       deadline.throwIfAborted();
       const requestId = pilotSessionRequestId(chat.id, seq);
+      const skillsVersionKey = pilotSkillsKey(skills);
       const record: SuperAgentPilotSession = {
         seq,
         ...(game ? { gameId: game.gameId } : {}),
@@ -582,7 +577,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         modelProvider: model.provider,
         modelId: model.id,
         instructionsVersion: PILOT_INSTRUCTIONS_VERSION,
-        ...(skills ? { skillsVersion: skills.version } : {}),
+        ...(skillsVersionKey ? { skillsVersion: skillsVersionKey } : {}),
         mounts,
         pendingRequestId: requestId,
       };
@@ -590,6 +585,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
       chat.threadId = undefined;
       chat.remote = { ...chat.remote, session: record };
       await (deps.record ? deps.record(turn) : deps.persist(turn));
+      let receivedSession = false;
       try {
         deadline.throwIfAborted();
         const { sessionId } = await observePilotRequest('create_session', () =>
@@ -597,6 +593,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
             .createSession(sessionConfig(model, instructions, mounts, skills, deps.mcpUrl), requestId)
             .execute(deadline),
         );
+        receivedSession = true;
         await verifyMounts(client, sessionId, mounts, deadline);
         delete record.pendingRequestId;
         chat.threadId = sessionId;
@@ -609,7 +606,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
           model: `${model.provider}/${model.id}`,
           gameId: game?.gameId ?? null,
           mounts: mounts.length,
-          skillsVersion: skills?.version ?? null,
+          skillsVersion: skillsVersionKey ?? null,
         });
         return { sessionId, fresh: true, ...(game ? { game } : {}), projects, ...(outputs ? { outputs: outputs.access } : {}) };
       } catch (error) {
@@ -621,8 +618,11 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
           continue;
         }
         log('Pilot session not created', { chatId: chat.id, seq, reason, code: code ?? null });
-        if (code === 'unknown_model' || code === 'model_not_entitled' || code === 'quota_exceeded'
-          || code === 'project_binding_unverified' || (mounts.length > 0 && code === 'not_found')) {
+        // A refusal during verification or replay cannot rule out an earlier successful create.
+        const newRequest = !resend || attempt > 0;
+        const rejectedCreate = newRequest && !receivedSession && (error as { uncertain?: unknown } | null)?.uncertain !== true
+          && (code === 'unknown_model' || code === 'model_not_entitled' || code === 'quota_exceeded' || code === 'insufficient_balance');
+        if (rejectedCreate || code === 'project_binding_unverified' || (mounts.length > 0 && code === 'not_found')) {
           // A deduplicated create would return the same unusable result after Pilot is upgraded or the plan changes.
           delete record.pendingRequestId;
           await deps.persist(turn);
@@ -630,12 +630,6 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         if (error instanceof PilotSessionError) throw error;
         if (code === 'unknown_model') {
           throw new PilotSessionError('model_unavailable', 'The selected cloud model is unavailable.', { cause: error });
-        }
-        if (code === 'model_not_entitled') {
-          throw new PilotSessionError('model_not_entitled', "The account's plan does not include the selected cloud model.", { cause: error });
-        }
-        if (code === 'quota_exceeded') {
-          throw new PilotSessionError('quota_exceeded', 'The account has used up its cloud model balance or plan quota.', { cause: error });
         }
         // Pilot could not fetch the pinned Skills package and has no cached copy; retrying later can succeed.
         if (code === 'skill_publication_unavailable') {
@@ -647,7 +641,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         if (code === 'invalid_address' || code === 'invalid_options') {
           throw new PilotSessionError('not_configured', 'The cloud Agent is not configured.', { cause: error });
         }
-        throw new PilotSessionError('pilot_unavailable', 'The cloud Agent is unavailable.', { cause: error });
+        throw sessionRequestError(error);
       }
     }
   }
@@ -710,7 +704,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
             await deps.persist(turn);
             throw error;
           }
-          throw new PilotSessionError('pilot_unavailable', 'The cloud Agent is unavailable.', { cause: error });
+          throw sessionRequestError(error);
         }
         if (current.gameId !== game?.gameId || current.shelfProjectId !== game?.shelfProjectId) {
           current.gameId = game?.gameId;
@@ -753,7 +747,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         if (errorCode(error) === 'not_found' && await sessionGone(client, session.sessionId, deadline)) {
           throw new PilotSessionError('session_missing', 'The cloud Agent no longer has this session.', { cause: error });
         }
-        throw new PilotSessionError('pilot_unavailable', 'The cloud Agent is unavailable.', { cause: error });
+        throw sessionRequestError(error);
       }
       if (current && !current.mounts?.some(item => sameMount(item, mount))) {
         current.mounts = [...(current.mounts ?? []).filter(item => item.projectId !== ATTACHMENTS_MOUNT), mount];

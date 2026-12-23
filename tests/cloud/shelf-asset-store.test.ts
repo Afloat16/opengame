@@ -280,3 +280,98 @@ describe('streaming library file writes to Shelf via CAS (OPEND-6767)', () => {
     }
   });
 });
+
+describe('library writes Shelf refuses (OPEND-6960)', () => {
+  /** A database whose workspace already records its library project. */
+  const db = {
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ projectId: 'p-library' }] }) }) }),
+  } as unknown as Database;
+  const storeFailingCommit = (failure: Error) => {
+    const commits: string[] = [];
+    const client = {
+      async headBlob() { return true; },
+      async commit(input: { requestId: string }) {
+        commits.push(input.requestId);
+        throw failure;
+      },
+    } as unknown as ShelfClient;
+    return { store: new ShelfLibraryFileStore({ db, client: () => client }), commits };
+  };
+  const putInput = { workspaceId: 'w-1', assetId: 'a-1', versionId: 'v-1', filename: 'media.mp4', contentType: 'video/mp4' };
+
+  it('reports a Shelf storage limit as LIBRARY_STORAGE_LIMIT, not as Shelf being unavailable', async () => {
+    const isLimit = (error: unknown) => isCloudError(error) && error.code === 'LIBRARY_STORAGE_LIMIT' &&
+      error.status === 413 && error.applied === false;
+    const buffered = storeFailingCommit(new ShelfError('too_large', 'Project quota exceeded', { status: 413 }));
+    await assert.rejects(buffered.store.put({ ...putInput, body: Buffer.from('mp4') }), isLimit);
+    assert.deepEqual(buffered.commits, ['og-library-put:v-1']);
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'om-shelf-limit-'));
+    try {
+      const filePath = path.join(dir, 'export.bin');
+      await writeFile(filePath, 'mp4');
+      const streamed = storeFailingCommit(new ShelfError('too_large', 'Request body too large', { status: 413 }));
+      const sha256 = createHash('sha256').update('mp4').digest('hex');
+      await assert.rejects(streamed.store.putFile({ ...putInput, filePath, sha256, sizeBytes: 3 }), isLimit);
+      assert.deepEqual(streamed.commits, ['og-library-put:v-1']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps reporting other Shelf failures as temporary', async () => {
+    const down = storeFailingCommit(new ShelfError('unavailable', 'Shelf is down', { status: 503 }));
+    await assert.rejects(
+      down.store.put({ ...putInput, body: Buffer.from('mp4') }),
+      (error: unknown) => isCloudError(error) && error.code === 'STORAGE_ERROR' && error.status === 503,
+    );
+  });
+
+  it('rolls over to a new shard project when ShelfError carries project_bytes quota reason (OPEND-7848)', async () => {
+    const state = { projectId: 'p-library', shards: ['p-library'] };
+    const shardDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{
+              projectId: state.projectId,
+              libraryShelfProjectId: state.projectId,
+              shardProjectIds: [...state.shards],
+            }],
+          }),
+        }),
+      }),
+      update: () => ({
+        set: (patch: { libraryShelfProjectId?: string; libraryShelfShardProjectIds?: string[] }) => ({
+          where: () => ({
+            returning: async () => {
+              if (patch.libraryShelfProjectId) state.projectId = patch.libraryShelfProjectId;
+              if (patch.libraryShelfShardProjectIds) state.shards = [...patch.libraryShelfShardProjectIds];
+              return [{ projectId: state.projectId }];
+            },
+          }),
+        }),
+      }),
+    } as unknown as Database;
+    let attempt = 0;
+    const client = {
+      async createProject() { return { projectId: 'p-library-1' }; },
+      async commit(input: { projectId: string }) {
+        attempt += 1;
+        if (input.projectId === 'p-library') {
+          const err = new ShelfError('too_large', 'Project bytes exceeded', { status: 413 }) as ShelfError & {
+            quota?: { actual: number; limit: number; reason?: string };
+          };
+          err.quota = { actual: 1024, limit: 1000, reason: 'project_bytes' };
+          throw err;
+        }
+        return { revision: 'rev-shard-1', files: [{ path: `${putInput.assetId}/${putInput.versionId}/${putInput.filename}`, size: 3 }] };
+      },
+    } as unknown as ShelfClient;
+    const store = new ShelfLibraryFileStore({ db: shardDb, client: () => client });
+    const loc = await store.put({ ...putInput, body: Buffer.from('mp4') });
+    assert.equal(attempt, 2);
+    assert.equal(loc.projectId, 'p-library-1');
+    assert.deepEqual(state.shards, ['p-library', 'p-library-1']);
+  });
+});

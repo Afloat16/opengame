@@ -2,6 +2,7 @@ import { normalizeDesignScenario, type DesignScenarioId } from '../../shared/des
 import { gamePropPalettes } from '../../shared/game-prop-palettes.ts';
 import type { GameRuntimeKitId } from '../../shared/game-runtime-kit.ts';
 import { gameTools } from '../../shared/game-tools.ts';
+import { inferGameCustomizeSubAction } from '../../shared/kernel-arg-normalization.ts';
 import {
   assertProjectWriteMetaFieldScope,
   getKernelTool,
@@ -11,9 +12,17 @@ import {
 } from '../../shared/opendesign-kernel-tools.ts';
 import { normalizeToolInput, validateInput } from '../../shared/phase1-tools.ts';
 import { ToolInputError } from '../../shared/tool-input-error.ts';
+import { normalizeArgument, recoverableTools } from './tool-arguments.ts';
 import { CloudError } from '../contracts/errors.ts';
 
 type Args = Record<string, unknown>;
+
+// Cloud Pilot defaults game-scoped calls to Game when the studio is omitted (OPEND-6489).
+export function isPilotGameTool(name: string, studio: unknown): boolean {
+  if (name === 'opendesign_catalog' || name === 'opendesign_asset_read' || name === 'opendesign_asset_write') return false;
+  if (name === 'opendesign_present') return studio === 'game';
+  return (studio ?? 'game') === 'game';
+}
 
 function buildScopedKernelTool(
   name: string,
@@ -105,6 +114,15 @@ const gameScopedTools = [
 
 const gameToolsByName = new Map(gameScopedTools.map(tool => [tool.name, tool]));
 
+// Like game get, design get accepts no fields from other studios or actions.
+export const pilotDesignReadSchema = buildScopedKernelTool(
+  'opendesign_project_read',
+  'Read the mount of a design project in this conversation.',
+  [],
+  { action: ['get'] },
+  { studios: ['design'], projectIdRequired: true },
+).inputSchema;
+
 /**
  * The 4 multimodal generation/discovery/job tools owned by Pilot's built-in session runtime.
  * Session MCP MUST NEVER expose these tool names so Pilot's built-ins take the raw names with zero `mcp__app__*` collision.
@@ -138,10 +156,10 @@ export const pilotTurnKernelTools: readonly KernelToolDefinition[] = [
   ),
   buildScopedKernelTool(
     'opendesign_project_read',
-    'Read workspace projects without mutating state. Game: action=list lists mounted conversation games, action=get reads a mounted game and file inventory, action=versions returns current Shelf revision info. Motion: action=list|get|versions lists projects, reads metadata/files/exportJobId/workId, or lists saved versions.',
+    'Read workspace projects without mutating state. Game: action=list lists mounted conversation games, action=get reads a mounted game and file inventory, action=versions returns current Shelf revision info. Design: action=get only, with projectId, returns the conversation mount and access. Motion: action=list|get|versions lists projects, reads metadata/files/exportJobId/workId, or lists saved versions.',
     ['sessionId', 'trashed', 'cursor', 'limit', 'exportJobId', 'workId', 'expectedRevision'],
     { action: ['get', 'list', 'versions'] },
-    { studios: ['game', 'motion'], projectIdRequired: false },
+    { studios: ['game', 'design', 'motion'], projectIdRequired: false },
   ),
   buildScopedKernelTool(
     'opendesign_file_read',
@@ -401,7 +419,13 @@ export function pilotGameOperation(name: string, raw: Args) {
   }
   if (typeof projectId !== 'string') throw new ToolInputError('Pass the game as projectId.', 'projectId', 'missing');
   const gameId = projectId;
-  const options = { ...(params as Args), ...fields };
+  const nested = (params ?? {}) as Args;
+  for (const key of Object.keys(fields)) {
+    if (Object.hasOwn(nested, key) && nested[key] !== fields[key]) {
+      throw new ToolInputError(`Conflicting ${key} and params.${key}. Pass only ${key}.`, key, 'invalid_combination');
+    }
+  }
+  const options = { ...nested, ...fields };
   if (Object.hasOwn(options, 'id') || Object.hasOwn(options, 'projectId') || Object.hasOwn(options, 'studio')) {
     throw new ToolInputError('Pass the game identity as studio and projectId at the top level.', 'params', 'invalid_combination');
   }
@@ -428,6 +452,13 @@ export function pilotGameOperation(name: string, raw: Args) {
         }
         delete options.subAction;
         options.action = subAction;
+      } else if (action === 'customize') {
+        const subAction = options.subAction ?? options.action ?? inferGameCustomizeSubAction(options);
+        if (options.action !== undefined && options.action !== subAction) {
+          throw new ToolInputError('Conflicting customize sub-actions.', 'params', 'invalid_combination');
+        }
+        delete options.action;
+        if (subAction !== undefined) options.subAction = subAction;
       }
       break;
     case 'opendesign_publish':
@@ -436,8 +467,26 @@ export function pilotGameOperation(name: string, raw: Args) {
     default:
       throw new Error('No Pilot game operation for ' + name);
   }
+  const usesSubAction = name === 'opendesign_studio_action' && (action === 'tune' || action === 'trailer');
   const bridge = gameOperations.get('openmotion_game_' + operation)!;
-  const args = normalizeToolInput(bridge.inputSchema, { ...options, id: gameId });
-  validateInput(bridge.inputSchema, args);
+  // Bridge fields are flattened from params. Report failures at the caller's original path.
+  const recoverable = recoverableTools.has(name);
+  let args: Args;
+  try {
+    const bridgeInput = { ...options, id: gameId };
+    const normalized = recoverable
+      ? normalizeArgument(bridge.inputSchema, bridgeInput) as Args
+      : bridgeInput;
+    args = normalizeToolInput(bridge.inputSchema, normalized);
+    validateInput(bridge.inputSchema, args, 'arguments', 'arguments', undefined, recoverable ? 'input' : 'schema');
+  } catch (error) {
+    if (!(error instanceof ToolInputError) || !recoverable) throw error;
+    const rawMessage = error.message.replace(/^INVALID_ARGUMENT: /, '');
+    const key = error.invalid_field.split(/[.[]/)[0];
+    if (Object.hasOwn(fields, key)) throw error;
+    const path = key === 'id' ? 'projectId' : key === 'action' && usesSubAction ? 'params.subAction' : 'params.' + key;
+    const message = rawMessage.replace('arguments.' + key, () => 'arguments.' + path);
+    throw new ToolInputError(message, path + error.invalid_field.slice(key.length), error.validation_rule);
+  }
   return { bridge, args, result, gameId };
 }

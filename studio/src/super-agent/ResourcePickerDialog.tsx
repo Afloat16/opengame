@@ -12,7 +12,7 @@ import { Skeleton } from '../components/ui/Skeleton';
 import { useI18n } from '../i18n/I18n';
 import type { Translate } from '../i18n/manifest';
 import { RemixIcon } from '../icons/RemixIcons';
-import { genreLabels } from '../motion/game/gameCatalog';
+import { genreLabels } from '../motion/game/gameCatalogRuntime';
 import { fetchWorkspaceResources, uploadSuperAgentFile } from './superAgentClient';
 import { trackV2ElementClicked } from '../motion/trackingV2';
 import { sanitizeSnakeEnum, sanitizeV2EntityId } from '../../../tracking/v2/contract';
@@ -115,6 +115,19 @@ export function ResourceThumbImage({
       onError={() => setFailed(true)}
     />
   );
+}
+
+export function ResourceThumbnail({ item, iconSize }: { item: SuperAgentResourceAttachment; iconSize: number }) {
+  const fallback = item.swatches?.length ? (
+    <span className="om-sa-resource-swatches">
+      {item.swatches.slice(0, 4).map((swatch, index) => (
+        <span key={index} style={{ background: swatch }} />
+      ))}
+    </span>
+  ) : (
+    <RemixIcon name={resourceIcon(item)} size={iconSize} />
+  );
+  return <ResourceThumbImage src={resourceImagePreviewUrl(item)} fallback={fallback} />;
 }
 
 export function resourceIcon(
@@ -443,16 +456,6 @@ export function ResourcePickerPanel({
           catalog.items.map(item => {
             const isSelected = selectedKeys.has(resourceKey(item));
             const subtitle = resourceDisplaySubtitle(item, t);
-            const thumbUrl = resourceImagePreviewUrl(item);
-            const fallbackThumb = item.swatches?.length ? (
-              <div className="om-sa-resource-swatches">
-                {item.swatches.slice(0, 4).map((swatch, idx) => (
-                  <span key={idx} style={{ background: swatch }} />
-                ))}
-              </div>
-            ) : (
-              <RemixIcon name={resourceIcon(item)} size={15} />
-            );
             return (
               <Button
                 key={resourceKey(item)}
@@ -474,7 +477,7 @@ export function ResourcePickerPanel({
                 }}
               >
                 <div className="om-sa-resource-thumb" aria-hidden="true">
-                  <ResourceThumbImage src={thumbUrl} fallback={fallbackThumb} />
+                  <ResourceThumbnail item={item} iconSize={15} />
                 </div>
                 <div className="om-sa-resource-meta">
                   <strong>{resourceDisplayTitle(item, t)}</strong>

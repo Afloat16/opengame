@@ -18,6 +18,7 @@ import {
   savePersistedStudioDraft,
 } from './authRecovery';
 import {
+  retireUnclaimedStudioIntent,
   armGuestStudioAutoSubmit,
   clearGuestStudioAutoSubmit,
   hasPendingGuestStudioAutoSubmit,
@@ -90,6 +91,8 @@ describe('authRecovery (A01 / A03)', () => {
     expect(onLoginNavigate).toHaveBeenCalledTimes(1);
     const loginNavUrl = new URL(String(onLoginNavigate.mock.calls[0]?.[0] ?? ''), 'https://cloud.example.test');
     expect(loginNavUrl.pathname).toBe('/auth/login');
+    expect(loginNavUrl.searchParams.get('hook_id')).toBe('other_hook');
+    expect(loginNavUrl.searchParams.get('entry_id')).toBeTruthy();
     expect(loginNavUrl.searchParams.get('returnTo')).toBe('/?templates=1&template=tpl-hero');
     expect(loginNavUrl.searchParams.get('device_id')).toBeTruthy();
     expect(window.localStorage.getItem(HOME_DRAFT_STORAGE_KEY)).toBe('My unsaved prompt');
@@ -310,6 +313,17 @@ describe('authRecovery (A01 / A03)', () => {
     } finally {
       window.removeEventListener('motion:auth-recovery', listener);
     }
+  });
+
+  it.each(['model change', 'catalog miss'])('keeps the draft without authorization after a %s', reason => {
+    const key = 'cinema/text-to-video';
+    savePersistedStudioDraft(key, { modality: 'video', prompt: 'original', model: 'video-a', references: [] });
+    armGuestStudioAutoSubmit(key);
+    expect(hasPendingGuestStudioAutoSubmit(key, Date.now(), 'video-a')).toBe(true);
+    if (reason === 'catalog miss') retireUnclaimedStudioIntent();
+    else expect(hasPendingGuestStudioAutoSubmit(key, Date.now(), 'video-b')).toBe(false);
+    expect(hasPendingGuestStudioAutoSubmit(key)).toBe(false);
+    expect(readPersistedStudioDrafts()[key]?.prompt).toBe('original');
   });
 
   it('arms, verifies, expires, and cancels one-shot guest studio auto-submit intents cleanly', () => {
