@@ -1,3 +1,5 @@
+import guideMessages from './template-guide-messages.json' with { type: 'json' };
+
 export type GuideAppearance = {
   theme: 'light' | 'dark';
   background: string;
@@ -7,11 +9,40 @@ export type GuideAppearance = {
   border: string;
 };
 
-export const motionGuidePreviewPath = '/api/motion-guide-preview.html';
+export function motionGuidePreviewUrl(origin: string, file: string): string {
+  const url = new URL('api/motion-guide-preview.html', origin);
+  url.searchParams.set('file', file);
+  return url.href;
+}
+
 export const prismGuideFiles = 'https://r.open-design.ai/files/';
 
-/** Self-contained so the isolated preview can run the same adapter as local Studio. */
-export function prepareMotionGuide(source: string, url: string, appearance: GuideAppearance, locale?: string, forwardEscape = false): string {
+export function guideBridgeScript(forwardEscape: boolean, messages = guideMessages): string {
+  return `(() => {
+    if (${forwardEscape}) {
+      window.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || document.fullscreenElement) return;
+        event.preventDefault();
+        parent.postMessage(${JSON.stringify(messages.escape)}, '*');
+      });
+    }
+    window.addEventListener('message', event => {
+      if (event.source !== parent || event.data?.type !== ${JSON.stringify(messages.appearance)}) return;
+      const value = event.data.appearance;
+      if (!value || !['light', 'dark'].includes(value.theme)) return;
+      const root = document.documentElement;
+      root.dataset.openmotionGuide = value.theme;
+      root.style.setProperty('--om-guide-scheme', value.theme);
+      for (const key of ['background', 'text', 'muted', 'surface', 'border']) {
+        if (typeof value[key] === 'string' && CSS.supports('color', value[key])) root.style.setProperty('--om-guide-' + key, value[key]);
+      }
+    });
+  })();`;
+}
+
+/** The isolated preview serializes this function and supplies the bridge explicitly. */
+export function prepareMotionGuide(source: string, url: string, appearance: GuideAppearance, locale?: string, forwardEscape = false, bridgeScript = guideBridgeScript(forwardEscape)): string {
   // These selectors affect the guide's chrome, never the artwork in its nested demo frames.
   const guideStyles = `
 html[data-openmotion-guide] { color-scheme: var(--om-guide-scheme); }
@@ -43,27 +74,7 @@ html[data-openmotion-guide="dark"] :is(.identity, .palette, .overview, .type-bas
   style.textContent = guideStyles;
   doc.head.append(style);
   const bridge = doc.createElement('script');
-  bridge.textContent = `(() => {
-    if (${forwardEscape}) {
-      window.addEventListener('keydown', event => {
-        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat ||
-            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || document.fullscreenElement) return;
-        event.preventDefault();
-        parent.postMessage('openmotion:guide-escape', '*');
-      });
-    }
-    window.addEventListener('message', event => {
-      if (event.source !== parent || event.data?.type !== 'openmotion:guide-appearance') return;
-      const value = event.data.appearance;
-      if (!value || !['light', 'dark'].includes(value.theme)) return;
-      const root = document.documentElement;
-      root.dataset.openmotionGuide = value.theme;
-      root.style.setProperty('--om-guide-scheme', value.theme);
-      for (const key of ['background', 'text', 'muted', 'surface', 'border']) {
-        if (typeof value[key] === 'string' && CSS.supports('color', value[key])) root.style.setProperty('--om-guide-' + key, value[key]);
-      }
-    });
-  })();`;
+  bridge.textContent = bridgeScript;
   doc.body.append(bridge);
   return '<!doctype html>' + root.outerHTML;
 }

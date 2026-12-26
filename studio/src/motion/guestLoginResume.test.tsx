@@ -11,7 +11,13 @@ import { PILOT_RUNTIME_ID } from '../../../shared/agent-runtimes';
 import { SUPER_AGENT_API } from '../../../shared/super-agent';
 import { resetAccountSummaryCacheForTest } from './AccountSettings';
 import { AUTH_PENDING_DRAFT_KEY, readAuthPendingDraft, saveAuthPendingDraft } from './authRecoveryStore';
+import { apiUrl } from '../../../shared/api-paths';
+import { collectDraftCarry, decodeDraftCarry, draftCarryFragment } from '../../../shared/draft-carry';
+import { safeSessionStorage } from '../utils/safeStorage';
+import { applyDraftCarry } from '../utils/draftCarry';
+import { legacyDraftHandoff } from '../../tests/legacyDraftTestHarness';
 import { MotionApp } from './MotionApp';
+import { setPrivateSwrIdentity } from './swrCache';
 
 vi.mock('./MotionProjectEditor', () => ({ preloadMotionProjectEditor: vi.fn() }));
 vi.mock('./ArtifactViewer', () => ({ ArtifactViewer: ({ artifact }: { artifact: { projectId: string } }) => <div data-viewer-project={artifact.projectId} /> }));
@@ -35,6 +41,7 @@ let assign: ReturnType<typeof vi.spyOn>;
 beforeAll(() => preloadAllWorkspacePages());
 
 beforeEach(() => {
+  setPrivateSwrIdentity(null);
   sessionStorage.clear();
   localStorage.clear();
   resetAccountSummaryCacheForTest();
@@ -182,6 +189,9 @@ function stubGameApi(failFirstChat = false) {
 }
 
 it.each(['signed in', 'guest sign-in', 'cancelled sign-in', 'retry'])('sends a hosted Home brief to Pilot as general Super Agent without forcing game mode after %s', async entry => {
+  // Exercise the standard Home brief outside the year-end models-first layout.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-09T12:00:00+08:00'));
   vi.stubGlobal('__OM_SOURCE_PRODUCT__', 'opengame');
   setCloudFeatureOverridesForTest({ gameStudio: true });
   const guest = entry === 'guest sign-in' || entry === 'cancelled sign-in';
@@ -193,7 +203,7 @@ it.each(['signed in', 'guest sign-in', 'cancelled sign-in', 'retry'])('sends a h
   await mountApp();
   const findHomePromptInput = () =>
     host.querySelector<HTMLTextAreaElement | HTMLInputElement>(
-      'textarea[aria-label="Create anything"], [data-arcade-hero="yearend-purple"] input[type="text"]',
+      'textarea[aria-label="Create anything"]',
     )!;
   const input = findHomePromptInput();
   const prompt = 'Race gliders through a canyon.';
@@ -203,7 +213,7 @@ it.each(['signed in', 'guest sign-in', 'cancelled sign-in', 'retry'])('sends a h
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   const send = () => host.querySelector<HTMLButtonElement>(
-    '.om-home-agent button[aria-label="Send"], [data-arcade-hero="yearend-purple"] form button[type="submit"]',
+    '.om-home-agent button[aria-label="Send"]',
   )!;
   let expectedKey: string | undefined;
   if (guest) {
@@ -257,7 +267,64 @@ it.each(['signed in', 'guest sign-in', 'cancelled sign-in', 'retry'])('sends a h
   expect(readAuthPendingDraft()).toBeNull();
 });
 
+it.each(['email mismatch', 'blocked provider'])('handles a pending favorite on a signed-in return after %s', async reason => {
+  const popup = await import('../utils/hostedPopup');
+  const api = vi.spyOn(popup, 'hostedPopupApi', 'get').mockReturnValue('https://accounts.example.test');
+  const { EmbeddedLoginModal } = await import('./EmbeddedLoginModal');
+  history.replaceState(null, '', '/agent');
+  setCloudAuthHint('guest');
+  vi.stubGlobal('turnstile', {
+    render: (_: unknown, options: { callback(value: string): void }) => { options.callback('fixture'); return 'widget'; },
+    remove: vi.fn(),
+  });
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/providers')) return Response.json({ providers: ['email', 'github'], turnstile: { enabled: true, siteKey: 'test' } });
+    if (url.includes('/email-flow/start')) return Response.json({ kind: 'password' });
+    if (url.includes('/sign-in/email')) return Response.json({});
+    if (url.endsWith('/account/resolve')) return Response.json({ current: { appUserId: 'user-1', sessionId: 'other', email: 'qa@example.com' } });
+    throw new Error('Unexpected request');
+  }));
+  const callback = vi.fn();
+  const modal = document.body.appendChild(document.createElement('div'));
+  const dialog = createRoot(modal);
+  try {
+    await act(async () => dialog.render(<EmbeddedLoginModal open mode="guest" hookId="community_signin" onClose={() => {}}
+      pendingRedirectDraft={{ action: 'game_favorite', gameId: 'fixture-game', favoriteValue: true, gameSource: 'community' }}
+      onAuthSuccess={callback} />));
+    if (reason === 'blocked provider') {
+      await act(async () => modal.querySelector<HTMLButtonElement>('[data-auth-provider=github]')!.click());
+    } else {
+      for (const type of ['email', 'password']) {
+        await act(async () => {
+          const field = modal.querySelector<HTMLInputElement>('input[type=' + type + ']')!;
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, type === 'email' ? 'first@example.test' : 'fixture');
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => modal.querySelector<HTMLButtonElement>('button[type=submit]')!.click());
+      }
+    }
+    await settle(() => assign.mock.calls.length > 0);
+    expect(assign).toHaveBeenCalledOnce();
+    expect(callback).not.toHaveBeenCalled();
+  } finally {
+    act(() => dialog.unmount());
+    modal.remove();
+    api.mockRestore();
+  }
+  const armed = Boolean(readAuthPendingDraft()?.autoResume);
+  setCloudAuthHint('authenticated');
+  const { calls } = stubSignedInApi();
+  await mountApp();
+  await settle();
+  const writes = calls.filter(call => call.method === 'POST' && call.path.endsWith('/games/fixture-game/favorite'));
+  expect([armed, writes.length]).toEqual(reason === 'blocked provider' ? [true, 1] : [false, 0]);
+});
+
 it('restores a legacy Home auto-resume draft without sending or navigating', async () => {
+  // Exercise the standard Home brief outside the year-end models-first layout.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-09T12:00:00+08:00'));
   vi.stubGlobal('__OM_SOURCE_PRODUCT__', 'opengame');
   setCloudFeatureOverridesForTest({ gameStudio: true });
   setCloudAuthHint('authenticated');
@@ -272,7 +339,7 @@ it('restores a legacy Home auto-resume draft without sending or navigating', asy
   await settle();
   expect(location.pathname).toBe('/explore');
   expect(host.querySelector<HTMLTextAreaElement | HTMLInputElement>(
-    '.om-home-agent-input, [data-arcade-hero="yearend-purple"] input[type="text"]',
+    '.om-home-agent-input',
   )?.value).toBe(prompt);
   expect(readAuthPendingDraft()?.autoResume).toBeUndefined();
   expect(writes).toEqual([]);
@@ -299,16 +366,13 @@ it('rotates cross-modality examples on hosted Home and opens the selected exampl
   expect(writes).toEqual([]);
 });
 
-/** Clicks the guest entry, confirms the login prompt and returns the `returnTo` the server would redirect back to. */
+/** Clicks the guest entry, which starts full-page sign-in directly, and returns the `returnTo` the server would redirect back to. */
 async function signInFrom(click: () => HTMLButtonElement | undefined) {
   const entry = click();
   expect(entry).toBeDefined();
   expect(entry!.disabled).toBe(false);
   await act(async () => entry!.click());
-  await settle();
-  const signIn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.includes('Sign in now'));
-  expect(signIn).toBeDefined();
-  await act(async () => signIn!.click());
+  await settle(() => assign.mock.calls.length > 0);
   expect(assign).toHaveBeenCalledTimes(1);
   const loginUrl = new URL(String(assign.mock.calls[0]![0]), location.origin);
   expect(loginUrl.pathname).toBe('/auth/login');
@@ -328,6 +392,77 @@ async function returnFromLogin(returnTo: string) {
   await mountApp();
   return api;
 }
+
+it('ODSM-064 never runs an executable legacy draft on interruption, re-entry or late completion', async () => {
+  const entry = '/explore?template=custom-agents';
+  const draft = saveAuthPendingDraft({
+    action: 'use_template', templateId: TEMPLATE.id, returnTo: entry, autoResume: true,
+  });
+  const carry = collectDraftCarry(window);
+  const encodedDraft = decodeDraftCarry(carry.value)?.drafts[AUTH_PENDING_DRAFT_KEY];
+  expect(JSON.parse(encodedDraft!)).toMatchObject({ ...draft, autoResume: true });
+  const fragment = draftCarryFragment(carry);
+  // The old host and Studio do not share session storage.
+  safeSessionStorage()!.removeItem(AUTH_PENDING_DRAFT_KEY);
+  const handoff = await legacyDraftHandoff('/studio' + entry);
+  const api = stubSignedInApi({ failures: 0 });
+  const signedInFetch = globalThis.fetch;
+  const writes: string[] = [];
+  const visit = async (target: string) => {
+    const signedIn = handoff.signedIn();
+    const reads = new Set<string>();
+    resetAccountSummaryCacheForTest();
+    setCloudAuthHint(signedIn ? 'authenticated' : 'guest');
+    if (!signedIn) stubGuestApi();
+    const respond = signedIn ? signedInFetch : globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      const path = url.pathname.replace(/^\/studio\//, '/');
+      if (method === 'GET') reads.add(path);
+      if (method === 'POST' && /\/(sessions|projects|artifacts|chats|turn|games)\/?$/.test(path)) writes.push(path);
+      return respond(path + url.search, init);
+    });
+    history.replaceState(null, '', target);
+    expect(applyDraftCarry().status).toBe(target.includes('#og_carry=') ? 'disabled' : 'absent');
+    await mountApp();
+    if (signedIn) {
+      await settle(() => reads.has(apiUrl('project/status')), 2_000);
+      expect(reads.has(apiUrl('project/status'))).toBe(true);
+    }
+    act(() => root.unmount());
+    host.remove();
+  };
+  const expectNoCreation = () => {
+    expect(writes).toEqual([]);
+    expect(api.createdProjects()).toEqual([]);
+    expect(readAuthPendingDraft()).toBeNull();
+    expect(location.hash).toBe('');
+  };
+  try {
+    const abandoned = await handoff.issue();
+    expect(handoff.signedIn()).toBe(false);
+    await visit('/studio' + entry);
+    expectNoCreation();
+
+    const retry = await handoff.issue();
+    await visit(await handoff.complete(retry));
+    expectNoCreation();
+
+    // A stale browser fragment must not restore the old host's pending action.
+    await visit(await handoff.complete(abandoned) + fragment);
+    expectNoCreation();
+
+    // Positive control: this same intent, armed locally, must start one task and one project.
+    saveAuthPendingDraft(draft);
+    await visit('/studio' + entry);
+    expect(writes).toEqual([apiUrl('sessions'), apiUrl(`sessions/${draft.idempotencyKey}/artifacts`)]);
+    expect(api.createdProjects()).toEqual([CREATED]);
+  } finally {
+    handoff.cleanup();
+    resetAccountSummaryCacheForTest();
+  }
+}, 15_000);
 
 it('creates exactly one template project after a guest signs in from Open and edit, retrying a transient 503', async () => {
   history.replaceState(null, '', '/explore?template=custom-agents');
@@ -482,11 +617,10 @@ it('treats dismissing the guest sign-in prompt as cancel, so a later sign-in cre
   await act(async () => entry!.click());
   await settle();
   expect(readAuthPendingDraft()).toMatchObject({ action: 'use_template', autoResume: true });
-  const close = document.querySelector<HTMLButtonElement>('.om-epm-close');
+  const close = document.querySelector<HTMLButtonElement>('.motion-loading button');
   expect(close).not.toBeNull();
   await act(async () => close!.click());
   await settle();
-  expect(assign).not.toHaveBeenCalled();
   expect(readAuthPendingDraft()).toBeNull();
 
   // Later the user signs in from the top bar and lands on the same page.

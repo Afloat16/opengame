@@ -1,5 +1,6 @@
 import { readBuiltInKitPreview } from './gateway/game-prop-catalog.ts';
-import { GameError, gameHttp, attachGameRooms, gameProjectsFor } from './game-projects.ts';
+import { pickAccountAttribution } from './gateway/account-attribution.ts';
+import { GameError, markSafeClientHttpError, gameHttp, attachGameRooms, gameProjectsFor } from './game-projects.ts';
 import { startLocalGamePreview } from './gateway/local-game-preview.ts';
 import type { ExportFailure } from './tracking/tool-fields.ts';
 import { normalizeMcpCallerSurface, toolFailureFields } from './tracking/tool-fields.ts';
@@ -67,7 +68,7 @@ import type { ExportJob } from './workspace.ts';
 import { cliPath, ensureRuntime, execute, HYPERFRAMES_VERSION, inspectProject, pluginRoot, runHyperframes, startStudio, stopCommands } from './hyperframes.ts';
 import type { Studio } from './hyperframes.ts';
 import { VERSION } from './preview.ts';
-import { templates } from './template-library.ts';
+import { lookupTemplate, templates } from './template-library.ts';
 import { templateRecipe } from './template-catalog.ts';
 import { templateCatalogFor } from './prism-templates.ts';
 import { upgradeTemplateGuidePage, compactNativeGuideStage, authoredTemplateGuide } from './shared/template-guide.ts';
@@ -380,11 +381,11 @@ function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data));
 }
 async function input(req: IncomingMessage, maxBytes = 9 * 1024 * 1024) {
-  if (!req.headers['content-type']?.startsWith('application/json')) throw new Error('需要 application/json');
+  if (!req.headers['content-type']?.startsWith('application/json')) throw markSafeClientHttpError(new Error('需要 application/json'), 415);
   let size = 0; const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > maxBytes) throw new Error('提交内容超过大小限制');
+    if (size > maxBytes) throw markSafeClientHttpError(new Error('提交内容超过大小限制'), 413);
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString());
@@ -395,9 +396,7 @@ async function readRawBuffer(req: IncomingMessage, maxBytes = 50 * 1024 * 1024):
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
-    if (size > maxBytes) {
-      throw Object.assign(new Error('提交内容超过大小限制'), { status: 413 });
-    }
+    if (size > maxBytes) throw markSafeClientHttpError(new Error('提交内容超过大小限制'), 413);
     chunks.push(buf);
   }
   return Buffer.concat(chunks);
@@ -407,7 +406,7 @@ async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promis
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > maxBytes) throw new Error('提交内容超过大小限制');
+    if (size > maxBytes) throw markSafeClientHttpError(new Error('提交内容超过大小限制'), 413);
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -485,18 +484,8 @@ async function invokePhase1WithTracking(
 
 // Legacy callers can send an empty POST. The gateway validates optional attribution fields.
 async function accountAttribution(req: IncomingMessage) {
-  if (!req.headers['content-type']?.startsWith('application/json')) return {};
-  const body = await input(req, 4096).catch(() => ({}));
-  return {
-    hookId: body?.hookId,
-    entryId: body?.entryId,
-    studioId: body?.studioId,
-    modality: body?.modality,
-    entryFrom: body?.entryFrom,
-    gameId: body?.gameId,
-    templateId: body?.templateId,
-    trackingContext: body?.trackingContext,
-  };
+  const body = req.headers['content-type']?.startsWith('application/json') ? await input(req, 4096).catch(() => ({})) : {};
+  return pickAccountAttribution(body);
 }
 
 function revision(value: unknown): asserts value is string {
@@ -940,14 +929,16 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       }
       return json(res, 404, { error: 'MCP management endpoint not found' });
     }
+    const automationHostFor = (paidRunApproved: boolean) => createAutomationHost({
+      store: store.workspaceStore ?? store,
+      origin: () => originUrl,
+      phase1: () => ensurePhase1(store, context, originUrl),
+      runtimeRoot: context.runtimeRoot,
+      paidRunApproved,
+    });
     if (motionRequest && url.pathname.startsWith('/api/content-batches')) {
       const batches = contentBatchesFor(store);
-      const automationHost = createAutomationHost({
-        store: store.workspaceStore ?? store,
-        origin: () => originUrl,
-        phase1: () => ensurePhase1(store, context, originUrl),
-        runtimeRoot: context.runtimeRoot,
-      });
+      const automationHost = automationHostFor(true);
       if (url.pathname === '/api/content-batches' && req.method === 'GET') {
         return json(res, 200, await batches.list(url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined));
       }
@@ -993,12 +984,6 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
     }
     if (motionRequest && url.pathname.startsWith('/api/triggers')) {
       const triggers = triggersFor(store);
-      const automationHost = createAutomationHost({
-        store: store.workspaceStore ?? store,
-        origin: () => originUrl,
-        phase1: () => ensurePhase1(store, context, originUrl),
-        runtimeRoot: context.runtimeRoot,
-      });
       if (url.pathname === '/api/triggers' && req.method === 'GET') {
         if (req.headers['sec-fetch-site'] === 'same-origin' && isDirectLoopback(req) && !mcpHttpFor(store).isAuthRequired()) {
           const token = manualTokens.get(context) ?? crypto.randomUUID();
@@ -1048,7 +1033,11 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
             try { payload = JSON.parse(rawBody); } catch { return json(res, 400, { error: 'Invalid JSON trigger payload' }); }
           }
           const wait = url.searchParams.get('wait') === '1' || payload?.wait === true;
-          return json(res, 200, await triggers.fire(triggerId, payload, automationHost, action === 'fire' ? 'webhook' : 'manual', { wait }));
+          const source = action === 'fire' ? 'webhook' : 'manual';
+          // A webhook authenticates an unattended trigger, not an interactive
+          // paid-media approval. Only a manual launch grants this execution.
+          const automationHost = automationHostFor(source === 'manual');
+          return json(res, 200, await triggers.fire(triggerId, payload, automationHost, source, { wait }));
         }
       }
       return json(res, 404, { error: 'Trigger endpoint not found' });
@@ -1167,10 +1156,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       const superAgentRuntime = () => superAgentRuntimeFor(store, context, originUrl, pilotAccess);
       if (url.pathname === '/api/super-agent/capabilities' && req.method === 'GET') {
         const {
-          CLOUD_PILOT_ENABLED_STUDIOS,
-          configuredPilotSkills,
-          isEvalSkillOverrideAllowed,
-          isGameArchiveImportEnabled,
+          CLOUD_PILOT_ENABLED_STUDIOS, describePilotDefaultSkills, isEvalSkillOverrideAllowed, isGameArchiveImportEnabled,
         } = await import('./gateway/cloud/pilot/sessions.ts');
         const mode = deploymentMode();
         return json(res, 200, {
@@ -1181,7 +1167,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
             gameArchiveExport: true,
             candidateSkillsOverride: isEvalSkillOverrideAllowed(),
           },
-          defaultSkillsVersion: configuredPilotSkills()?.version ?? null,
+          ...describePilotDefaultSkills(),
         });
       }
       if (url.pathname === '/api/super-agent/resources' && req.method === 'GET') {
@@ -1965,37 +1951,20 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
       }
       if (url.pathname === '/api/settings/account' && req.method === 'GET') return json(res, 200, await gateway.account.summary(url.searchParams.get('refresh') === 'true'));
       if (url.pathname === '/api/settings/account/login' && req.method === 'POST') {
-        const attribution = await accountAttribution(req);
+        const { loginAttribution, trackingContext } = await accountAttribution(req);
         const rawHeader = req.headers['x-tracking-context'];
         const trackingToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)
           ?? url.searchParams.get('tracking_context')
           ?? url.searchParams.get('context')
-          ?? attribution.trackingContext;
+          ?? (typeof trackingContext === 'string' ? trackingContext : undefined);
         const hostContext = context.tracking?.enabled() ? resolveTrackingHost(context, trackingToken) : undefined;
-        return json(res, 200, await gateway.account.login({
-          hookId: attribution.hookId,
-          entryId: attribution.entryId,
-          studioId: attribution.studioId,
-          modality: attribution.modality,
-          entryFrom: attribution.entryFrom,
-          gameId: attribution.gameId,
-          templateId: attribution.templateId,
-          ...(hostContext ? { hostContext } : {}),
-        }));
+        return json(res, 200, await gateway.account.login({ ...loginAttribution, ...(hostContext ? { hostContext } : {}) }));
       }
       if (url.pathname === '/api/settings/account/cancel' && req.method === 'POST') return json(res, 200, await gateway.account.cancel());
       if (url.pathname === '/api/settings/account/logout' && req.method === 'POST') return json(res, 200, await gateway.account.logout());
       if (url.pathname === '/api/settings/account/subscription' && req.method === 'POST') {
-        const attribution = await accountAttribution(req);
-        return json(res, 200, await gateway.account.openSubscription(undefined, {
-          hookId: attribution.hookId,
-          entryId: attribution.entryId,
-          studioId: attribution.studioId,
-          modality: attribution.modality,
-          entryFrom: attribution.entryFrom,
-          gameId: attribution.gameId,
-          templateId: attribution.templateId,
-        }));
+        const { subscriptionAttribution } = await accountAttribution(req);
+        return json(res, 200, await gateway.account.openSubscription(undefined, subscriptionAttribution));
       }
       return json(res, 404, { error: 'Settings endpoint not found' });
     }
@@ -2121,7 +2090,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         return json(res, 202, { job: await gateway.submit(await input(req), undefined, { entrySurface: 'studio' }) });
       }
       if (url.pathname === '/api/generations' && req.method === 'GET') {
-        const jobs = (await gateway.listJobs(url.searchParams.get('projectId') ?? undefined)).slice(0, 50);
+        const jobs = (await gateway.listJobs(url.searchParams.get('projectId') ?? undefined)).slice(0, 100);
         res.setHeader('X-Gateway-Catalog-Version', String(gateway.catalogVersion));
         return json(res, 200, { jobs });
       }
@@ -2248,7 +2217,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
     }
     const poster = url.pathname.match(/^\/api\/templates\/([a-z-]+)\/poster$/);
     if (poster && req.method === 'GET') {
-      if (!templates.some(item => item.id === poster[1])) return json(res, 404, { error: '模板不存在' });
+      if (!lookupTemplate(poster[1])) return json(res, 404, { error: '模板不存在' });
       const image = await readFile(path.join(pluginRoot, 'template-library', poster[1], 'poster.jpg'));
       res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': image.length }); res.end(image); return;
     }

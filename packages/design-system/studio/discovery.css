@@ -1,3 +1,29 @@
+/* The creation home and media studios share the top lighting, independent of the studio floor. */
+@media (forced-colors: none) {
+  .om-assets-page:is([data-image-dock="true"], [data-create-video-layout]),
+  .om-app-stage-body:has(.om-sa-home),
+  .om-sa-stream:has(.om-sa-home, [data-motion-layout="tabs"]) {
+    --guide-reflection: color-mix(in srgb, var(--motion-creation-home-video-glow) 78%, var(--motion-creative-video));
+    --guide-corner-strength: 50%;
+    --studio-corner-light:
+      radial-gradient(ellipse 10% 24% at 101% 0%,
+        color-mix(in srgb, var(--motion-creation-home-video-glow) var(--guide-corner-strength), transparent) 8%,
+        color-mix(in srgb, var(--guide-reflection) 26%, transparent) 44%, transparent 91%),
+      radial-gradient(ellipse 12% 50% at 102% 8%,
+        color-mix(in srgb, var(--guide-reflection) 21%, transparent) 6%,
+        color-mix(in srgb, var(--guide-reflection) 11%, transparent) 52%, transparent 96%);
+    --studio-overhead-light:
+      linear-gradient(108deg, transparent 14%,
+        color-mix(in srgb, var(--motion-creative-video) 15%, transparent) 26%,
+        color-mix(in srgb, var(--motion-creation-home-video-glow) 28%, transparent) 32%, transparent 43%);
+  }
+
+  [data-theme="paper"] .om-assets-page:is([data-image-dock="true"], [data-create-video-layout]),
+  [data-theme="paper"] .om-sa-stream:has(.om-sa-home) {
+    --guide-corner-strength: 24%;
+  }
+}
+
 /* Shared catalogue filtering: template and brand discovery consume one recipe. */
 [data-motion-studio] .om-gallery-filter { --filter-gutter: var(--motion-space-16); width: 640px; max-width: calc(100vw - var(--motion-space-24)); max-height: var(--available-height); padding: 0; overflow: hidden; background: var(--motion-floating-surface); color: var(--motion-text); border: 1px solid var(--motion-border); border-radius: var(--motion-radius-xl); }
 [data-motion-studio] .om-gallery-filter-trigger { position: relative; }
@@ -61,16 +87,12 @@
 .om-horizontal-rail { position: relative; min-width: 0; }
 .om-rail-viewport { min-width: 0; scrollbar-width: none; overscroll-behavior-inline: contain; }
 .om-rail-viewport::-webkit-scrollbar { display: none; }
-[data-motion-studio] .om-rail-arrow.om-icon-button {
+.om-rail-arrow {
   position: absolute; z-index: 1; top: var(--om-rail-arrow-center, 50%); transform: translateY(-50%);
-  width: var(--om-rail-arrow-size, var(--motion-control)); height: var(--om-rail-arrow-size, var(--motion-control));
-  justify-content: center; padding: 0;
+  width: var(--om-rail-arrow-size, var(--od-control)); height: var(--om-rail-arrow-size, var(--od-control));
 }
-[data-motion-studio] .om-rail-arrow.om-button {
-  border-radius: var(--motion-radius-full); box-shadow: var(--motion-shadow-sm);
-}
-.om-rail-arrow[data-edge="left"] { left: var(--motion-space-4); }
-.om-rail-arrow[data-edge="right"] { right: var(--motion-space-4); }
+.om-rail-arrow[data-edge="left"] { left: var(--od-space-4); }
+.om-rail-arrow[data-edge="right"] { right: var(--od-space-4); }
 .om-gallery-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--motion-space-12); padding: 8px 32px 20px; }
 .om-gallery-categories { display: flex; align-items: center; gap: 7px; flex: 1 1 620px; min-width: 0; overflow: auto; scrollbar-width: none; }
 .om-gallery-categories::-webkit-scrollbar { display: none; }
@@ -87,15 +109,15 @@
   --om-fade-end-inset: 0px;
   mask-image: linear-gradient(to right, transparent var(--om-fade-start-inset), black calc(var(--om-fade-start-inset) + var(--om-fade-start)), black calc(100% - var(--om-fade-end-inset) - var(--om-fade-end)), transparent calc(100% - var(--om-fade-end-inset)));
 }
-.om-overflow-fade[data-fade-start="true"] { --om-fade-start: var(--motion-space-24); }
-.om-overflow-fade[data-fade-end="true"] { --om-fade-end: var(--motion-space-24); }
+.om-overflow-fade[data-fade-start="true"] { --om-fade-start: var(--od-space-24); }
+.om-overflow-fade[data-fade-end="true"] { --om-fade-end: var(--od-space-24); }
 [data-plain-arrows] > .om-overflow-fade[data-fade-start="true"] {
-  --om-fade-start: var(--motion-space-12);
-  --om-fade-start-inset: calc(var(--motion-control) + var(--motion-space-4));
+  --om-fade-start: var(--od-space-12);
+  --om-fade-start-inset: calc(var(--od-control) + var(--od-space-4));
 }
 [data-plain-arrows] > .om-overflow-fade[data-fade-end="true"] {
-  --om-fade-end: var(--motion-space-12);
-  --om-fade-end-inset: calc(var(--motion-control) + var(--motion-space-4));
+  --om-fade-end: var(--od-space-12);
+  --om-fade-end-inset: calc(var(--od-control) + var(--od-space-4));
 }
 /* Retained by the disclosure primitive until exit completes; no layout scaling. */
 .om-detail-reveal { opacity: 1; transform: translateX(0); }

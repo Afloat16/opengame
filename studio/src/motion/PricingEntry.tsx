@@ -1,17 +1,18 @@
 import { useCloudWebMode } from './entitlementModalBus';
 import { isDesktopApp } from '../utils/platformHost';
-import { useState, type MouseEvent } from 'react';
+import { useEffect, useState, type MouseEvent } from 'react';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import { campaignPricingHref, newCampaignEntryId, pricingLinkTargetProps, productCampaignSource, useBlackFridayActive } from './campaignAttribution';
 import { readActiveTemplateAttribution, templateTrackingIds, useCheckoutReturnRefresh } from './entitlementAttribution';
 import type { CreativePage } from './exploreTracking';
 import { trackMotion } from './tracking';
-import { trackV2ElementClicked } from './trackingV2';
+import { onTrackingV2Activated, trackV2ElementClicked } from './trackingV2';
 import { mapCreativePageToV2Page } from '../router/routeRegistry';
 import { useV2RouteContext } from '../router/V2RouteContext';
 import { routeUpgradeClick, type UpgradeDestination } from './upgradeRouting';
-import { useAccountSummary } from './AccountSettings';
+import { useAccountSummary, type CloudAccountSummary } from './AccountSettings';
+import { resolveWorkspaceBillingNotice } from './monetization/monetizationGateBus';
 import { isMaxPlanTier, isUltraPlanTier } from './yearEndFlagships';
 import { reportYearEndView, reportYearEndViewV2, useYearEndExposure, yearEndExposureKey, yearEndFields } from './yearEndTracking';
 import styles from './PricingEntry.module.css';
@@ -33,6 +34,7 @@ export function PricingEntry({
   const campaign = useBlackFridayActive();
   const { account } = useAccountSummary();
   const cloudWeb = useCloudWebMode();
+  const isTeamNonOwner = resolveWorkspaceBillingNotice(account as CloudAccountSummary | null).isTeamNonOwner;
   const handoff = cloudWeb && !isDesktopApp() && account?.authMode !== 'dev';
   const signedIn = account?.state === 'signed-in';
   const binding = signedIn ? { requireAuth: true, expectedAppUserId: account.appUserId, expectedExternalWorkspaceId: account.activeWorkspace?.externalWorkspaceId } : undefined;
@@ -52,12 +54,26 @@ export function PricingEntry({
   const yearEnd = yearEndFields('ye_02', { account, campaign: showCampaignOffer, ...(showCampaignOffer && isMax ? { targetTier: 'ultra' as const } : {}) });
   // Waits for the account read, so one mount reports one exposure with the viewer's plan (v1 and v2, one entry_id).
   // Keyed by entry: the entry a click rotates in is shown, so it is an exposure of its own.
-  const afterExposure = useYearEndExposure(!routeCtx.suppressed && account !== null, yearEndExposureKey(yearEnd, entryId), () => {
+  const afterExposure = useYearEndExposure(!isTeamNonOwner && !routeCtx.suppressed && account !== null, yearEndExposureKey(yearEnd, entryId), () => {
     reportYearEndView(trackingPage, 'header', 'pricing_entry', { ...yearEnd, hook_id: 'header_pricing', entry_id: entryId });
-    reportYearEndViewV2(layout === 'sidebar' ? 'sidebar_card' : 'pricing_entry', routeCtx.page, entryId, {}, templateTrackingIds());
   });
+  // Retry only the V2 impression if the tracking config arrives after the account.
+  const accountReady = account !== null;
+  useEffect(() => {
+    if (isTeamNonOwner || routeCtx.suppressed || !accountReady) return;
+    const report = () => reportYearEndViewV2(
+      layout === 'sidebar' ? 'sidebar_card' : 'pricing_entry', routeCtx.page, entryId, {}, templateTrackingIds(),
+    );
+    if (report() === 'disabled') return onTrackingV2Activated(report);
+  }, [isTeamNonOwner, accountReady, routeCtx.suppressed, routeCtx.page, routeCtx.scene, layout, entryId]);
+
+  if (isTeamNonOwner) return null;
 
   function open(event: MouseEvent<HTMLAnchorElement>) {
+    if (isTeamNonOwner) {
+      event.preventDefault();
+      return;
+    }
     const clickedEntryId = entryId;
     (onCheckout ?? markCheckoutReturn)(clickedEntryId);
     const interactionMethod = event.detail === 0 ? 'keyboard' as const : 'pointer' as const;
@@ -108,8 +124,8 @@ export function PricingEntry({
       </span>
       <span className={styles.label}>{label}</span>
       {showCampaignOffer ? (
-        <span className={styles.badge} aria-hidden="true" lang="en">
-          <span className={styles.badgeText}>-60%</span>
+        <span className={styles.badge} aria-hidden="true">
+          <span className={styles.badgeText}>{t('60% off')}</span>
         </span>
       ) : null}
     </a>

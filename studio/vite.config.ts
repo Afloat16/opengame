@@ -1,13 +1,19 @@
-import { defineConfig } from 'vite';
+import { createHash } from 'node:crypto';
+import { guideBridgeScript } from '../shared/template-motion-guide-document.ts';
+import { presenterScript } from './src/design/presenterScript';
+import { videoEscapeScript } from './src/motion/xVideoEmbed';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { build as esbuild } from 'esbuild';
 import { fileURLToPath } from 'node:url';
-import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { resolveDesignSystemFile } from '../packages/design-system/index.js';
 import { isDisplayableCommunityItem, type CommunityFeedItem } from '../shared/game-community-feed.ts';
+import { isListedGameTemplate } from '../shared/game-contract.ts';
+import { resolveDevServerPrismVisualConfig } from '../shared/prism-visual-manifest.ts';
 import { resolveNodeProductId } from '../shared/product-identity.ts';
 import {
   createSentryVitePlugins,
@@ -15,9 +21,11 @@ import {
 } from '../packages/observability/vite.ts';
 import { openmotionI18nPlugin } from './vite-i18n-plugin';
 import { studioPreviewAssets } from '../scripts/studio-preview-assets';
+import { renderStudioBuiltUrl } from './src/utils/builtAssetUrl';
 
 const local = (file: string) => fileURLToPath(new URL(file, import.meta.url));
-const previewAssets = [...studioPreviewAssets(local('..'))];
+const studioPreviews = studioPreviewAssets(local('..'));
+const previewAssets = [...studioPreviews];
 const skillPreviewUrls = Object.fromEntries(
   previewAssets.filter(([name]) => !name.startsWith('hub-')).map(([name, { lock }]) => [name, lock.url]),
 );
@@ -29,9 +37,31 @@ const bundledCommunityItemIds = (
 )
   .filter(isDisplayableCommunityItem)
   .map(item => item.id);
+const bundledGameIds = readdirSync(local('../templates/games'), { withFileTypes: true })
+  .filter(entry => entry.isDirectory() && isListedGameTemplate(entry.name) && existsSync(local(`../templates/games/${entry.name}/game.json`)))
+  .map(entry => entry.name)
+  .sort();
+const hostedGamePreviewUrls = Object.fromEntries(
+  (
+    JSON.parse(readFileSync(local('../repository-media.json'), 'utf8')) as {
+      files: Array<{ path: string; url: string }>;
+    }
+  ).files
+    .filter(file => file.path.startsWith('library/game-previews/'))
+    .map(file => [file.path.slice('library/game-previews/'.length).replace(/\.mp4$/i, ''), file.url]),
+);
 
 function openmotionBootLoadingPlugin() {
   let bootCss = '';
+  let scriptHashes = '';
+  // Only fixed, named sources are trusted. Never derive permission from arbitrary HTML scripts.
+  const shellScript = (name: 'theme' | 'desktop') => {
+    const source = readFileSync(local('./index.html'), 'utf8');
+    const marker = `<script data-studio-boot="${name}">`;
+    const parts = source.split(marker);
+    if (parts.length !== 2 || !parts[1].includes('</script>')) throw new Error(`Missing or duplicate Studio boot script: ${name}`);
+    return parts[1].split('</script>')[0];
+  };
   return [{
     name: 'openmotion-boot-loading',
     apply: 'build' as const,
@@ -39,7 +69,7 @@ function openmotionBootLoadingPlugin() {
       order: 'pre' as const,
       async handler(html: string) {
         const tag = '<script type="module" src="/src/bootLoading.ts"></script>';
-        if (!html.includes(tag)) return html;
+        if (!html.includes(tag)) throw new Error('Missing Studio loading script');
         const result = await esbuild({
           entryPoints: [local('./src/bootLoading.ts')],
           bundle: true,
@@ -48,7 +78,11 @@ function openmotionBootLoadingPlugin() {
           write: false,
           loader: { '.svg': 'dataurl' },
         });
-        const code = result.outputFiles[0]?.text ?? '';
+        const code = result.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
+        scriptHashes = [
+          shellScript('theme'), shellScript('desktop'), code,
+          presenterScript, videoEscapeScript, guideBridgeScript(false), guideBridgeScript(true),
+        ].map(script => createHash('sha256').update(script.replace(/\r\n?/g, '\n')).digest('base64')).join('\n');
         const [tokensCss, loadingCss] = await Promise.all([
           readFile(local('../packages/design-system/tokens.css'), 'utf8'),
           readFile(local('../packages/design-system/loading.css'), 'utf8'),
@@ -69,11 +103,14 @@ function openmotionBootLoadingPlugin() {
         return html
           .replace('<link rel="stylesheet" href="/design-system/tokens.css" />', '<!-- openmotion:boot-css -->')
           .replace('<link rel="stylesheet" href="/design-system/loading.css" />', '')
-          .replace(tag, () => `<script>${code.replace(/<\/script>/gi, '<\\/script>')}</script>`);
+          .replace(tag, () => `<script>${code}</script>`);
       },
     },
   }, {
     name: 'openmotion-inline-boot-css',
+    generateBundle(this: { emitFile: (file: { type: 'asset'; fileName: string; source: string }) => void }) {
+      this.emitFile({ type: 'asset', fileName: 'script-hashes.txt', source: scriptHashes });
+    },
     apply: 'build' as const,
     transformIndexHtml: {
       order: 'post' as const,
@@ -89,11 +126,13 @@ function openmotionPreloadMainPlugin() {
     type: string;
     fileName: string;
     name?: string;
+    code?: string;
     facadeModuleId?: string | null;
     isEntry?: boolean;
     imports?: string[];
     viteMetadata?: { importedCss?: Set<string> };
   };
+  const MIN_DEP_PRELOAD_BYTES = 32 * 1024;
   return {
     name: 'openmotion-preload-main',
     apply: 'build' as const,
@@ -132,13 +171,28 @@ function openmotionPreloadMainPlugin() {
       ) => {
         const modules = new Set<string>();
         const styles = new Set<string>();
-        for (const [chunkName, suffix] of chunkSpecs) {
-          const chunk = findChunk(chunkName, suffix);
-          if (!chunk) continue;
+        const addChunkAndDirectImports = (chunk: BundleEntry | undefined) => {
+          if (!chunk || chunk.type !== 'chunk' || chunk.isEntry) return;
           if (!mainPreloadedJs.has(chunk.fileName)) modules.add(`/${chunk.fileName}`);
           for (const cssFile of chunk.viteMetadata?.importedCss ?? []) {
             if (!mainPreloadedCss.has(cssFile)) styles.add(`/${cssFile}`);
           }
+          for (const importedFile of chunk.imports ?? []) {
+            const dep = bundle[importedFile];
+            if (!dep || dep.type !== 'chunk' || dep.isEntry) continue;
+            // Only preload substantial direct JS dependencies (>=32KB); this avoids
+            // preloading tiny/empty CSS-only stub chunks Vite removes during build
+            // and keeps HTTP/2 priority clean for LCP images and core chunks.
+            if (!mainPreloadedJs.has(dep.fileName) && (dep.code?.length ?? 0) >= MIN_DEP_PRELOAD_BYTES) {
+              modules.add(`/${dep.fileName}`);
+            }
+            for (const cssFile of dep.viteMetadata?.importedCss ?? []) {
+              if (!mainPreloadedCss.has(cssFile)) styles.add(`/${cssFile}`);
+            }
+          }
+        };
+        for (const [chunkName, suffix] of chunkSpecs) {
+          addChunkAndDirectImports(findChunk(chunkName, suffix));
         }
         const images = imageAssets.filter((file): file is string => Boolean(file)).map(file => `/${file}`);
         return {
@@ -148,7 +202,23 @@ function openmotionPreloadMainPlugin() {
         };
       };
 
+      // Map built locale namespace chunks (`locale-<locale>-<ns>`) via Rollup chunk name
+      // so the cloud server can emit `<link rel="modulepreload">` matching Accept-Language
+      // and eliminate the serial locale download round-trip before React mounts.
+      const locales: Record<string, Record<string, string>> = {};
+      const localeChunkNamePattern = /^locale-(zh-CN|pt-BR|[a-z]{2})-([a-z-]+)$/;
+      for (const entry of entries) {
+        if (entry.type !== 'chunk' || !entry.name) continue;
+        const match = localeChunkNamePattern.exec(entry.name);
+        if (!match) continue;
+        const [, localeCode, namespace] = match;
+        locales[localeCode] ??= {};
+        locales[localeCode][namespace] = `/${entry.fileName}`;
+      }
+
+      const agentChunk: [string, string] = ['SuperAgentWorkspace', '/studio/src/super-agent/SuperAgentWorkspace.tsx'];
       const manifest = {
+        agent: buildRouteSpec([agentChunk], [findAsset('game-reference', '.webp')]),
         explore: buildRouteSpec(
           [
             ['ExploreStudios', '/studio/src/motion/ExploreStudios.tsx'],
@@ -166,11 +236,12 @@ function openmotionPreloadMainPlugin() {
         ),
         game: buildRouteSpec(
           [
-            ['SuperAgentWorkspace', '/studio/src/super-agent/SuperAgentWorkspace.tsx'],
+            agentChunk,
             ['HomeTopNav', '/studio/src/motion/HomeTopNav.tsx'],
           ],
           [],
         ),
+        ...(Object.keys(locales).length > 0 ? { locales } : {}),
       };
 
       this.emitFile({
@@ -213,7 +284,7 @@ function openmotionPreloadMainPlugin() {
         for (const css of [...cssPreloads].sort()) {
           const href = `/${css}`;
           if (!html.includes(`href="${href}"`)) {
-            tags.push(`    <link rel="preload" as="style" href="${href}" />`);
+            tags.push(`    <link rel="preload" as="style" crossorigin href="${href}" />`);
           }
         }
         if (tags.length === 0) return html;
@@ -263,11 +334,39 @@ function openmotionTrimBundledGameI18nPlugin() {
 export default defineConfig({
   base: '/',
   root: local('./'),
+  experimental: { renderBuiltUrl: renderStudioBuiltUrl },
   plugins: [openmotionBootLoadingPlugin(), openmotionPreloadMainPlugin(), openmotionLexicalScanFormattingPlugin(), openmotionTrimBundledGameI18nPlugin(), react(), tailwindcss(), openmotionI18nPlugin(), {
     name: 'openmotion-design-system',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+        if (pathname === '/prism-visual.json' && (req.method === 'GET' || req.method === 'HEAD')) {
+          const viteEnv = loadEnv(server.config.mode, server.config.envDir || server.config.root, 'VITE_');
+          const manifest = resolveDevServerPrismVisualConfig(viteEnv);
+          if (!manifest) {
+            res.writeHead(404, {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Robots-Tag': 'noindex, nofollow',
+            });
+            return res.end(req.method === 'HEAD' ? undefined : 'Not Found');
+          }
+          const payload = JSON.stringify(manifest);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': 'noindex, nofollow',
+          });
+          return res.end(req.method === 'HEAD' ? undefined : payload);
+        }
+        // Let Vite serve hydrated drafts with byte ranges. A Git LFS pointer needs the hosted file.
+        if (pathname.startsWith('/preview-media/')) {
+          const asset = studioPreviews.get(pathname.slice('/preview-media/'.length));
+          if (asset && (!asset.source || (await stat(asset.source).catch(() => null))?.size !== asset.lock.bytes)) {
+            res.writeHead(302, { Location: asset.lock.url });
+            return res.end();
+          }
+        }
         const preview = /^\/game-preview-drafts\/([a-z0-9-]+\.mp4)$/.exec(pathname);
         if (preview) {
           req.url = '/@fs' + local('../library/game-previews/' + preview[1]);
@@ -287,6 +386,8 @@ export default defineConfig({
     __STUDIO_VERSION__: JSON.stringify('0.9.7'),
     __STUDIO_PREVIEW_URLS__: JSON.stringify(skillPreviewUrls),
     __MODEL_HUB_PREVIEW_URLS__: JSON.stringify(modelHubPreviewUrls),
+    __HOSTED_GAME_PREVIEW_URLS__: JSON.stringify(hostedGamePreviewUrls),
+    __BUNDLED_GAME_IDS__: JSON.stringify(bundledGameIds),
     __GAME_COMMUNITY_ITEM_IDS__: JSON.stringify(bundledCommunityItemIds),
     __OM_BUILD_PRODUCT__: JSON.stringify(resolveNodeProductId()),
     ...(!process.env.VITEST ? { 'import.meta.env.VITE_HYPERFRAMES_NO_TELEMETRY': JSON.stringify('1') } : {}),

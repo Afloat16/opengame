@@ -19,6 +19,7 @@ export type EnvSource = Record<string, string | undefined>;
 export const ENV = {
   // Server, workspace and Agent runtime
   port: 'PORT',
+  previewMaxBuilds: 'APP_PREVIEW_MAX_BUILDS',
   host: 'HOST',
   dataDir: 'APP_DATA_DIR',
   accountDir: 'APP_ACCOUNT_DIR',
@@ -77,10 +78,17 @@ export const ENV = {
   // Optional service-to-service storage for cloud Remix projects.
   shelfUrl: 'APP_SHELF_URL',
   shelfServiceToken: 'APP_SHELF_SERVICE_TOKEN',
+  shelfClientTimeoutMs: 'APP_SHELF_CLIENT_TIMEOUT_MS',
+
+  // Media worker queue & concurrency caps (OPEND-7848)
+  mediaQueuedCap: 'APP_MEDIA_QUEUED_CAP_PER_WORKSPACE',
+  mediaRunningCap: 'APP_MEDIA_RUNNING_CAP_PER_WORKSPACE',
+  mediaBusyQueueWindowMs: 'APP_MEDIA_BUSY_QUEUE_WINDOW_MS',
 
   // Hand-off between the product's own processes
   mcpUrl: 'APP_MCP_URL',
   mcpToken: 'APP_MCP_TOKEN',
+  mcpRelayTimeoutMs: 'APP_MCP_RELAY_TIMEOUT_MS',
   bridgeServer: 'APP_BRIDGE_SERVER',
   bridgeToken: 'APP_BRIDGE_TOKEN',
   bridgeRunId: 'APP_BRIDGE_RUN_ID',
@@ -225,6 +233,16 @@ export class RuntimeEnv {
     return fallback;
   }
 
+  /** Concurrent preview document builds per API process, from one to eight. */
+  previewMaxBuilds(warn: (message: string) => void = console.warn): number {
+    const fallback = 3;
+    const value = this.source[ENV.previewMaxBuilds];
+    if (value === undefined) return fallback;
+    if (/^[1-8]$/.test(value)) return Number(value);
+    warn(`Invalid ${ENV.previewMaxBuilds}, expected an integer from 1 to 8. Using ${fallback}.`);
+    return fallback;
+  }
+
   /** A finite number, or the fallback when the variable is unset or not a number. */
   number(key: EnvKey, fallback: number): number;
   number(key: EnvKey, fallback?: undefined): number | undefined;
@@ -258,5 +276,29 @@ export class RuntimeEnv {
   }
 }
 
+/**
+ * The data directory name used by source installations before the `APP_` rename. Agent host registrations
+ * written by those installations may still pass it, so local installations keep honouring it.
+ */
+export const LEGACY_DATA_DIR_NAME = 'MOTION_DATA_DIR';
+
+/**
+ * Local-only compatibility for installations that set the legacy data directory variable: when the
+ * deployment is not cloud, the current variable is unset and the legacy one holds a path, the current
+ * variable takes that path so projects stay where they were. The current variable always wins, and cloud
+ * deployments never read the legacy name. Returns whether the source was changed.
+ */
+export function adoptLegacyDataDir(source: EnvSource): boolean {
+  const vars = new RuntimeEnv(source);
+  const legacy = source[LEGACY_DATA_DIR_NAME]?.trim();
+  if (!legacy || vars.isSet('dataDir') || vars.deploymentMode() === 'cloud') return false;
+  vars.set('dataDir', legacy);
+  return true;
+}
+
 /** The environment of this process. */
 export const runtimeEnv = new RuntimeEnv();
+
+// Applied once to this process before any module reads the data directory; child processes inherit it.
+// Without a process (browser bundles) the source is a fresh empty object and nothing changes.
+adoptLegacyDataDir(runtimeEnv.source);

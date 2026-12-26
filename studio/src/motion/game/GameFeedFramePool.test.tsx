@@ -7,6 +7,7 @@ import { I18nProvider } from '../../i18n/I18n';
 import { resetExternalCoverOriginHealthForTest } from './externalPlayableGames';
 import { clearGamePreviewOriginCache, prefetchPublicTrialFrame } from './gameCatalog';
 import { setCachedCloudDisklessMode } from '../../utils/cloudRuntime';
+import { prefetchGameEntry } from './gameEntryPrefetch';
 import { GameFeedFramePool } from './GameFeedFramePool';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -96,6 +97,14 @@ describe('GameFeedFramePool', () => {
         vi.stubGlobal('fetch', fetcher);
         prefetchPublicTrialFrame({ ...active, source: 'mine' });
         expect(fetcher).not.toHaveBeenCalled();
+        const prefetch = prefetchGameEntry(active);
+        await vi.advanceTimersByTimeAsync(0);
+        const hint = document.head.querySelector<HTMLLinkElement>('link[rel="prefetch"]')!;
+        expect(hint).toBeTruthy();
+        expect(container.querySelector('iframe')).toBeNull();
+        hint.dispatchEvent(new Event('load'));
+        await prefetch;
+        // Click-time prewarming still shares the signed URL with the actual frame.
         prefetchPublicTrialFrame(active);
         await act(async () => {
           root.render(<I18nProvider initialLocale="en"><GameFeedFramePool
@@ -112,7 +121,13 @@ describe('GameFeedFramePool', () => {
         expect(params.get('warm')).toBe('1');
         expect(params.has('rev')).toBe(false);
         expect(params.get('templatePublicationId')).toBe(publication ?? null);
-        const frame = new URL(container.querySelector('iframe')!.src);
+        const element = container.querySelector('iframe')!;
+        const frame = new URL(element.src);
+        expect(frame.origin).toBe(window.location.origin);
+        expect(element.getAttribute('sandbox')?.split(/\s+/).sort()).toEqual([
+          'allow-forms', 'allow-modals', 'allow-pointer-lock', 'allow-popups', 'allow-scripts',
+        ]);
+        expect(frame.href).toBe(hint.href);
         expect(frame.pathname).toContain('/~t/om_gpt_public/');
         expect(frame.searchParams.get('rev')).toBe('server-revision');
         expect(frame.searchParams.get('updatedAt')).toBe(active.updatedAt);
@@ -797,6 +812,11 @@ describe('GameFeedFramePool', () => {
     // Programmatic focus + top-level window blur (tab/app switch, DevTools, OS dialog)
     // leaves document.hasFocus() === false and must NOT dismiss the loading indicators.
     const iframe = slot().querySelector<HTMLIFrameElement>('iframe')!;
+    expect(new URL(iframe.src).origin).toBe(new URL(externalTennis.external!.url).origin);
+    expect(new URL(iframe.src).origin).not.toBe(window.location.origin);
+    expect(iframe.getAttribute('sandbox')?.split(/\s+/).sort()).toEqual([
+      'allow-pointer-lock', 'allow-popups', 'allow-same-origin', 'allow-scripts',
+    ]);
     iframe.focus();
     const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
     await act(async () => {
@@ -887,5 +907,36 @@ describe('GameFeedFramePool', () => {
       vi.advanceTimersByTime(190);
     });
     expect(slot().querySelector('.om-gf-poster-layer')).toBeNull();
+  });
+
+  it('preconnects the isolated preview origin without crossorigin for game iframe navigations', async () => {
+    const previewOrigin = 'https://preview-game-test.example.com';
+    const meta = document.createElement('meta');
+    meta.name = 'openmotion-preview-origin';
+    meta.content = previewOrigin;
+    document.head.append(meta);
+    try {
+      const active = makeGame('isolated-preconnect-game');
+      await act(async () => {
+        root.render(
+          <I18nProvider initialLocale="en">
+            <GameFeedFramePool
+              activeGame={active}
+              transitionDirection={null}
+              audioPref={{ muted: true, volume: 0 }}
+              reloadEpochById={{}}
+              activeIframeRef={{ current: null }}
+            />
+          </I18nProvider>,
+        );
+        await Promise.resolve();
+      });
+      const link = document.head.querySelector<HTMLLinkElement>(`link[rel="preconnect"][href="${previewOrigin}"]`);
+      expect(link).not.toBeNull();
+      expect(link?.getAttribute('crossorigin')).toBeNull();
+    } finally {
+      meta.remove();
+      document.head.querySelectorAll(`link[rel="preconnect"][href="${previewOrigin}"]`).forEach(el => el.remove());
+    }
   });
 });

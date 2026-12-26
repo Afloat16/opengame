@@ -1,3 +1,6 @@
+import { safeLocalStorage } from '../utils/safeStorage';
+import { updateAccountSwitch } from '../../../shared/account-switch';
+import { motionLaneEnabled } from '../utils/motionLane';
 import {
   AUTH_POPUP_CHANNEL_NAME,
   AUTH_POPUP_STORAGE_KEY,
@@ -9,12 +12,16 @@ import {
 export type AuthPopupOutcome =
   | { readonly kind: 'success'; readonly verifiedViaSession?: boolean }
   | { readonly kind: 'cancelled' }
+  | { readonly kind: 'provider-error' }
   | { readonly kind: 'error' }
   | { readonly kind: 'closed' }
   | { readonly kind: 'blocked' }
   | { readonly kind: 'timeout' };
 
 export interface OpenAuthPopupOptions {
+  /** Reserve the window in the click, then navigate after the provider returns its authorization URL. */
+  readonly prepareUrl?: () => Promise<string>;
+  readonly requireWindowSource?: boolean;
   /** Cancel only this caller's attempt, without affecting a replacement popup. */
   readonly signal?: AbortSignal;
   /** Optional caller-supplied attempt correlation id (auto-generated when omitted). */
@@ -130,6 +137,10 @@ export function openAuthPopup(
   const focusVerifyCooldownMs = options.focusVerifyCooldownMs ?? DEFAULT_FOCUS_VERIFY_COOLDOWN_MS;
   const expectedOrigin = window.location.origin;
 
+  let switchId: string | undefined;
+  const clearPopupSwitch = () => {
+    if (switchId) updateAccountSwitch(safeLocalStorage(), window, switchId, { phase: 'clear' });
+  };
   let settled = false;
   let disconnected = false;
   let lastFocusCheckAt = 0;
@@ -186,6 +197,7 @@ export function openAuthPopup(
   const finish = (outcome: AuthPopupOutcome, closeWindow = false) => {
     if (settled) return;
     settled = true;
+    if (outcome.kind !== 'success' || outcome.verifiedViaSession) clearPopupSwitch();
     cleanup(closeWindow);
     resolveOutcome(outcome);
   };
@@ -205,7 +217,14 @@ export function openAuthPopup(
 
   const onMessage = (event: MessageEvent) => {
     if (event.origin !== expectedOrigin) return;
+    if (options.requireWindowSource && (!popupRef || event.source !== popupRef)) return;
     if (popupRef && event.source && event.source !== popupRef) return;
+    if (motionLaneEnabled() && event.source && event.source === popupRef &&
+        event.data?.type === 'om:account-switch-start' && event.data.attemptId === attemptId &&
+        typeof event.data.id === 'string') {
+      switchId = event.data.id;
+      return;
+    }
     handleSignal(event.data);
   };
 
@@ -271,7 +290,7 @@ export function openAuthPopup(
 
   let opened: Window | null = null;
   try {
-    opened = window.open(targetUrl, `${POPUP_WINDOW_NAME_PREFIX}${attemptId}`, buildPopupFeatures());
+    opened = window.open(options.prepareUrl ? 'about:blank' : targetUrl, `${POPUP_WINDOW_NAME_PREFIX}${attemptId}`, buildPopupFeatures());
   } catch {
     opened = null;
   }
@@ -286,6 +305,11 @@ export function openAuthPopup(
   }
 
   popupRef = opened;
+  if (options.prepareUrl) {
+    void options.prepareUrl().then(destination => {
+      if (!settled && !opened.closed) opened.location.replace(destination);
+    }).catch(() => finish({ kind: 'error' }, true));
+  }
   try {
     opened.focus();
   } catch {
@@ -315,6 +339,7 @@ export function openAuthPopup(
       closeGraceTimer = null;
       if (settled) return;
       runSessionCheck(() => {
+        clearPopupSwitch();
         if (options.onPopupDisconnected) {
           // Keep BroadcastChannel/storage + focus session checks alive across COOP BCG switches,
           // while letting the modal unlock its CTA button in case the user closed the popup.

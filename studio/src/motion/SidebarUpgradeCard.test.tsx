@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,6 +10,8 @@ import { validProperties } from '../../../tracking/core.ts';
 import { BLACK_FRIDAY_ENDS_AT } from './campaignAttribution';
 import { setCachedCloudDisklessMode } from '../utils/cloudRuntime';
 import { V2RouteContext } from '../router/V2RouteContext';
+import { resetAccountSummaryCacheForTest } from './AccountSettings';
+import { SidebarLoginBonusCard, resetSignupGrantActiveCardDismissal } from './SidebarLoginBonusCard';
 import { SidebarUpgradeCard } from './SidebarUpgradeCard';
 import { trackMotion } from './tracking';
 
@@ -19,7 +22,9 @@ let root: Root;
 let container: HTMLDivElement;
 
 beforeEach(async () => {
-  localStorage.clear();
+  safeLocalStorage()!.clear();
+  resetSignupGrantActiveCardDismissal();
+  resetAccountSummaryCacheForTest();
   await preloadAllLocales();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(Date.parse('2026-12-15T12:00:00+08:00'));
@@ -32,8 +37,10 @@ beforeEach(async () => {
 
 afterEach(() => {
   setCachedCloudDisklessMode(false);
+  resetSignupGrantActiveCardDismissal();
+  resetAccountSummaryCacheForTest();
   window.history.replaceState(null, '', '/');
-  sessionStorage.clear();
+  safeSessionStorage()!.clear();
   act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
@@ -169,7 +176,7 @@ it('collapses into a single-row bar and expands back while persisting preference
   expect(collapsedCard?.querySelectorAll('li').length).toBe(0);
   expect(collapsedCard?.textContent).toContain('升级会员');
   expect(collapsedCard?.textContent?.match(/低至 4 折/g)).toHaveLength(1);
-  expect(localStorage.getItem('openmotion.sidebar-upgrade.collapsed')).toBe('1');
+  expect(safeLocalStorage()!.getItem('openmotion.sidebar-upgrade.collapsed')).toBe('1');
 
   const compactLink = collapsedCard?.querySelector('a') as HTMLAnchorElement | null;
   expect(compactLink).toBeTruthy();
@@ -187,9 +194,17 @@ it('collapses into a single-row bar and expands back while persisting preference
 
   expect(container.querySelector('section[data-collapsed="false"]')).toBeTruthy();
   expect(container.querySelectorAll('li').length).toBe(3);
-  expect(localStorage.getItem('openmotion.sidebar-upgrade.collapsed')).toBe('0');
+  expect(safeLocalStorage()!.getItem('openmotion.sidebar-upgrade.collapsed')).toBe('0');
   // Collapsing / expanding is a layout preference: no click of its own.
   expect(clicks().map(props => props.element)).toEqual(['open_pricing']);
+});
+
+it('keeps the Create upgrade card expanded beyond one minute', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  await render(<SidebarUpgradeCard trackingPage="home" />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+  expect(container.querySelector('section[data-collapsed="false"]')).toBeTruthy();
+  expect(safeLocalStorage()!.getItem('openmotion.sidebar-upgrade.collapsed')).toBeNull();
 });
 
 it('opens Pricing in a new tab under Cloud Web in both expanded and collapsed states', async () => {
@@ -231,4 +246,77 @@ it('suppresses ghost exposure on redirecting routes while V2RouteContext is supp
   );
 
   expect(vi.mocked(trackMotion).mock.calls.filter(([name]) => name === 'surface_view')).toHaveLength(1);
+});
+
+it('stays mutually exclusive with active post-login $0.1 signup grant card and reappears on dismiss or exhaustion', async () => {
+  setCachedCloudDisklessMode(true);
+  const activeAccountPayload = {
+    authenticated: true,
+    user: { id: 'free-grant-user' },
+    billing: {
+      plan: 'free',
+      balanceUsd: '0.1',
+      hasBalance: true,
+      signupGrantUsage: {
+        enabled: true,
+        status: 'active',
+        balanceUsd: '0.1',
+        expiresAt: '2026-12-25T08:00:00Z',
+        defaultImageModelId: 'seedream-5.5',
+        models: [{ publicModelId: 'seedream-5.5', modelId: 'seedream-5.5', requestKind: 'image_generations' }],
+      },
+    },
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(activeAccountPayload)));
+  const exploreRoute = {
+    arrival: { arrivalKey: 'explore', page: 'explore' as const, scene: 'gallery' as const, studio: 'none' as const, workType: 'none' as const },
+    suppressed: false,
+  };
+
+  await render(
+    <V2RouteContext.Provider value={exploreRoute}>
+      <SidebarLoginBonusCard guest={false} oneTapSettled page="explore" />
+      <SidebarUpgradeCard trackingPage="explore" />
+    </V2RouteContext.Provider>,
+    'en',
+  );
+
+  // Active $0.1 signup grant card is shown; SidebarUpgradeCard MUST hide (zero stacking)
+  expect(container.querySelector('[data-testid="sidebar-signup-grant-active-card"]')).not.toBeNull();
+  expect(container.querySelector('section[aria-label="Upgrade plan"]')).toBeNull();
+
+  // Dismissing the active $0.1 card reactively restores SidebarUpgradeCard
+  const dismissBtn = container.querySelector<HTMLButtonElement>('[data-testid="sidebar-signup-grant-active-card"] button[aria-label="Dismiss"]');
+  expect(dismissBtn).not.toBeNull();
+  await act(async () => {
+    dismissBtn!.click();
+  });
+  expect(container.querySelector('[data-testid="sidebar-signup-grant-active-card"]')).toBeNull();
+  expect(container.querySelector('section[aria-label="Upgrade plan"]')).not.toBeNull();
+
+  // Once the grant is exhausted, SidebarUpgradeCard renders cleanly even without dismissal
+  resetSignupGrantActiveCardDismissal();
+  resetAccountSummaryCacheForTest();
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...activeAccountPayload,
+    billing: {
+      ...activeAccountPayload.billing,
+      balanceUsd: '0.00',
+      hasBalance: false,
+      signupGrantUsage: {
+        ...activeAccountPayload.billing.signupGrantUsage,
+        status: 'exhausted',
+        balanceUsd: '0.00',
+      },
+    },
+  })));
+  await render(
+    <V2RouteContext.Provider value={exploreRoute}>
+      <SidebarLoginBonusCard key="exhausted-bonus" guest={false} oneTapSettled page="explore" />
+      <SidebarUpgradeCard key="exhausted-upgrade" trackingPage="explore" />
+    </V2RouteContext.Provider>,
+    'en',
+  );
+  expect(container.querySelector('[data-testid="sidebar-signup-grant-active-card"]')).toBeNull();
+  expect(container.querySelector('section[aria-label="Upgrade plan"]')).not.toBeNull();
 });

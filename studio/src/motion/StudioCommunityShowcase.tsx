@@ -1,17 +1,20 @@
 import { NB3_LITE_MODEL, signupGrantState } from '../../../shared/signup-grant';
 import type { useMediaCatalog } from './useMediaCatalog';
 import './sceneDiscovery.css';
-import { Button } from 'open-design-ui/button';
+import './studioCommunityShowcase.css';
+import { Button, buttonBase, buttonSizes } from 'open-design-ui/button';
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { useI18n } from '../i18n/I18n';
 import { ensureLocaleNamespaces } from '../i18n/messages';
 import { RemixIcon } from '../icons/RemixIcons';
 import { findMediaStudio } from '../../../shared/studio-catalog';
+import { clearStudioRemixParams } from './studioUrlPrefill';
 import { useAccountSummary } from './AccountSettings';
 import { campaignPricingHref, campaignPricingUrl, newCampaignEntryId, pricingLinkTargetProps, useBlackFridayActive } from './campaignAttribution';
 import { studioDestination } from './creativeStudios';
 import { useCheckoutReturnRefresh } from './entitlementAttribution';
 import { markExternalCheckoutPending, openEntitlementModal, useCloudWebMode } from './entitlementModalBus';
+import { resolveWorkspaceBillingNotice } from './monetization/monetizationGateBus';
 import { reportHubCardImpression, reportHubClick, reportHubPromoPillViewV2 } from './exploreTracking';
 import { yearEndFields } from './yearEndTracking';
 import { isUltraPlanTier } from './yearEndFlagships';
@@ -28,8 +31,14 @@ import { aspectRatioLabel } from './showcaseAspectRatio';
 import { ModelShowcaseGallery, type ShowcaseCaseEntry, type ShowcaseRemixMeta } from './ModelShowcaseGallery';
 import { send, slugField } from './reporting';
 import { ModelAvatar } from './settingsPrimitives';
+import { isSeedance26, useSeedanceImpression } from './seedanceTracking';
 import { isDesktopApp } from '../utils/platformHost';
 import { routeUpgradeClick } from './upgradeRouting';
+
+const seedance26Landing: Readonly<Record<string, string>> = {
+  en: 'https://open-design.ai/tools/seedance-2-6-video-generator/',
+  'zh-CN': 'https://open-design.ai/zh/tools/seedance-2-6-video-generator/',
+};
 
 const seenCommunityImpressions = new Map<string, Set<string>>();
 /** Test hook: clear session-scoped Community showcase card impression deduplication. */
@@ -45,29 +54,9 @@ function parseVideoRatio(ratio: string): number {
   return Math.max(0.56, Math.min(2.35, w / h));
 }
 
-/** Visually rich 3D & cinematic Gemini 4 scenes prioritized ahead of text-heavy dashboards or minimal diagrams. */
-const GEMINI_VISUAL_PRIORITY: readonly string[] = [
-  'x-18', // Golden wooden pagoda 3D complex
-  'x-34', // Black hole event horizon in three.js
-  'x-17', // 3D wizard chess
-  'x-4',  // Gemini neon launch film
-  'x-19', // Desk photo to playable 3D racer
-  'x-21', // Procedural future gunship
-  'x-37', // Mechanical eye explosion
-  'x-44', // Yonkers mech walking across NYC
-  'x-16', // 534 paintings generated in code
-  'x-47', // Victorian carriage 3D interactive
-  'x-25', // Synthwave mini golf
-  'x-38', // Radial engine cutaway
-  'x-13', // 3D kinetic type with music
-  'x-14', // Pixel CAD exploded view
-  'x-36', // Electric motor cinematic explainer
-];
-const geminiPriorityRank = new Map(GEMINI_VISUAL_PRIORITY.map((id, idx) => [id, idx]));
-
 /** Weighted model sequence for Video Community "All" so top rows open with flagship cinema VFX before weaving in 3D/code showcases. */
 const VIDEO_ALL_SEQUENCE: readonly MediaShowcaseHubId[] = [
-  'happywan', 'seedance-2-5', 'happywan', 'seedance-2-5', 'seedance-2-5', 'happywan', 'gemini-4',
+  'happywan', 'seedance-2-5', 'seedance-2-6', 'happywan', 'seedance-2-5', 'seedance-2-6', 'gemini-4',
 ];
 
 function hubShowcaseEntries(hub: ModelHub, target: MediaShowcaseHubTarget, isZh: boolean): ShowcaseCaseEntry[] {
@@ -89,14 +78,7 @@ function hubShowcaseEntries(hub: ModelHub, target: MediaShowcaseHubTarget, isZh:
     }));
   }
   if (!hub.videos.length) return [];
-  return [...hub.videos]
-    .sort((a, b) => {
-      const rankA = geminiPriorityRank.get(a.id) ?? Number.POSITIVE_INFINITY;
-      const rankB = geminiPriorityRank.get(b.id) ?? Number.POSITIVE_INFINITY;
-      if (rankA !== rankB) return rankA - rankB;
-      return b.views - a.views;
-    })
-    .map(video => ({
+  return hub.videos.map(video => ({
       id: `${hub.id}-${video.id}`,
       title: video.title,
       tag: video.category,
@@ -196,7 +178,8 @@ export function StudioCommunityShowcase({
     }
   }, [cloudWeb, selectedHub?.id, signedIn, visible, refreshAccount]);
   const promoBadgeText = selectedHub?.promoBadge ? t(selectedHub.promoBadge) : undefined;
-  const showBfPill = Boolean(selectedHub && selectedHub.kind !== 'nano-banana-3' && bfActive && promoBadgeText && !isUltraPlanTier(account.account?.plan));
+  const isTeamNonOwner = resolveWorkspaceBillingNotice(account.account).isTeamNonOwner;
+  const showBfPill = Boolean(selectedHub && selectedHub.kind !== 'nano-banana-3' && bfActive && promoBadgeText && !isUltraPlanTier(account.account?.plan) && !isTeamNonOwner);
 
   useEffect(() => {
     if (!selectedHub || !showBfPill) {
@@ -291,6 +274,22 @@ export function StudioCommunityShowcase({
     );
   }, [selectedHub, selectedTarget, modelHubsForModality, isZh, modality]);
 
+  // Landing links carry a template ID, never the full prompt. Consume it once so a
+  // refresh or tab switch cannot reapply a template over the user's edits.
+  useEffect(() => {
+    if (!visible || !catalog || selectedHub?.id !== 'seedance-2-6') return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('tab') !== 'community' || url.searchParams.get('hub') !== selectedHub.id) return;
+    const remix = url.searchParams.get('remix');
+    if (!remix) return;
+    // Original campaign IDs retain upper-case source codes and repeated hyphens.
+    const id = remix.toLowerCase().replace(/-{2,}/g, '-');
+    const item = cases.find(entry => entry.id === id);
+    if (!item) return;
+    clearStudioRemixParams();
+    onRemix(item, t(item.prompt).trim(), selectedHub.id, aspectRatioLabel(item.aspectRatio));
+  }, [visible, catalog, selectedHub, cases, onRemix, t]);
+
   const gateway = catalog?.status.providers.find(item => item.id === 'opendesign') ?? catalog?.status.providers[0];
   const nb3FreeView = Boolean(
     cloudWeb && selectedHub?.id === 'nano-banana-3' && (
@@ -332,8 +331,10 @@ export function StudioCommunityShowcase({
       : selectedTarget?.id ?? null
   );
 
+  const campaignActive = isSeedance26(selectedTarget?.id);
+  const communityHeader = useSeedanceImpression('community', visible && campaignActive);
   const modelSwitcher = (
-    <div className="om-studio-community-bar">
+    <div className="om-studio-community-bar" ref={communityHeader} data-hub={campaignActive ? selectedTarget?.id : undefined}>
       <div className="om-studio-community-models" role="tablist" aria-label={t('Community models')}>
         <Button
           type="button"
@@ -358,7 +359,12 @@ export function StudioCommunityShowcase({
               aria-selected={active}
               className="om-studio-community-model-tab"
               data-active={active ? 'true' : undefined}
-              onClick={() => onSelectHub(target.id)}
+              onClick={() => {
+                if (!active && isSeedance26(target.id)) {
+                  reportHubClick(target.id, 'hub_header', 'community_tab', { signedIn });
+                }
+                onSelectHub(target.id);
+              }}
             >
               <ModelAvatar name={hub.latestModel} modelId={target.id} preferMark />
               <span>{hub.latestModel}</span>
@@ -369,12 +375,25 @@ export function StudioCommunityShowcase({
     </div>
   );
 
+  const learnMore = selectedHub?.id === 'seedance-2-6' && (
+    <a
+      className={`${buttonBase} ${buttonSizes.lg} om-studio-community-learn`}
+      href={seedance26Landing[locale] ?? seedance26Landing.en}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={() => reportHubClick(selectedHub.id, 'hub_header', 'open_detail', { signedIn })}
+    >
+      {t('Learn about Seedance 2.6')}
+      <RemixIcon name="arrow-right-up-line" size={16} />
+    </a>
+  );
+
   return (
     <div className="om-studio-community" data-modality={modality} data-hub={selectedTarget?.id ?? 'all'}>
       <ModelShowcaseGallery
         galleryKey={galleryKey}
         title={title}
-        summary={summary}
+        summary={<>{summary}{learnMore}</>}
         summaryNote={nb3GrantText}
         defaultModelLabel={defaultModelLabel}
         cases={cases}

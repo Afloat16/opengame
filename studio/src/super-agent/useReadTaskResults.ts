@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { summarizeSuperAgentChat, type SuperAgentChat, type SuperAgentChatSummary } from '../../../shared/super-agent';
+import { readStorage, storageKeys, subscribeStorage, writeStorage } from '../gameHostBoundary/storage';
+import { summarizeSuperAgentChatResultVersion } from '../../../shared/super-agent-shell';
+import type { SuperAgentChat, SuperAgentChatSummary } from '../../../shared/super-agent';
 
 import { READ_TASK_RESULT_PREFIX as STORAGE_PREFIX } from '../motion/privateAccountStorage';
 import { getPrivateStorageEpoch, getPrivateSwrIdentity, isCurrentPrivateStorageEpoch, subscribePrivateStorageInvalidation } from '../motion/swrCache';
@@ -31,9 +33,8 @@ function parseResult(value: string | null): ResultVersion | undefined {
 function restoreReadResults(): Map<string, ResultVersion> {
   const results = new Map<string, ResultVersion>();
   try {
-    for (const key of Object.keys(localStorage)) {
-      if (!key.startsWith(STORAGE_PREFIX)) continue;
-      const result = parseResult(localStorage.getItem(key));
+    for (const key of storageKeys('local', STORAGE_PREFIX)) {
+      const result = parseResult(readStorage('local', key));
       if (result) results.set(key.slice(STORAGE_PREFIX.length), result);
     }
   } catch { /* Reading still works in memory when storage is unavailable. */ }
@@ -59,8 +60,7 @@ export function useReadTaskResults(viewedChat: SuperAgentChat | null): (item: Su
       setReadResults(new Map());
     });
     const updateVisibility = () => setVisible(!document.hidden);
-    const onStorage = (event: StorageEvent) => {
-      if (event.storageArea !== localStorage) return;
+    const offStorage = subscribeStorage('local', event => {
       if (event.key === null) {
         setReadResults(new Map());
         return;
@@ -70,7 +70,7 @@ export function useReadTaskResults(viewedChat: SuperAgentChat | null): (item: Su
       if (!isCurrentPrivateStorageEpoch(getPrivateStorageEpoch())) return;
       // A queued storage event may describe a value already removed by sign-out.
       let result: ResultVersion | undefined;
-      try { result = parseResult(localStorage.getItem(event.key)); } catch { return; }
+      try { result = parseResult(readStorage('local', event.key)); } catch { return; }
       setReadResults(previous => {
         const known = previous.get(id);
         if (result && known && known.updatedAt > result.updatedAt) return previous;
@@ -79,19 +79,18 @@ export function useReadTaskResults(viewedChat: SuperAgentChat | null): (item: Su
         else next.delete(id);
         return next;
       });
-    };
+    });
     document.addEventListener('visibilitychange', updateVisibility);
-    window.addEventListener('storage', onStorage);
     return () => {
       unsubscribe();
       document.removeEventListener('visibilitychange', updateVisibility);
-      window.removeEventListener('storage', onStorage);
+      offStorage();
     };
   }, []);
 
   const viewedResult = useMemo(() => {
     if (!visible || viewedChat?.state !== 'idle') return null;
-    const summary = summarizeSuperAgentChat(viewedChat);
+    const summary = summarizeSuperAgentChatResultVersion(viewedChat);
     return hasResult(summary) ? summary : null;
   }, [visible, viewedChat]);
 
@@ -105,11 +104,11 @@ export function useReadTaskResults(viewedChat: SuperAgentChat | null): (item: Su
     let version: ResultVersion = { state, messageCount, lastTurnId, updatedAt };
     try {
       const key = STORAGE_PREFIX + id;
-      const stored = parseResult(localStorage.getItem(key));
+      const stored = parseResult(readStorage('local', key));
       if (stored && (stored.updatedAt > updatedAt || sameResult(stored, version))) {
         version = stored;
       } else {
-        localStorage.setItem(key, JSON.stringify(version));
+        writeStorage('local', key, JSON.stringify(version));
       }
     } catch { /* Keep the read marker for this session. */ }
     setReadResults(previous => new Map(previous).set(id, version));

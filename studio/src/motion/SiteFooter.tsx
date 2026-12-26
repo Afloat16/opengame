@@ -25,8 +25,10 @@ import { useCloudDisklessMode } from '../utils/cloudRuntime';
 import { trackV2ElementClicked } from './trackingV2';
 import { sanitizeSnakeEnum } from '../../../tracking/v2/contract.ts';
 import './siteFooter.css';
+import { readPublicBase } from '../../../shared/public-base';
+import { openDesignLocalizedUrl } from './navigationUrls';
+import { studioPathname } from '../utils/publicBase';
 
-const OPEN_DESIGN_SITE = 'https://open-design.ai';
 const openDesignSiteLocalePrefix: Partial<Record<Locale, string>> = {
   'zh-CN': '/zh',
   ja: '/ja',
@@ -40,7 +42,9 @@ const openDesignSiteLocalePrefix: Partial<Record<Locale, string>> = {
   tr: '/tr',
 };
 export const openDesignSiteUrl = (locale: Locale, path: string) =>
-  `${OPEN_DESIGN_SITE}${openDesignSiteLocalePrefix[locale] ?? ''}${path}`;
+  openDesignLocalizedUrl(locale, path);
+const footerLegalHref = (locale: Locale, path: string) =>
+  readPublicBase() ? `${openDesignSiteLocalePrefix[locale] ?? ''}${path}` : openDesignSiteUrl(locale, path);
 
 type FooterSocialIcon = 'x' | 'discord' | 'feishu' | 'github' | 'youtube';
 const footerSocialLinks: ReadonlyArray<{ id: FooterSocialIcon; label: string; href: string }> = [
@@ -113,7 +117,7 @@ function openCommunityPage() {
   const explore = new URL(workspacePageHref(window.location.href, { explore: true, community: null, medium: null }), window.location.origin);
   explore.pathname = HOME_COMMUNITY_PATH;
   const target = explore.pathname + explore.search + explore.hash;
-  if (window.location.pathname.replace(/\/$/, '') === HOME_COMMUNITY_PATH) {
+  if (studioPathname().replace(/\/$/, '') === HOME_COMMUNITY_PATH) {
     document.querySelector('main.om-explore')?.scrollTo({ top: 0, behavior: 'smooth' });
     document.querySelectorAll<HTMLElement>(
       'main.om-explore[data-home-community] .om-game-community-main, main.om-explore[data-home-community] .om-game-community-rail',
@@ -387,7 +391,7 @@ export const SiteFooter = memo(function SiteFooter({
         {footerBarLegalLinks.map((link, index) => (
           <span className="om-capability-legal-item" key={link.label}>
             {index > 0 && <span className="om-capability-dot" aria-hidden="true">·</span>}
-            <a href={openDesignSiteUrl(locale, link.path)} target="_blank" rel="noopener noreferrer">{t(link.label)}</a>
+            <a href={footerLegalHref(locale, link.path)} target="_blank" rel="noopener noreferrer">{t(link.label)}</a>
           </span>
         ))}
       </nav>

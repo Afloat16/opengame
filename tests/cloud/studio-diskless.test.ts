@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { registerPreviewMemoryCases } from './preview-memory-cases.ts';
+import { registerStudioSaveCases } from './studio-save-cases.ts';
 import { McpToolDispatcher } from '../../src/mcp/tool-dispatcher.ts';
 import { parseConfig } from '../../src/infra/config.ts';
 import { parseHTMLContent } from '@hyperframes/core/compiler';
@@ -564,7 +566,7 @@ class MockStorage implements StoragePort {
   async ensureBucketAndCors(): Promise<void> {}
 }
 
-function createStudioTestEnv(options?: {
+export function createStudioTestEnv(options?: {
   renderProgressKeepaliveMs?: number;
   programmatic?: boolean;
   fontCatalog?: Parameters<typeof createDisklessStudioApp>[0]['fontCatalog'];
@@ -692,9 +694,7 @@ function createStudioTestEnv(options?: {
   };
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 describe('Zero Local ProjectDir Disk Writes Guard', () => {
   it('verifies no service or studio file writes to local filesystem or references HYPERFRAMES_HISTORY_ROOT', async () => {
@@ -732,31 +732,6 @@ describe('Zero Local ProjectDir Disk Writes Guard', () => {
 });
 
 describe('Pure In-Memory Hyperframes Engines (Bundle, Lint, Info, Timeline)', () => {
-  it('shares versioned large scripts between interactive project and clip previews', async () => {
-    const script = '/*' + 'v'.repeat(40 * 1024) + '*/window.vendorReady = true;';
-    const sources = {
-      'index.html': '<html><head><script src="vendor.js"></script></head><body></body></html>',
-      'vendor.js': script,
-      'compositions/clip.html': '<div data-composition-id="clip">Clip</div>',
-    };
-    const project = new InMemoryVirtualProject({
-      projectId: 'fixture', projectName: 'Fixture', revision: 'a'.repeat(64), textContents: sources,
-      files: Object.entries(sources).map(([path, content]) => ({
-        path, blobScope: 'workspace', sha256: sha256Hex(content), sizeBytes: Buffer.byteLength(content),
-        mimeType: path.endsWith('.js') ? 'text/javascript' : 'text/html', isText: true, updatedAt: new Date(),
-      })),
-    });
-    const options = { baseHref: 'https://preview.example/authorized/', skipDeterministicFonts: true };
-    const interactive = await bundlePreviewInMemory(project, { ...options, cacheProjectScripts: true });
-    assert.ok(interactive);
-    const pinned = options.baseHref + 'vendor.js?om-script=' + sha256Hex(script);
-    assert.ok(interactive.includes(pinned));
-    const clip = await buildSubCompositionHtmlInMemory(project, 'compositions/clip.html', { ...options, cacheProjectScripts: true });
-    assert.ok(clip?.includes(pinned));
-    assert.ok(!interactive.includes(script));
-    assert.ok((await bundlePreviewInMemory(project, options))?.includes(script));
-  });
-
   it('keeps deferred composition scripts with the scene that mounts their DOM', async () => {
     const sources = {
       'index.html': '<html><body><div data-composition-id="main"><div data-composition-id="later" data-composition-src="later.html" data-start="15" data-duration="3"></div></div><script>window.rootReady = true;</script></body></html>',
@@ -1276,6 +1251,8 @@ describe('Diskless Studio HTTP Routes (ETag, HEAD direct, 302 headers, DOM & GSA
     assert.equal(loads.mock.callCount(), 2);
   });
 
+  registerStudioSaveCases(createStudioTestEnv);
+  registerPreviewMemoryCases(createStudioTestEnv);
   it('accepts ordered web edits even without patch storage and keeps semantic execution behind programmatic entry points', async t => {
     const env = createStudioTestEnv();
     const {projectId} = await env.workspace.createProject(env.auth);
@@ -1845,7 +1822,16 @@ describe('Diskless Studio HTTP Routes (ETag, HEAD direct, 302 headers, DOM & GSA
     // Product routes: /motion-api/projects, /motion-api/sessions, /motion-api/project-archives
     const listProjects = await env.projectsApp.request('/motion-api/projects');
     assert.equal(listProjects.status, 200);
+    assert.equal(listProjects.headers.get('cache-control'), 'private, no-store');
+    assert.equal(listProjects.headers.get('vary'), 'Cookie, Authorization');
+    assert.equal(listProjects.headers.get('etag'), null);
     assert.equal(((await listProjects.json()) as { projects: unknown[] }).projects.length, 1);
+
+    const conditionalListProjects = await env.projectsApp.request('/motion-api/projects', {
+      headers: { 'If-None-Match': '*' },
+    });
+    assert.equal(conditionalListProjects.status, 200);
+    assert.equal(((await conditionalListProjects.json()) as { projects: unknown[] }).projects.length, 1);
 
     const createSess = await env.sessionsApp.request('/motion-api/sessions', {
       method: 'POST',

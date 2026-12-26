@@ -1,3 +1,5 @@
+import { localRuntimeSourceFiles } from '../scripts/local-package-manifest.mjs';
+import { verifyStudioClips } from './studio-package-media.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { access, cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -38,15 +40,19 @@ try {
   const origin = 'http://127.0.0.1:' + server.address().port;
   const integration = await (await fetch(origin + '/api/integration')).json();
   const guide = await (await fetch(origin + '/connect/guide?host=codex')).text();
+  // Anonymous loopback clients only see read tools. Validate the full legacy registry in this temporary workspace.
+  const { McpTokenStore } = await import(${url('gateway/mcp-http.ts')});
+  const { token } = await new McpTokenStore(store.directory).create('Package test', 'admin', origin + '/mcp');
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer ' + token };
   const initRes = await fetch(origin + '/mcp', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', clientInfo: { name: 'codex', version: '1.0' }, capabilities: {} } }),
   });
   const sessionId = initRes.headers.get('mcp-session-id');
   const listRes = await fetch(origin + '/mcp', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}) },
+    headers: { ...headers, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}) },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
   });
   const listed = await listRes.json();
@@ -185,6 +191,28 @@ test('release packaging rejects floating npm versions, lock drift, unpinned nati
   assert.throws(() => checkReleaseLocks(pkg, lock, unpinned), /SHA256/);
   const browser = structuredClone(runtime); browser.chromium = '1.2.3.4';
   assert.throws(() => checkReleaseLocks(pkg, lock, browser), /Browser must match/);
+});
+
+test('checkReleaseLocks accepts pinned npm package aliases and rejects floating or mismatched aliases', async () => {
+  const pkg = await json('package.json'), lock = await json('package-lock.json'), runtime = await json('scripts/runtime-lock.json');
+  const pinned = structuredClone(pkg), pinnedLock = structuredClone(lock);
+  for (const group of ['dependencies', 'devDependencies']) {
+    for (const [name, version] of Object.entries(pinned[group] || {})) {
+      if (typeof version === 'string' && /^[\^~]/.test(version)) {
+        const resolved = pinnedLock.packages['node_modules/' + name].version;
+        pinned[group][name] = resolved;
+        pinnedLock.packages[''][group][name] = resolved;
+      }
+    }
+  }
+  checkReleaseLocks(pinned, pinnedLock, runtime);
+  const floatingAlias = structuredClone(pinned), floatingAliasLock = structuredClone(pinnedLock);
+  floatingAlias.devDependencies['open-design-ui-tabs'] = 'npm:open-design-ui@^0.2.2';
+  floatingAliasLock.packages[''].devDependencies['open-design-ui-tabs'] = 'npm:open-design-ui@^0.2.2';
+  assert.throws(() => checkReleaseLocks(floatingAlias, floatingAliasLock, runtime), /exact npm/);
+  const wrongTargetLock = structuredClone(pinnedLock);
+  wrongTargetLock.packages['node_modules/open-design-ui-tabs'].name = 'other-ui';
+  assert.throws(() => checkReleaseLocks(pinned, wrongTargetLock, runtime), /Resolved npm package/);
 });
 
 test('test npm artifacts contain their application, locked manifest and no bundled native runtime', { timeout: 180_000 }, async () => {
@@ -362,8 +390,13 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     }
     assert(!entryPaths.some(parts => parts.some(part => part.startsWith('.env'))), 'Environment files must not ship');
     assert(!entryPaths.some(parts => parts.includes('.motion-data')), 'Workspace data must not ship');
-    const nonRuntimePackageEntries = entryNames.filter(file => !file.startsWith('packages/multimodal-models/src/') && !/^templates\/games\/[^/]+\/src\//.test(file)).join('\n');
-    assert(!/(^|\/)(tests|src)\//.test(nonRuntimePackageEntries), 'Development sources and fixtures must not ship');
+    for (const file of entryNames) {
+      if (file.endsWith('/')) continue;
+      assert(!/(^|\/)tests\//.test(file), 'Test fixtures must not ship: ' + file);
+      if (!/(^|\/)src\//.test(file) || localRuntimeSourceFiles.includes(file)) continue;
+      assert(/^packages\/(multimodal-models|opengame-sdk)\/src\/|^templates\/games\/[^/]+\/src\//.test(file),
+        'Unexpected development source: ' + file);
+    }
     for (const script of ['measure_frame.mjs', 'register_motion.py', 'measure_motion.py', 'observe_marks.py', 'vision-tools.mjs']) {
       const filename = 'skills/openmotion-video/scripts/' + script;
       assert(entries.includes(filename), 'Missing recreation helper: ' + script);
@@ -375,12 +408,7 @@ test('test npm artifacts contain their application, locked manifest and no bundl
     assert.doesNotMatch(entries, /studio\/build\/editor-assets\/three-js-.*\.webp/);
     assert.doesNotMatch(entries, /studio\/(?:public|build)\/editor-assets\/epm-/);
     const studioClips = entries.match(/studio\/build\/[^\r\n]*\.(?:mp4|webm|gif)$/gm) ?? [];
-    assert.equal(studioClips.length, 2, 'Only the offline MCP handbook demonstrations may ship');
-    for (const name of ['studio-editing', 'template-brief']) {
-      const clip = studioClips.find(file => new RegExp(`^studio/build/editor-assets/${name}-[\\w-]+\\.mp4$`).test(file));
-      assert(clip, `Missing offline MCP handbook clip: ${name}`);
-      assert.deepEqual(await readFile(path.join(application, clip)), await readFile(`studio/src/motion/mcp-gallery/${name}.mp4`));
-    }
+    await verifyStudioClips(studioClips, application);
     assert(entries.includes('studio/skill-cover-attribution.md'));
     assert(entries.includes('scripts/inline-onboarding.mjs'));
     assert(entries.includes('mcp-ui/template-recommendations/inline.fragment.html'));

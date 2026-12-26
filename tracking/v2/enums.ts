@@ -90,16 +90,11 @@ export type V2WorkspaceType = (typeof V2_WORKSPACE_TYPES)[number];
 export const V2_STUDIOS = ['game', 'motion', 'design', 'super_agent', 'none'] as const;
 export type V2Studio = (typeof V2_STUDIOS)[number];
 
-export const V2_WORK_TYPES = [
-  'game',
-  'motion',
-  'prototype',
-  'ppt',
-  'website',
-  'design',
-  'other',
-  'none',
-] as const;
+/** Platform marker for events outside any work or studio; a missing value is an attribution gap. */
+export const V2_ATTRIBUTION_SCOPES = ['platform'] as const;
+export type V2AttributionScope = (typeof V2_ATTRIBUTION_SCOPES)[number];
+
+export const V2_WORK_TYPES = ['game', 'motion', 'prototype', 'ppt', 'website', 'design', 'other', 'none'] as const;
 export type V2WorkType = (typeof V2_WORK_TYPES)[number];
 
 export const V2_DEVICE_TYPES = ['desktop', 'mobile', 'tablet', 'unknown'] as const;
@@ -196,16 +191,9 @@ export const V2_PAGE_SCENES = [
   'overview',
   'search',
   'other',
-  'image',
-  'audio',
-  'website',
-  'deck',
-  'document',
-  'coding',
-  'research',
-  'visualization',
-  'workflows',
-  'model_hub',
+  'image', 'audio', 'website', 'deck', 'document',
+  'prototype', 'mobile_app', 'poster', 'web_clone', 'live_artifact', 'webgl',
+  'coding', 'research', 'visualization', 'workflows', 'model_hub', 'plugins',
 ] as const;
 export type V2PageScene = (typeof V2_PAGE_SCENES)[number];
 
@@ -292,8 +280,7 @@ export const V2_AREAS = [
   'assets_library',
   'render_queue',
   'media_generator',
-  'feedback_card',
-  'offer_card',
+  'feedback_card', 'offer_card', 'plugins_library',
 ] as const;
 export type V2Area = string;
 
@@ -404,12 +391,10 @@ export const V2_ELEMENTS = [
   'random_inspiration',
   'use_preset',
   'remix_style',
-  'new_task',
-  'select_task',
-  'toggle_sidebar',
-  'brand_logo',
-  'open_account',
-  'toggle_theme',
+  // Workspace navigation
+  'new_task', 'select_task', 'toggle_sidebar', 'brand_logo',
+  'github_link', 'nav_explore', 'nav_mcp', 'nav_studio', 'nav_media',
+  'open_account', 'toggle_theme',
   'approve_action',
   'always_allow_action',
   'reject_action',
@@ -452,8 +437,7 @@ export const V2_ELEMENTS = [
   'toggle_setting',
   'manage_api_tokens',
   'cursor_deeplink',
-  'card',
-  'open_external',
+  'card', 'open_external', 'install_plugin', 'design_module_select', 'design_format_select', 'image_scene_select', 'open_history', 'slide_select', 'detail_previous', 'detail_next',
 ] as const;
 export type V2Element = string;
 
@@ -467,23 +451,10 @@ export const V2_NAV_TARGETS = [
 export type V2NavTarget = string;
 
 export const V2_OPTION_VALUES = [
-  'all',
-  'game',
-  'motion',
-  'video',
-  'design',
-  'ppt',
-  'prototype',
-  'website',
-  'template',
-  'skill',
-  'community',
-  'latest',
-  'popular',
-  'trending',
-  'recommended',
-  'likes',
-  'plays',
+  'all', 'game', 'motion', 'video', 'design', 'ppt', 'prototype', 'website',
+  'image', 'html', 'mobile_app', 'deck', 'document', 'poster', 'web_clone', 'live_artifact', 'webgl',
+  'text_to_image', 'image_edit', 'remove_background', 'relight', 'image_blend',
+  'template', 'skill', 'community', 'latest', 'popular', 'trending', 'recommended', 'likes', 'plays',
   'on',
   'off',
   'like_add',
@@ -526,8 +497,7 @@ export const V2_OPTION_VALUES = [
   'product_promos',
   'explainers',
   'product_ads',
-  'brand_covers',
-  'motion_techniques',
+  'brand_covers', 'motion_techniques', 'mcp', 'prev', 'next', 'preview_new_tab', 'use_with_agent', 'expand_marketing_kit', 'product_photo', 'style_template', 'quick_hero', 'short_video', 'social_seed', 'storefront', 'all_channel', 'launch_x', 'auto', 'style_studio', 'style_luxury', 'style_bold', 'style_lifestyle', 'marketing_campaign', '2k', '4k', '8k', '1440p', '2160p',
 ] as const;
 export type V2OptionValue = string;
 
@@ -613,7 +583,7 @@ export const V2_TURN_FAILURE_CODES = [
   'context_overflow',
   'tool_execution_failed',
   'delivery_failed',
-  'policy_blocked',
+  'policy_blocked', 'input_policy_rejected', 'output_policy_rejected',
   'timeout',
   'internal_error',
   'unknown_error',
@@ -701,7 +671,7 @@ export const V2_GENERATION_FAILURE_CODES = [
   'insufficient_balance',
   'entitlement_required',
   'byok_auth_failed',
-  'policy_blocked',
+  'policy_blocked', 'input_policy_rejected', 'output_policy_rejected',
   'rate_limited',
   'queue_full',
   'upstream_error',
@@ -823,12 +793,9 @@ export const V2_WORK_SUB_CATEGORIES = [
   'explainer',
   'ui_showcase',
   'brand_intro',
-  // PPT / Prototype / Website / Design
-  'pitch_deck',
-  'landing_page',
-  'web_app',
-  'poster_banner',
-  'other',
+  // PPT / Prototype / Website / Design (`pitch_deck` retained for schema-lock compatibility; emit `deck` for slides)
+  'prototype', 'mobile_app', 'deck', 'document', 'web_clone', 'live_artifact', 'webgl', 'image_design',
+  'pitch_deck', 'landing_page', 'web_app', 'poster_banner', 'other',
 ] as const;
 export type V2WorkSubCategory = (typeof V2_WORK_SUB_CATEGORIES)[number];
 
@@ -956,6 +923,7 @@ const ENUM_GROUP_SPECS: readonly EnumGroupSpec[] = [
   { group: 'env', scope: 'global', owner: 'shared', values: V2_ENVS, labels: { production: '生产环境', test: '测试环境', development: '开发环境' } },
   { group: 'workspace_type', scope: 'global', owner: 'shared', values: V2_WORKSPACE_TYPES, labels: { personal: '个人空间', team: '团队空间', none: '无空间/访客' } },
   { group: 'studio', scope: 'global', owner: 'opendesign', values: V2_STUDIOS, labels: { game: '游戏工作台', motion: '视频工作台', design: '设计工作台', super_agent: '综合助手', none: '非工作台' } },
+  { group: 'attribution_scope', scope: 'global', owner: 'opendesign', values: V2_ATTRIBUTION_SCOPES },
   { group: 'work_type', scope: 'global', owner: 'opendesign', values: V2_WORK_TYPES, labels: { game: '游戏', motion: '视频/动效', prototype: '原型', ppt: '演示文稿', website: '网页', design: '平面设计', other: '其他', none: '无作品' } },
   { group: 'device_type', scope: 'global', owner: 'shared', values: V2_DEVICE_TYPES, labels: { desktop: '桌面端', mobile: '手机', tablet: '平板', unknown: '未知' } },
   { group: 'outcome', scope: 'global', owner: 'shared', values: V2_OUTCOMES, labels: { success: '成功', failure: '失败', cancelled: '取消', lost: '超时丢失' } },

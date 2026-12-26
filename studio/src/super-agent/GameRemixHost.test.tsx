@@ -4,14 +4,14 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GameCard } from '../../../shared/game-contract';
 import { I18nProvider } from '../i18n/I18n';
-import { gameApi, resolveGameFrameUrl } from '../motion/game/gameCatalog';
+import { gameApi, resolveGameFrameUrl } from '../motion/game/gameCatalogRuntime';
 import { defaultSelection, finishAgentEdit, resetGameSkinsForTest, resolveRemixOutputRevision, startAgentEdit } from '../motion/game/gameSkins';
 import { setPrivateSwrIdentity } from '../motion/swrCache';
 import { setCachedCloudDisklessMode, setCloudAuthHint } from '../utils/cloudRuntime';
 import { GameRemixFrame, GameRemixHost } from './GameRemixHost';
 
-vi.mock('../motion/game/gameCatalog', async importOriginal => ({
-  ...(await importOriginal<typeof import('../motion/game/gameCatalog')>()),
+vi.mock('../motion/game/gameCatalogRuntime', async importOriginal => ({
+  ...(await importOriginal<typeof import('../motion/game/gameCatalogRuntime')>()),
   resolveGameFrameUrl: vi.fn(async () => 'about:blank'),
 }));
 vi.mock('../motion/game/gameTracking', () => ({
@@ -63,6 +63,33 @@ describe('editing an owned Shelf Remix', () => {
     setCloudAuthHint(null);
     setPrivateSwrIdentity(null);
     setCachedCloudDisklessMode(null);
+  });
+
+  it.each([false, true])('matches the remix sandbox to the resolved preview origin (isolated=%s)', async isolated => {
+    const template = { ...card.remix!, id: 'custom-template', templatePublicationId: 'fixture-publication' };
+    const meta = document.createElement('meta');
+    meta.name = 'openmotion-preview-origin';
+    meta.content = 'https://preview.example.test';
+    const settings = window.happyDOM.settings;
+    const previous = settings.enableIframePageLoading;
+    settings.enableIframePageLoading = false;
+    if (isolated) document.head.append(meta);
+    try {
+      const origin = isolated ? meta.content : window.location.origin;
+      const url = new URL(card.playUrl.replace(card.id, template.id), origin);
+      vi.mocked(resolveGameFrameUrl).mockResolvedValueOnce(url.href);
+      await act(async () => root.render(<I18nProvider initialLocale="en">
+        <GameRemixFrame gameId={template.id} title="Preview" template={template}
+          selection={defaultSelection(template)} revision="fixture" reloadKey={0} />
+      </I18nProvider>));
+      const frame = container.querySelector<HTMLIFrameElement>('[data-testid="game-skin-frame"]')!;
+      expect(new URL(frame.src).origin).toBe(origin);
+      expect(frame.sandbox.contains('allow-scripts')).toBe(true);
+      expect(frame.sandbox.contains('allow-same-origin')).toBe(isolated);
+    } finally {
+      meta.remove();
+      settings.enableIframePageLoading = previous;
+    }
   });
 
   it('retries a pending public remix template grant after an account transition', async () => {

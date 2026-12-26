@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { isCurrentPrivateStorageEpoch } from './swrCache';
 import { Button } from 'open-design-ui/button';
 import { RemixIcon } from '../icons/RemixIcons';
 import { useI18n } from '../i18n/I18n';
@@ -9,6 +10,7 @@ import * as tracking from './pageTracking';
 import {
   AUTH_PENDING_DRAFT_CHANGED_EVENT,
   AUTH_RECOVERY_EVENT,
+  PENDING_DRAFT_TTL_MS,
   clearAuthPendingDraft,
   consumeAuthCancelledFromUrl,
   currentReturnToPath,
@@ -22,11 +24,14 @@ import {
   type AuthPendingDraft,
   type AuthRecoveryDetail,
 } from './authRecoveryStore';
+import { publicUrl } from '../utils/publicBase';
 
 export * from './authRecoveryStore';
 
 export interface AuthRecoveryNoticeProps {
   readonly signedIn?: boolean;
+  readonly opening?: { draft: AuthPendingDraft; epoch: number } | null;
+  readonly onDismissOpening?: () => void;
   readonly onRetry?: () => void;
   readonly onResumePendingDraft?: (draft: AuthPendingDraft) => Promise<boolean> | boolean;
   readonly onLoginNavigate?: (url: string) => void;
@@ -44,17 +49,29 @@ export interface AuthRecoveryNoticeProps {
  */
 export function AuthRecoveryNotice({
   signedIn = true,
+  opening,
+  onDismissOpening,
   onRetry,
   onResumePendingDraft,
   onLoginNavigate,
 }: AuthRecoveryNoticeProps) {
   const { t } = useI18n();
   const [recovery, setRecovery] = useState<AuthRecoveryDetail | null>(null);
-  const [pendingDraft, setPendingDraft] = useState<AuthPendingDraft | null>(() => {
+  const [storedDraft, setPendingDraft] = useState<AuthPendingDraft | null>(() => {
     const draft = readAuthPendingDraft();
     restoreHomeDraftIfMissing(draft);
     return draft;
   });
+  const pendingDraft = recovery ? storedDraft : opening?.draft ?? storedDraft;
+  const openingDeadline = opening ? opening.draft.savedAt + PENDING_DRAFT_TTL_MS : null;
+  useEffect(() => {
+    if (openingDeadline === null || !onDismissOpening) return;
+    const remaining = openingDeadline - Date.now();
+    if (remaining <= 0) return onDismissOpening();
+    const timer = window.setTimeout(onDismissOpening, remaining);
+    return () => window.clearTimeout(timer);
+  }, [openingDeadline, onDismissOpening]);
+  const submitting = useRef(false);
   const [resuming, setResuming] = useState(false);
 
   useEffect(() => {
@@ -114,13 +131,13 @@ export function AuthRecoveryNotice({
         projectId: pendingDraft?.projectId,
       });
     }
-    const url = buildLoginUrl(targetReturnTo);
+    const url = buildLoginUrl(targetReturnTo, tracking.reportSignInClick('session_expired_401', 'banner'));
     if (onLoginNavigate) {
       onLoginNavigate(url);
     } else if (isDesktopApp()) {
       void startDesktopBrowserLogin({ loginUrl: url, returnTo: targetReturnTo });
     } else {
-      window.location.assign(url);
+      window.location.assign(publicUrl(url));
     }
   }, [recovery, pendingDraft, onLoginNavigate]);
 
@@ -136,23 +153,30 @@ export function AuthRecoveryNotice({
   }, [onRetry]);
 
   const handleResumeDraft = useCallback(async () => {
-    if (!pendingDraft || resuming || !matchesAuthReturnPath(pendingDraft.returnTo)) return;
+    if (!pendingDraft || submitting.current || !matchesAuthReturnPath(pendingDraft.returnTo)) return;
+    // Background timers can run late. Check the deadline again before any write.
+    if ((openingDeadline !== null && Date.now() >= openingDeadline) ||
+        (opening && !isCurrentPrivateStorageEpoch(opening.epoch))) return onDismissOpening?.();
+    submitting.current = true;
     setResuming(true);
     try {
       const ok = onResumePendingDraft ? await onResumePendingDraft(pendingDraft) : true;
-      if (ok) {
+      if (ok && opening) onDismissOpening?.();
+      else if (ok) {
         clearAuthPendingDraft();
         setPendingDraft(null);
       }
     } finally {
+      submitting.current = false;
       setResuming(false);
     }
-  }, [pendingDraft, resuming, onResumePendingDraft]);
+  }, [pendingDraft, opening, openingDeadline, onDismissOpening, onResumePendingDraft]);
 
   const handleDiscardDraft = useCallback(() => {
+    if (opening) return onDismissOpening?.();
     clearAuthPendingDraft();
     setPendingDraft(null);
-  }, []);
+  }, [opening, onDismissOpening]);
 
   if (recovery) {
     const isUnavailable = recovery.kind === 'auth_unavailable';

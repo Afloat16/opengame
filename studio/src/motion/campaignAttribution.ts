@@ -1,11 +1,14 @@
+import { siteOrigin } from './navigationUrls';
 import { appendStudioReturnPage } from './billingReturn';
 import { appendLandingAttribution } from '../../../tracking/browser-attribution';
 import { useCallback, useEffect, useState } from 'react';
-import { attributedEntryId, buildPlacementId, currentProductId, type MonetizationModality } from '../../../shared/product-identity';
+import { attributedEntryId, buildPlacementId, currentProductId, directAttributedBillingUrl, type MonetizationModality } from '../../../shared/product-identity';
+import { toPlacementContext } from '../../../shared/template-attribution';
 import type { EntitlementHookId } from '../../../tracking/events.ts';
+import { pricingLocalePrefix } from '../../../shared/pricing-locales';
 import { isDesktopApp } from '../utils/platformHost';
 import { getCachedCloudDisklessMode } from '../utils/cloudRuntime';
-import { getHostedSubscriptionAccount, type HostedSubscriptionAccount } from './accountOffer';
+import { buildCloudSubscriptionUrl, getHostedSubscriptionAccount, type HostedSubscriptionAccount } from './accountOffer';
 import { resolveTemplateAttribution } from './entitlementAttribution';
 import { appendV2CheckoutParams } from './trackingV2';
 import type { ExploreFilters } from './workspacePageRouting';
@@ -104,12 +107,12 @@ export function yearEndHeroActive(now = Date.now()): boolean {
 
 export const COUNTDOWN_CYCLE_SECONDS = 12 * 60 * 60; // 12h rolling cycle anchored at 2026-12-10 17:00 +08:00
 
-function readRollingCountdown(endsAt: number, now = Date.now()) {
+export function readRollingCountdown(endsAt: number, now = Date.now(), startsAt = BLACK_FRIDAY_STARTS_AT) {
   const remainingMs = Math.max(0, endsAt - now);
   if (remainingMs <= 0) {
     return { hours: '00', minutes: '00', seconds: '00', datetime: 'PT00H00M00S' };
   }
-  const elapsedSec = Math.floor((now - BLACK_FRIDAY_STARTS_AT) / 1000);
+  const elapsedSec = Math.floor((now - startsAt) / 1000);
   const inCycleSec = ((elapsedSec % COUNTDOWN_CYCLE_SECONDS) + COUNTDOWN_CYCLE_SECONDS) % COUNTDOWN_CYCLE_SECONDS;
   const cycleRemaining = COUNTDOWN_CYCLE_SECONDS - 1 - inCycleSec;
   const untilEndSec = Math.floor((remainingMs - 1) / 1000);
@@ -190,6 +193,8 @@ export type ExploreCampaign = ReturnType<typeof useExploreCampaign>;
 export const shouldShowBlackFridayBanner = () => blackFridayActive() && !bannerDismissedToday();
 
 /** Where the click happened: top banner, header Pricing, or a monetization gate/touchpoint. */
+export const studioFreeGateSource = 'opengame_studio_free_gate';
+
 export type CampaignEntrySource =
   | 'openmotion_onetap'
   | 'openmotion_bf_banner'
@@ -202,14 +207,15 @@ export type CampaignEntrySource =
   | 'opengame_balance_gate'
   | 'opengame_concurrency_gate'
   | 'opengame_resolution_gate'
-  | 'opengame_studio_free_gate'
+  | typeof studioFreeGateSource
   | 'opengame_agent_upgrade'
   | 'opengame_agent_tier_upgrade'
   | 'opengame_agent_billing_attention'
   | 'opengame_publish_unlisted'
   | 'opengame_model_hub_bf_pill'
   | 'opengame_explore_bf_hero'
-  | 'opengame_explore_bf_grid';
+  | 'opengame_explore_bf_grid'
+  | 'balance_gate';
 
 /** Product-scoped entry source for shared Studio chrome (One Tap, Black Friday banner, header Pricing). */
 export function productCampaignSource(kind: 'onetap' | 'bf_banner' | 'yearend_modal' | 'header_pricing'): CampaignEntrySource {
@@ -237,19 +243,26 @@ const entrySourceHookId: Record<CampaignEntrySource, EntitlementHookId> = {
   opengame_model_hub_bf_pill: 'model_hub_bf_pill',
   opengame_explore_bf_hero: 'explore_bf_hero',
   opengame_explore_bf_grid: 'explore_bf_grid',
+  balance_gate: 'balance_gate_topup',
 };
 
 /** Every Pricing link source, for checks that must cover each campaign and upgrade entry. */
 export const CAMPAIGN_ENTRY_SOURCES = Object.keys(entrySourceHookId) as CampaignEntrySource[];
 
+/** Product-owned unlisted publish upgrade source without repeating a product token in shell components. */
+export const publishUnlistedSource: CampaignEntrySource =
+  CAMPAIGN_ENTRY_SOURCES.find(source => entrySourceHookId[source] === 'game_publish_unlisted_upgrade')!;
+
+export const CAMPAIGN_MODAL_STUDIO = 'super_agent';
+
 const defaultStudioForSource: Record<CampaignEntrySource, string> = {
   openmotion_onetap: 'header',
   openmotion_bf_banner: 'header',
-  openmotion_yearend_modal: 'explore',
+  openmotion_yearend_modal: CAMPAIGN_MODAL_STUDIO,
   openmotion_header_pricing: 'header',
   opengame_onetap: 'header',
   opengame_bf_banner: 'header',
-  opengame_yearend_modal: 'explore',
+  opengame_yearend_modal: CAMPAIGN_MODAL_STUDIO,
   opengame_header_pricing: 'header',
   opengame_balance_gate: 'unknown',
   opengame_concurrency_gate: 'unknown',
@@ -262,15 +275,22 @@ const defaultStudioForSource: Record<CampaignEntrySource, string> = {
   opengame_model_hub_bf_pill: 'model_hub',
   opengame_explore_bf_hero: 'explore',
   opengame_explore_bf_grid: 'explore',
+  balance_gate: 'super_agent',
 };
 
 export type CampaignPricingContext = {
   hookId?: EntitlementHookId;
   studioId?: string;
   modality?: MonetizationModality;
+  placementId?: string;
   gameId?: string;
   templateId?: string;
-  recommendedPlan?: 'plus' | 'pro' | 'max';
+  hubId?: string;
+  skillId?: string;
+  subGate?: string;
+  recommendedPlan?: 'plus' | 'pro' | 'max' | 'ultra';
+  billingCycle?: 'monthly' | 'yearly';
+  utmContent?: string;
   at?: Date;
   campaign?: boolean;
   campaignId?: string;
@@ -282,11 +302,8 @@ export type CampaignPricingContext = {
   account?: HostedSubscriptionAccount | null;
 };
 
-/** The public Pricing site for desktop and local builds. Hosted web builds never link it directly. */
-const PUBLIC_PRICING_URL = { en: 'https://open-design.ai/pricing/', zh: 'https://open-design.ai/zh/pricing/' } as const;
-
 function pricingTargetPath(locale: string | undefined) {
-  return (locale ?? '').startsWith('zh') ? '/zh/pricing' : '/pricing';
+  return `${pricingLocalePrefix(locale)}/pricing`;
 }
 
 /**
@@ -344,7 +361,7 @@ export function campaignPricingUrl(
   entryId: string,
   atOrContext?: Date | CampaignPricingContext,
   campaignOverride?: boolean,
-  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId'>,
+  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId' | 'hubId' | 'skillId' | 'subGate' | 'placementId'>,
 ) {
   const direct = publicCampaignPricingUrl(locale, source, entryId, atOrContext, campaignOverride, contextOverride);
   const context = atOrContext instanceof Date ? undefined : atOrContext;
@@ -358,40 +375,111 @@ function publicCampaignPricingUrl(
   entryId: string,
   atOrContext?: Date | CampaignPricingContext,
   campaignOverride?: boolean,
-  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId'>,
+  contextOverride?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId' | 'hubId' | 'skillId' | 'subGate' | 'placementId'>,
 ) {
   const isDate = atOrContext instanceof Date;
   const context: CampaignPricingContext | undefined = isDate ? contextOverride : (atOrContext ?? contextOverride);
   const at = isDate ? atOrContext : (context?.at ?? new Date());
   const campaignId = context?.campaignId ?? YEAR_END_CAMPAIGN;
   const campaign = context?.campaignId ? true : (campaignOverride ?? context?.campaign ?? blackFridayActive(at.getTime()));
-  const { gameId, templateId } = resolveTemplateAttribution(context) ?? {};
-  const url = new URL((locale ?? '').startsWith('zh') ? PUBLIC_PRICING_URL.zh : PUBLIC_PRICING_URL.en);
+  const { gameId, templateId, hubId, skillId } = resolveTemplateAttribution(context) ?? {};
+  const effectiveHookId = context?.hookId ?? entrySourceHookId[source];
+  const customPlacementId = context?.placementId?.trim();
+  const placementId =
+    customPlacementId && /^[A-Za-z0-9_-]{1,128}$/.test(customPlacementId)
+      ? customPlacementId
+      : buildPlacementId(
+          'gui',
+          'studio',
+          context?.studioId ?? defaultStudioForSource[source],
+          context?.modality ?? 'all',
+          toPlacementContext({ gameId, templateId, hubId, skillId, subGate: context?.subGate }),
+        );
+  const url = new URL(pricingTargetPath(locale) + '/', siteOrigin());
   const searchParams = new URLSearchParams({
     od_origin: currentProductId(),
-    od_entry_source: entrySourceHookId[source],
+    od_entry_source: effectiveHookId,
     od_entry_id: attributedEntryId(entryId),
     od_entry_at: at.toISOString(),
-    od_placement_id: buildPlacementId(
-      'gui',
-      'studio',
-      context?.studioId ?? defaultStudioForSource[source],
-      context?.modality ?? 'all',
-    ),
+    od_placement_id: placementId,
     ...(campaign ? { od_campaign_id: campaignId } : {}),
-    ...(context?.recommendedPlan ? { plan: context.recommendedPlan } : {}),
+    ...(context?.recommendedPlan ? { plan: context.recommendedPlan, plan_id: context.recommendedPlan } : {}),
+    ...(context?.billingCycle ? { interval: context.billingCycle, billing_interval: context.billingCycle, billing_cycle: context.billingCycle } : {}),
     ...(gameId ? { game_id: gameId } : {}),
     ...(templateId ? { template_id: templateId } : {}),
+    ...(hubId ? { hub_id: hubId } : {}),
   });
   appendLandingAttribution(searchParams);
+  if (context?.utmContent?.trim() && !searchParams.has('utm_content')) {
+    searchParams.set('utm_content', context.utmContent.trim());
+  }
   appendV2CheckoutParams(searchParams, {
-    hookId: context?.hookId ?? entrySourceHookId[source],
+    hookId: effectiveHookId,
     entryId,
     studio: context?.studioId ?? defaultStudioForSource[source],
     workType: context?.modality === 'video' ? 'motion' : context?.studioId === 'game' ? 'game' : undefined,
     persistAuthContext: context?.persistAuthContext,
   });
   url.search = searchParams.toString();
+  return url.toString();
+}
+
+/**
+ * Direct one-time credits recharge URL (`billing=recharge`), routed through same-origin
+ * `/auth/upgrade-handoff` on hosted Cloud Web and falling back to direct attributed billing URL
+ * in local/dev/desktop builds.
+ */
+export function campaignRechargeUrl(
+  source: CampaignEntrySource,
+  entryId: string,
+  context?: Pick<
+    CampaignPricingContext,
+    'hookId' | 'studioId' | 'modality' | 'gameId' | 'templateId' | 'placementId' | 'persistAuthContext' | 'account'
+  >,
+): string {
+  const hookId = context?.hookId ?? entrySourceHookId[source];
+  const studioId = context?.studioId ?? defaultStudioForSource[source];
+  const modality = context?.modality ?? 'all';
+  const account = context && 'account' in context ? context.account : getHostedSubscriptionAccount();
+  if (usesHostedPricingHandoff(account)) {
+    return buildCloudSubscriptionUrl(
+      {
+        hookId,
+        entryId,
+        studioId,
+        modality,
+        ...(context?.gameId ? { gameId: context.gameId } : {}),
+        ...(context?.templateId ? { templateId: context.templateId } : {}),
+      },
+      account,
+      {
+        requireAuth: true,
+        loginForGuest: true,
+        billing: 'recharge',
+        persistAuthContext: context?.persistAuthContext ?? false,
+        ...(context?.placementId ? { placementId: context.placementId } : {}),
+      },
+    );
+  }
+  const direct = directAttributedBillingUrl({
+    target: 'r',
+    entryId,
+    channel: 'gui',
+    host: 'studio',
+    touchpoint: hookId,
+    studioId,
+    modality,
+    ...(context?.placementId ? { placementId: context.placementId } : {}),
+  });
+  const url = new URL(direct);
+  appendLandingAttribution(url.searchParams);
+  appendV2CheckoutParams(url.searchParams, {
+    hookId,
+    entryId,
+    studio: studioId,
+    workType: modality === 'video' ? 'motion' : studioId === 'game' ? 'game' : undefined,
+    persistAuthContext: context?.persistAuthContext,
+  });
   return url.toString();
 }
 
@@ -404,13 +492,26 @@ export function campaignPricingHref(
   source: CampaignEntrySource,
   entryId: string,
   useUpgradeHandoff: boolean,
-  signedInBinding?: PricingHandoffBinding & { persistAuthContext?: boolean; studioId?: string },
+  signedInBinding?: PricingHandoffBinding & {
+    persistAuthContext?: boolean;
+    studioId?: string;
+    placementId?: string;
+    recommendedPlan?: 'plus' | 'pro' | 'max' | 'ultra';
+    billingCycle?: 'monthly' | 'yearly';
+  },
 ): string {
   const directContext: CampaignPricingContext | undefined =
-    signedInBinding?.persistAuthContext || signedInBinding?.studioId
+    signedInBinding?.persistAuthContext
+    || signedInBinding?.studioId
+    || signedInBinding?.placementId
+    || signedInBinding?.recommendedPlan
+    || signedInBinding?.billingCycle
       ? {
           ...(signedInBinding.persistAuthContext ? { persistAuthContext: true } : {}),
           ...(signedInBinding.studioId ? { studioId: signedInBinding.studioId } : {}),
+          ...(signedInBinding.placementId ? { placementId: signedInBinding.placementId } : {}),
+          ...(signedInBinding.recommendedPlan ? { recommendedPlan: signedInBinding.recommendedPlan } : {}),
+          ...(signedInBinding.billingCycle ? { billingCycle: signedInBinding.billingCycle } : {}),
         }
       : undefined;
   const direct = publicCampaignPricingUrl(locale, source, entryId, directContext);
@@ -422,15 +523,29 @@ export function campaignPricingHref(
  * console plans dialog (`/dashboard?billing=plan`) with the same `od_entry_source`, `od_entry_id` (product-prefixed) and
  * `od_placement_id` this entry's Pricing link carries.
  */
-export function campaignPlansAttribution(source: CampaignEntrySource, entryId: string, context?: Pick<CampaignPricingContext, 'studioId' | 'modality' | 'gameId' | 'templateId' | 'hookId'>) {
-  const { gameId, templateId } = resolveTemplateAttribution(context) ?? {};
+export function campaignPlansAttribution(
+  source: CampaignEntrySource,
+  entryId: string,
+  context?: Pick<
+    CampaignPricingContext,
+    'studioId' | 'modality' | 'placementId' | 'recommendedPlan' | 'billingCycle' | 'gameId' | 'templateId' | 'hubId' | 'skillId' | 'subGate' | 'campaignId' | 'hookId'
+  >,
+) {
+  const { gameId, templateId, hubId, skillId } = resolveTemplateAttribution(context) ?? {};
   return {
     hookId: context?.hookId ?? entrySourceHookId[source],
     entryId,
     studioId: context?.studioId ?? defaultStudioForSource[source],
     modality: context?.modality ?? 'all',
+    ...(context?.placementId ? { placementId: context.placementId } : {}),
+    ...(context?.recommendedPlan ? { recommendedPlan: context.recommendedPlan } : {}),
+    ...(context?.billingCycle ? { billingCycle: context.billingCycle } : {}),
     ...(gameId ? { gameId } : {}),
     ...(templateId ? { templateId } : {}),
+    ...(hubId ? { hubId } : {}),
+    ...(skillId ? { skillId } : {}),
+    ...(context?.subGate ? { subGate: context.subGate } : {}),
+    ...(context?.campaignId ? { campaignId: context.campaignId } : {}),
   };
 }
 

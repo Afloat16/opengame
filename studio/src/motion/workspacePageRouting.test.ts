@@ -2,7 +2,8 @@ import type { Model } from '../../../shared/gateway';
 import { isStandaloneSpaPath } from '../../../shared/spa-routes';
 import { isWorkspaceSettingsPage } from '../../../shared/workspace-url';
 import { creativeStudios, studioScenes, sceneDestination, modelDestination, mediaEditorDestination } from './creativeStudios';
-import { expect, it } from 'vitest';
+import { setCachedCloudDisklessMode } from '../utils/cloudRuntime';
+import { expect, it, vi } from 'vitest';
 import { isLegacyWorkspaceHref, readWorkspacePage, settingsSections, workspacePageHref } from './workspacePageRouting';
 
 it.each(settingsSections)('round-trips the %s destination without changing editor or host context', settings => {
@@ -445,6 +446,27 @@ it('round-trips ?game=<id> on /studios/game and clears it when navigating away',
   expect(workspacePageHref('http://localhost/?page=game&id=game-123', {})).toBe('/studios/game?game=game-123');
 });
 
+it('resolves Game aliases on cold loads and preserves the exact trial selection through refresh', () => {
+  const pin = '0bd9f6cf-b697-4abc-b984-cc38cccbaf25';
+  const search = '?mobile=1&lang=de&src=a%20b&src=c&templatePublicationId=' + pin;
+  expect(readWorkspacePage('', '', '/studios/game/shorts').notFound).toBe(true);
+  expect(readWorkspacePage('', '', '/studios/game/text-to-video').studio?.scene.id).toBe('text-to-video');
+  for (const prefix of ['/game', '/studios/game']) {
+    const url = prefix + '/play/lantern';
+    const initial = readWorkspacePage(search, '#preview', url);
+    expect(initial).toMatchObject({ gameId: 'lantern', gamePublicationId: pin, specialty: { id: 'game' } });
+    const href = workspacePageHref('http://localhost' + url + search + '#preview', {});
+    expect(href).toBe('/studios/game' + search + '&game=lantern#preview');
+    const canonical = new URL(href, 'http://localhost');
+    expect(readWorkspacePage(canonical.search, canonical.hash, canonical.pathname)).toEqual(initial);
+    expect(workspacePageHref(canonical.href, { gameId: 'next' })).not.toContain('templatePublicationId');
+    expect(readWorkspacePage('?game=first&game=second&id=old', '', prefix + '/app').gameId).toBe('first');
+    expect(readWorkspacePage('?game=&id=old', '', prefix + '/app').gameId).toBe('old');
+    expect(readWorkspacePage('?game=', '', prefix + '/app').gameId).toBeUndefined();
+    expect(readWorkspacePage('', '', prefix + '/app/explore')).toMatchObject({ explore: true, specialty: null });
+  }
+});
+
 it('round-trips the Game Studio template browse destination separately from game details', () => {
   const browseUrl = 'http://localhost/studios/game?view=templates';
   const parsed = readWorkspacePage('?view=templates', '', '/studios/game');
@@ -549,6 +571,18 @@ it.each(['/studios/game', '/agent?mode=game'])('round-trips News with overlays a
   expect(readWorkspacePage(url.search, '', url.pathname).gameNews).toBeUndefined();
 });
 
+it.each(['/agent', '/explore?entry=workspace'])('keeps the sidebar for image and video links from %s', source => {
+  for (const scene of ['text-to-image', 'image-to-video'] as const) {
+    const target = new URL(workspacePageHref(`http://localhost${source}`, {
+      studio: mediaEditorDestination(scene, 'selected-model'),
+    }), 'http://localhost');
+    expect(target.pathname).toBe(`/create/${scene}`);
+    expect(readWorkspacePage(target.search, '', target.pathname).studio).toMatchObject({
+      workspaceRail: true, model: 'selected-model', scene: { id: scene },
+    });
+  }
+});
+
 it('round-trips ?tab=community and ?hub= on image/video generators, keeps them across model changes, and drops mismatched modalities', () => {
   const imageHref = workspacePageHref('http://localhost/explore', {
     studio: mediaEditorDestination('text-to-image'),
@@ -602,4 +636,34 @@ it('round-trips ?tab=community and ?hub= on image/video generators, keeps them a
       studio: mediaEditorDestination('image-edit'),
     }),
   ).toBe('/create/image-edit');
+});
+
+it.each(['/cinema/text-to-video', '/create/text-to-video'])('opens Seedance 2.6 from %s', pathname => {
+  expect(readWorkspacePage('?tab=community&hub=seedance-2-6', '', pathname)).toMatchObject({
+    studioTab: 'community',
+    communityHub: 'seedance-2-6',
+    studio: { scene: { id: 'text-to-video' } },
+  });
+});
+
+it('opens the short drama preview from Create and clears it on studio navigation', () => {
+  const source = 'http://localhost/agent?mode=motion';
+  const preview = new URL(workspacePageHref(source, { shortDrama: true, templates: false }), source);
+  expect(preview.pathname).toBe('/short-drama');
+  expect(readWorkspacePage(preview.search, '', preview.pathname)).toMatchObject({
+    shortDrama: true, superAgent: false, templates: false, notFound: false,
+  });
+  expect(workspacePageHref(preview.href, { motion: true })).toBe('/motion');
+});
+
+it('redirects legacy cloud model links to English for an unsupported browser locale', () => {
+  setCachedCloudDisklessMode(true);
+  vi.stubGlobal('navigator', { languages: ['nl-NL'] });
+  try {
+    expect(workspacePageHref('https://studio.test/model-hub/nano-banana-3?q=1#demo', {}))
+      .toBe('/en/models/nano-banana-3?q=1#demo');
+  } finally {
+    vi.unstubAllGlobals();
+    setCachedCloudDisklessMode(null);
+  }
 });

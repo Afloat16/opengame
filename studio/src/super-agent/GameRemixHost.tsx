@@ -2,6 +2,7 @@
 // player's look, numbers and hero picture applied. A template that declares no looks, and any game
 // that is not a remix copy, render unchanged.
 import { getCachedCloudDisklessMode, getCloudAuthHint, useCloudAccountEpoch, useIsKnownCloudGuest, usePrivateCacheEpoch } from '../utils/cloudRuntime';
+import { gameFetch, gameResourceUrl } from '../gameHostBoundary/api';
 import { getPrivateCacheEpoch, getPrivateStorageEpoch, getPrivateSwrIdentity, isCurrentPrivateStorageEpoch } from '../motion/swrCache';
 import { resolveGameCloudTarget } from './gamePublish/gamePublishEntry';
 import { GameStageOverrideContext } from '../motion/game/gameStageOverride';
@@ -10,13 +11,14 @@ import { Button } from 'open-design-ui/button';
 import { RemixIcon } from '../icons/RemixIcons';
 import { useI18n } from '../i18n/I18n';
 import { getMotionSignedIn } from '../motion/trackingContext';
-import { gameApi, isIsolatedGameFrame, resolveGameFrameUrl } from '../motion/game/gameCatalog';
+import { gameApi, isIsolatedGameFrame, resolveGameFrameUrl } from '../motion/game/gameCatalogRuntime';
 import {
   allParams, baseSkinId, buildRemixCustomization, defaultSelection, flushPendingRemixSaves, hasPendingRemixSaves,
   getRemixState, hydrateGameCopyFromServer, isOriginalSelection, lookFor, persistGameCopy, playQuery, readRemixSpec, remixEditRevision,
-  remixSaveAttempt, remixTemplateFor, setAiThemeThumb, setPendingMakeMine, setSkinSelection, updateGameCopy,
+  remixSaveAttempt, setAiThemeThumb, setPendingMakeMine, setSkinSelection, updateGameCopy,
   useRemixState, type GameRemixEvent, type GameSkinSelection, type GameSkinTemplate,
 } from '../motion/game/gameSkins';
+import { remixTemplateFor } from '../motion/game/gameSkinTemplates';
 import { REMIX_HOST_QUERY_PARAM } from '../../../shared/game-remix-inject';
 import { partFit } from '../motion/game/themeDrawing';
 import { reportGameRemixClick, reportGameRemixResult, reportGameRemixShown } from '../motion/game/gameTracking';
@@ -62,7 +64,7 @@ export function GameRemixFrame({ gameId, title, template, selection, revision, s
   const loadKey = `${privatePreviewEpoch}|${gameId}|${baseSkinId(template, selection.skinId)}|${revision}|${selectedRevision}|${template.templatePublicationId}|${reloadKey}|${retry}`;
   const path = useMemo(() => {
     const query = playQuery(template, selection);
-    return `/motion-api/games/${encodeURIComponent(gameId)}/play/index.html?${query ? `${query}&` : ''}${getCachedCloudDisklessMode() ? 'updatedAt' : 'rev'}=${encodeURIComponent(revision || String(reloadKey))}&r=${reloadKey}.${retry}&omViewportGuard=1&audioBridge=1&${REMIX_HOST_QUERY_PARAM}=1`;
+    return gameResourceUrl(`/motion-api/games/${encodeURIComponent(gameId)}/play/index.html?${query ? `${query}&` : ''}${getCachedCloudDisklessMode() ? 'updatedAt' : 'rev'}=${encodeURIComponent(revision || String(reloadKey))}&r=${reloadKey}.${retry}&omViewportGuard=1&audioBridge=1&${REMIX_HOST_QUERY_PARAM}=1`);
     // Numbers changed after load are posted to the running game instead of reloading it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadKey]);
@@ -82,7 +84,7 @@ export function GameRemixFrame({ gameId, title, template, selection, revision, s
     };
     const resolved = getCachedCloudDisklessMode() || template.templatePublicationId
       ? resolveGameFrameUrl(gameId, path, options)
-      : fetch(path).then(res => res.ok ? resolveGameFrameUrl(gameId, path) : Promise.reject(new Error(String(res.status))));
+      : gameFetch(path).then(res => res.ok ? resolveGameFrameUrl(gameId, path) : Promise.reject(new Error(String(res.status))));
     resolved
       .then(url => { if (live) setFrame({ key: loadKey, url }); })
       .catch(error => {

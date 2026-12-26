@@ -1,7 +1,7 @@
 import { Children, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { Button } from 'open-design-ui/button';
+import { Button } from 'open-design-ui-studio/button';
 import { useI18n } from '../i18n/I18n';
-import { RemixIcon } from '../icons/RemixIcons';
+import { RiArrowLeftSLine, RiArrowRightSLine } from 'open-design-ui-studio/icons';
 import '../../../packages/design-system/studio/discovery.css';
 
 type Props = {
@@ -55,7 +55,7 @@ export function HorizontalRail({ label, className = '', viewportClassName, selec
   useLayoutEffect(() => {
     if (selection === undefined) return;
     const list = viewport.current!;
-    const choice = list.querySelector('[aria-pressed="true"], [role="tab"][aria-selected="true"]');
+    const choice = list.querySelector('[aria-current="page"], [aria-pressed="true"], [role="tab"][aria-selected="true"]');
     if (!choice || !list.clientWidth) return;
     const bounds = list.getBoundingClientRect(), target = choice.getBoundingClientRect();
     const padding = getComputedStyle(list);
@@ -69,11 +69,16 @@ export function HorizontalRail({ label, className = '', viewportClassName, selec
     const list = viewport.current!;
     list.scrollBy({ left: direction * list.clientWidth * 0.8, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }
-  const arrow = (edge: 'left' | 'right') => <Button type="button" variant={plainArrows ? 'plain' : 'secondary'}
-    className={`${plainArrows ? 'om-nav-item' : 'om-button'} om-icon-button om-rail-arrow`} data-edge={edge}
-    aria-controls={id} aria-label={t(edge === 'left' ? 'Previous' : 'Next') + ' · ' + t(label)} onClick={() => scroll(edge === 'left' ? -1 : 1)}>
-    <RemixIcon name="arrow-right-s-line" mirrored={edge === 'left'} size={22} />
-  </Button>;
+  const arrow = (edge: 'left' | 'right') => <Button
+    type="button"
+    variant={plainArrows ? 'ghost' : 'secondary'}
+    icon={edge === 'left' ? <RiArrowLeftSLine /> : <RiArrowRightSLine />}
+    className="om-rail-arrow"
+    data-edge={edge}
+    aria-controls={id}
+    aria-label={t(edge === 'left' ? 'Previous' : 'Next') + ' · ' + t(label)}
+    onClick={() => scroll(edge === 'left' ? -1 : 1)}
+  />;
   return <div className={'om-horizontal-rail ' + className} data-plain-arrows={plainArrows || undefined}>
     <div id={id} ref={viewport} className={'om-rail-viewport om-overflow-fade ' + viewportClassName} data-fade-start={edges.left || undefined} data-fade-end={edges.right || undefined} tabIndex={-1} role="group" aria-label={t(label)}>{children}</div>
     {edges.left && arrow('left')}

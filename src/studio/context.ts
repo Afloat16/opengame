@@ -1,3 +1,4 @@
+import type { PublicBase } from '../../shared/public-base.ts';
 import type { Context } from 'hono';
 import {
   ROLE_RANK,
@@ -10,7 +11,8 @@ import {
   type PatScope,
   type WorkspaceRole,
 } from '../contracts/auth.ts';
-import { CloudError, isCloudError } from '../contracts/errors.ts';
+import { apiErrorResponse } from '../entrypoints/api-error-response.ts';
+import { CloudError } from '../contracts/errors.ts';
 import type { RenderWorkerHealth } from '../contracts/events.ts';
 import type {
   MediaIngestJobName,
@@ -54,7 +56,9 @@ export interface StudioQueuesPort {
 
 export interface StudioVariables {
   auth: AuthContext;
+  previewStudioOrigin?: string;
   previewAssetBase?: string;
+  mergedSiteBase?: PublicBase;
 }
 
 export interface DisklessStudioDeps {
@@ -167,9 +171,8 @@ export function extractWildcardPath(url: string, marker: string): string {
 }
 
 export function handleStudioError(c: Context, error: unknown): Response {
-  if (isCloudError(error)) {
-    return c.json(error.toJSON(), error.status as 400);
-  }
+  const response = apiErrorResponse(error, c);
+  if (response) return response;
   const message = error instanceof Error ? error.message : 'Internal studio error';
   return c.json({ code: 'INTERNAL_ERROR', error: message }, 500);
 }

@@ -29,7 +29,7 @@ const motionDocuments: Record<string, string> = Object.fromEntries(Object.entrie
   .map(([path, url]) => [path.split('/').pop()!.replace(/\.md$/, ''), url]));
 
 /** The X mark tinted by the surrounding text color. */
-const xMark = <span className="om-hub-x-mark" aria-hidden="true" style={{ ['--mark' as string]: `url(${designSystemAsset(platformIcons.x)})` }} />;
+const xMark = <span className="om-hub-x-mark" aria-hidden="true" style={{ ['--mark' as string]: `url(${publicUrl(designSystemAsset(platformIcons.x))})` }} />;
 
 /** Same clamp as template cards so the waterfall keeps their rhythm. */
 const aspect = (video: HubVideo) => { const [w, h] = video.ratio.split('/').map(Number); return Math.max(0.8, Math.min(1.9, w / h)); };
@@ -78,7 +78,7 @@ export function HubVideoWall({ hubId, signedIn, videos, title, query = '' }: { h
   const shown = useMemo(() => {
     const byCategory = videos.filter(video => filter === 'all' || video.category === filter);
     const trimmed = query.trim();
-    if (!trimmed) return [...byCategory].sort((a, b) => b.views - a.views);
+    if (!trimmed) return byCategory;
     return rankSearchResults(byCategory, trimmed, video => ({
       id: video.id,
       title: t(video.title),
@@ -117,7 +117,7 @@ export function HubVideoWall({ hubId, signedIn, videos, title, query = '' }: { h
 
   return <section className="om-hub-videos" aria-label={t('Made with {model}', { model: title })}>
     <div className="om-discovery-heading"><div className="om-hub-video-title">
-      <h2 className="om-subtitle">{t('Made with {model}', { model: title })}</h2><span className="om-hub-video-sort">{xMark}{t('Ranked by X popularity')}</span>
+      <h2 className="om-subtitle">{t('Made with {model}', { model: title })}</h2><span className="om-hub-video-sort"><RemixIcon name="sparkling-line" size={12} />{t('Featured showcase')}</span>
     </div>
       <div className="om-hub-video-filters">
       <nav className="om-choice-tabs" aria-label={t('Filter videos')}>{tabs.map(([id, label]) => <Button variant="plain" key={id} className="om-nav-item" aria-pressed={filter === id}
@@ -154,6 +154,7 @@ export function HubVideoWall({ hubId, signedIn, videos, title, query = '' }: { h
 
 import { getCachedCloudDisklessMode } from '../utils/cloudRuntime';
 import { useExternalAgentSetupAvailable } from '../utils/cloudFeatures';
+import { publicUrl } from '../utils/publicBase';
 
 /** Recreation brief in the same shape as template handoffs, pointing at the public post instead of a catalog resource. */
 export function hubVideoPrompt(video: HubVideo, model: string, locale: string) {

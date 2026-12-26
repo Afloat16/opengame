@@ -3,10 +3,16 @@
 // Shelf files changed and the game page exists.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { SettledEvent, StreamUpdate } from '@powerformer-internal/pilot-sdk';
 import type { AgentRunEvent } from '../shared/agent-runtimes.ts';
 import { createPilotEventTranslator, type PilotMediaJobUpdate } from '../gateway/cloud/pilot/events.ts';
-import { previewJson } from '../gateway/super-agent.ts';
+import { busyQueueGuidanceForJob } from '../gateway/media-use.ts';
+import { ModelGateway } from '../gateway/service.ts';
+import { SuperAgentConversations, previewJson } from '../gateway/super-agent.ts';
+import { WorkspaceStore } from '../workspace.ts';
 import { followPilotTurn, type PilotInputClient } from '../gateway/cloud/pilot/run.ts';
 import { checkPilotDelivery, PILOT_DELIVERY_NOTICES, shelfFilesDigest, shouldNotifyPilotPresentFailure } from '../gateway/cloud/pilot/delivery.ts';
 import { SHELF_ATTACHMENTS_DIR } from '../gateway/cloud/shelf/client.ts';
@@ -1052,4 +1058,300 @@ test('pilot delivery: export-only workspace-file artifact does not suppress fail
     deliveredDesignCount: 0,
     presentedArtifactIds: new Set(['workspace-file:export-1']),
   }), true);
+});
+
+test('pilot progress: propagates concurrency_limit queue metadata, MCP guidance, local ModelGateway two-hop requeue, and SuperAgent turn deadline renewal', async () => {
+  const updates: PilotMediaJobUpdate[] = [];
+  const translator = createPilotEventTranslator(() => {}, 'turn-queue-9', undefined, {
+    onMediaJobs: batch => { updates.push(...batch); },
+  });
+  const progress = {
+    kind: 'media_job_progress',
+    jobs: [
+      {
+        id: 'vid-1',
+        requestId: 'req-vid-1',
+        state: 'running',
+        phase: 'generating',
+        modality: 'video',
+        capabilityId: 'text-to-video',
+      },
+      {
+        id: 'vid-5',
+        requestId: 'req-vid-5',
+        state: 'queued',
+        phase: 'queued_busy',
+        queueReason: 'concurrency_limit',
+        concurrencyLimit: 4,
+        modality: 'video',
+        capabilityId: 'text-to-video',
+      },
+    ],
+  };
+  await translator.apply({
+    kind: 'draft',
+    text: '',
+    reset: false,
+    tools: [
+      {
+        callId: 'call-wait',
+        name: 'opendesign_job_read',
+        status: 'running',
+        text: JSON.stringify(progress),
+        details: progress,
+      },
+    ],
+  } as StreamUpdate);
+
+  const queuedUpdate = updates.find(item => item.id === 'vid-5');
+  assert.ok(queuedUpdate);
+  assert.equal(queuedUpdate.requestId, 'req-vid-5');
+  assert.equal(queuedUpdate.state, 'queued');
+  assert.equal(queuedUpdate.stage, 'queued_concurrency');
+  assert.equal(queuedUpdate.queueReason, 'concurrency_limit');
+  assert.equal(queuedUpdate.concurrencyLimit, 4);
+
+  const concurrencyGuidance = busyQueueGuidanceForJob(
+    {
+      state: 'queued',
+      phase: 'queued_busy',
+      queueReason: 'concurrency_limit',
+      nextAttemptAt: 100_000 + 8_000,
+    },
+    100_000,
+  );
+  assert.equal(concurrencyGuidance.queueReason, 'concurrency_limit');
+  assert.equal(concurrencyGuidance.retryAfterSeconds, 8);
+  assert.match(concurrencyGuidance.hint ?? '', /plan concurrency slots are full/i);
+
+  const tmpStoreDir = await mkdtemp(path.join(os.tmpdir(), 'om-test-local-gw-'));
+  try {
+    const store = new WorkspaceStore(tmpStoreDir);
+    const gw = new ModelGateway(store, { detect: async () => [] });
+    try {
+      const fakeAccountJob = {
+        id: '44444444-4444-4444-8444-444444444444',
+        modality: 'video',
+        model: { id: 'account:happywan-lite', provider: 'account', modelId: 'happywan-lite', label: 'HappyWan', modality: 'video' },
+      };
+      const classifyBusy = (err: unknown, cur: unknown) =>
+        (gw as unknown as {
+          classifyBusyFailure: (job: unknown, error: unknown, current: unknown) => {
+            isBusy: boolean;
+            canRequeue: boolean;
+            kind?: string;
+            queueReason?: string;
+          };
+        }).classifyBusyFailure(fakeAccountJob, err, cur);
+
+      for (const concurrencyCode of [
+        'concurrency_limit',
+        'concurrency_limit_exceeded',
+        'video_concurrency_limit_exceeded',
+        'too_many_concurrent_tasks',
+        'tier_limit_exceeded',
+      ]) {
+        const preSubmitConcurrency = classifyBusy(
+          Object.assign(new Error(`Pre-submit ${concurrencyCode}`), {
+            status: 429,
+            upstreamCode: concurrencyCode,
+          }),
+          {},
+        );
+        assert.equal(preSubmitConcurrency.canRequeue, true, `pre-submit ${concurrencyCode} must queue`);
+        assert.equal(preSubmitConcurrency.kind, 'pre_submit_busy');
+        assert.equal(preSubmitConcurrency.queueReason, 'concurrency_limit');
+
+        const asyncConcurrencyBusy = classifyBusy(
+          Object.assign(new Error(`Async ${concurrencyCode}`), {
+            status: 429,
+            upstreamCode: concurrencyCode,
+            remoteTerminal: true,
+          }),
+          { remoteId: 'amr_task_99', remoteTerminal: true },
+        );
+        assert.equal(asyncConcurrencyBusy.canRequeue, true, `remote terminal ${concurrencyCode} must queue`);
+        assert.equal(asyncConcurrencyBusy.kind, 'remote_terminal_busy');
+        assert.equal(asyncConcurrencyBusy.queueReason, 'concurrency_limit');
+
+        // Also handles structured `code` / `errorCode` / nested `cause.upstreamCode` shapes symmetrically with cloud worker.
+        const codeFieldConcurrency = classifyBusy(
+          Object.assign(new Error(`Code field ${concurrencyCode}`), {
+            status: 429,
+            code: concurrencyCode,
+          }),
+          {},
+        );
+        assert.equal(codeFieldConcurrency.canRequeue, true, `code=${concurrencyCode} must queue`);
+        assert.equal(codeFieldConcurrency.queueReason, 'concurrency_limit');
+
+        const nestedCauseConcurrency = classifyBusy(
+          Object.assign(new Error(`Nested cause ${concurrencyCode}`), {
+            status: 429,
+            cause: { upstreamCode: concurrencyCode },
+          }),
+          {},
+        );
+        assert.equal(nestedCauseConcurrency.canRequeue, true, `cause.upstreamCode=${concurrencyCode} must queue`);
+        assert.equal(nestedCauseConcurrency.queueReason, 'concurrency_limit');
+      }
+
+      // `provider_concurrency_exceeded` is an upstream supplier capacity bottleneck: it MUST still requeue,
+      // but under `server_busy` (bounded fault backoff, never user plan upgrade prompt).
+      for (const status of [429, 503, undefined] as const) {
+        const preSubmitSupplierBusy = classifyBusy(
+          Object.assign(new Error('Upstream supplier concurrency full'), {
+            ...(status !== undefined ? { status } : {}),
+            upstreamCode: 'provider_concurrency_exceeded',
+          }),
+          {},
+        );
+        assert.equal(preSubmitSupplierBusy.canRequeue, true, `pre-submit provider_concurrency_exceeded (status=${String(status)}) must queue`);
+        assert.equal(preSubmitSupplierBusy.kind, 'pre_submit_busy');
+        assert.equal(preSubmitSupplierBusy.queueReason, 'server_busy');
+      }
+      const remoteSupplierBusy = classifyBusy(
+        Object.assign(new Error('Async upstream supplier concurrency full'), {
+          status: 429,
+          upstreamCode: 'provider_concurrency_exceeded',
+          remoteTerminal: true,
+        }),
+        { remoteId: 'amr_task_supplier_1', remoteTerminal: true },
+      );
+      assert.equal(remoteSupplierBusy.canRequeue, true);
+      assert.equal(remoteSupplierBusy.kind, 'remote_terminal_busy');
+      assert.equal(remoteSupplierBusy.queueReason, 'server_busy');
+
+      for (const nonQueueableCode of [
+        'model_limit_exceeded',
+        'insufficient_balance',
+        'quota_exceeded',
+        'tier_model_not_entitled',
+      ]) {
+        const hardBlocked = classifyBusy(
+          Object.assign(new Error(`Hard block ${nonQueueableCode}`), {
+            status: 429,
+            upstreamCode: nonQueueableCode,
+          }),
+          {},
+        );
+        assert.equal(hardBlocked.canRequeue, false, `${nonQueueableCode} must not queue`);
+      }
+
+      const reportedCap = () =>
+        (gw as unknown as {
+          reportedAccountConcurrencyLimit: (job?: { accountPlan?: string }) => number | undefined;
+          defaultLaneConcurrency: (provider: string, job?: { accountPlan?: string }) => number;
+        });
+      // Account/plan concurrency metadata reports the real plan cap (10 for Go, 20 for Plus, 3 for Free)
+      // rather than the local scheduler's 4-worker cap, and stays undefined when plan is unknown.
+      assert.equal(reportedCap().defaultLaneConcurrency('account', { accountPlan: 'go' }), 4);
+      assert.equal(reportedCap().reportedAccountConcurrencyLimit({ accountPlan: 'go' }), 10);
+      assert.equal(reportedCap().reportedAccountConcurrencyLimit({ accountPlan: 'plus' }), 20);
+      assert.equal(reportedCap().reportedAccountConcurrencyLimit({ accountPlan: 'free' }), 3);
+      assert.equal(reportedCap().reportedAccountConcurrencyLimit({ accountPlan: 'unknown' }), undefined);
+      assert.equal(reportedCap().reportedAccountConcurrencyLimit({}), undefined);
+      gw.account.concurrencyLimit = () => 15;
+      assert.equal(reportedCap().defaultLaneConcurrency('account', { accountPlan: 'plus' }), 4);
+      assert.equal(reportedCap().reportedAccountConcurrencyLimit({ accountPlan: 'plus' }), 15);
+    } finally {
+      await gw.close();
+    }
+
+    const sa = new SuperAgentConversations(store, {} as never);
+    const baseLimitMs = 20 * 60_000;
+    const t0 = 1_700_000_000_000;
+    const activeStub: Record<string, unknown> = {
+      chat: { id: 'chat-lease-1' },
+      stopped: false,
+      deleted: false,
+      turnStartedAt: t0,
+      baseTurnLimitMs: baseLimitMs,
+      turnDeadlineAt: t0 + baseLimitMs,
+      timer: setTimeout(() => {}, 60_000),
+    };
+    (activeStub.timer as NodeJS.Timeout).unref?.();
+    try {
+      const renew = (now: number) =>
+        (sa as unknown as {
+          extendTurnDeadlineForMediaQueue: (
+            active: Record<string, unknown>,
+            allJobs: Array<{ state: string }>,
+            nowMs: number,
+          ) => void;
+        }).extendTurnDeadlineForMediaQueue(activeStub, [{ state: 'running' }, { state: 'queued' }], now);
+
+      renew(t0 + 15 * 60_000);
+      assert.equal(activeStub.turnDeadlineAt, t0 + 25 * 60_000);
+
+      renew(t0 + 35 * 60_000);
+      assert.equal(activeStub.turnDeadlineAt, t0 + 40 * 60_000, 'wedged queue with 0 completions caps at +20m');
+
+      // When media completions are actively landing within the last 10m, renew up to the 90m ceiling.
+      activeStub.lastMediaCompletionAt = t0 + 38 * 60_000;
+      renew(t0 + 39 * 60_000);
+      assert.equal(activeStub.turnDeadlineAt, t0 + 49 * 60_000);
+
+      activeStub.lastMediaCompletionAt = t0 + 83 * 60_000;
+      renew(t0 + 85 * 60_000);
+      assert.equal(activeStub.turnDeadlineAt, t0 + 90 * 60_000, 'active batch turn renewal caps at 90m total');
+
+      // Default 60m base turn limit: wedged queue caps at 80m (+20m), active completions cap at 90m;
+      // explicit 90m base turn limit: wedged queue never extends past 90m to 110m.
+      const default60Stub: Record<string, unknown> = {
+        chat: { id: 'chat-lease-60' },
+        stopped: false,
+        deleted: false,
+        turnStartedAt: t0,
+        baseTurnLimitMs: 60 * 60_000,
+        turnDeadlineAt: t0 + 60 * 60_000,
+        timer: setTimeout(() => {}, 60_000),
+      };
+      (default60Stub.timer as NodeJS.Timeout).unref?.();
+      try {
+        const renew60 = (now: number) =>
+          (sa as unknown as {
+            extendTurnDeadlineForMediaQueue: (
+              active: Record<string, unknown>,
+              allJobs: Array<{ state: string }>,
+              nowMs: number,
+            ) => void;
+          }).extendTurnDeadlineForMediaQueue(default60Stub, [{ state: 'queued' }], now);
+        renew60(t0 + 75 * 60_000);
+        assert.equal(default60Stub.turnDeadlineAt, t0 + 80 * 60_000, '60m default base caps stalled queue at 80m');
+        default60Stub.lastMediaCompletionAt = t0 + 82 * 60_000;
+        renew60(t0 + 85 * 60_000);
+        assert.equal(default60Stub.turnDeadlineAt, t0 + 90 * 60_000, '60m default base renews progressing queue to 90m');
+      } finally {
+        clearTimeout(default60Stub.timer as NodeJS.Timeout);
+      }
+
+      const explicit90Stub: Record<string, unknown> = {
+        chat: { id: 'chat-lease-90' },
+        stopped: false,
+        deleted: false,
+        turnStartedAt: t0,
+        baseTurnLimitMs: 90 * 60_000,
+        turnDeadlineAt: t0 + 90 * 60_000,
+        timer: setTimeout(() => {}, 60_000),
+      };
+      (explicit90Stub.timer as NodeJS.Timeout).unref?.();
+      try {
+        (sa as unknown as {
+          extendTurnDeadlineForMediaQueue: (
+            active: Record<string, unknown>,
+            allJobs: Array<{ state: string }>,
+            nowMs: number,
+          ) => void;
+        }).extendTurnDeadlineForMediaQueue(explicit90Stub, [{ state: 'queued' }], t0 + 88 * 60_000);
+        assert.equal(explicit90Stub.turnDeadlineAt, t0 + 90 * 60_000, '90m base never extends stalled queue to 110m');
+      } finally {
+        clearTimeout(explicit90Stub.timer as NodeJS.Timeout);
+      }
+    } finally {
+      clearTimeout(activeStub.timer as NodeJS.Timeout);
+    }
+  } finally {
+    await rm(tmpStoreDir, { recursive: true, force: true });
+  }
 });

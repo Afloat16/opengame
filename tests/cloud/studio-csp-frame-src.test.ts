@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { COMMUNITY_MORE_GAMES, CURATED_COMMUNITY_SHOWCASE } from '../../shared/community-games.ts';
+import { motionGuidePreviewUrl } from '../../shared/template-motion-guide-document.ts';
 import { EXTERNAL_PLAYABLE_PROVIDER_HOSTS } from '../../shared/external-playable-feed.ts';
 import { InMemoryAuthCache, InMemoryAuthStore } from '../../src/auth/index.ts';
 import { buildStudioDocumentSecurityHeaders, createApiApp } from '../../src/entrypoints/api.ts';
@@ -27,6 +28,40 @@ function makeConfig(overrides: Record<string, string | undefined> = {}): AppConf
 }
 
 describe('Studio document CSP frame-src allowlist', () => {
+  it('allows the silent sign-in issuer only in frame-src for active OIDC configurations', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'om-oidc-csp-'));
+    try {
+      const build = path.join(root, 'studio', 'build');
+      await mkdir(build, { recursive: true });
+      await writeFile(path.join(build, 'index.html'), '<!doctype html><html><head></head><body>studio</body></html>');
+      for (const [mode, issuer, enforce] of [
+        ['oidc', 'https://test-id.example.org:8443/oidc', true],
+        ['oidc', 'https://id.example.org/', false],
+        ['dev', 'https://unused.example.org/', true],
+      ] as const) {
+        const { app } = createApiApp({
+          config: makeConfig({
+            AUTH_MODE: mode, OIDC_ISSUER: issuer, OIDC_CLIENT_ID: 'studio', SESSION_SECRET: 'x'.repeat(32),
+            STUDIO_CSP_ENFORCE: String(enforce), STUDIO_CSP_EXTRA_FRAME_ORIGINS: 'https://partner.example.org',
+          }),
+          logger: createLogger({ sink: () => {} }),
+          db: {} as never, storage: {} as never, queues: {} as never, eventBus: {} as never,
+          authStore: new InMemoryAuthStore(), authCache: new InMemoryAuthCache(), disableWelcomeBootstrap: true, runtimeRoot: root,
+        });
+        const res = await app.request('https://app.open-design.ai/');
+        assert.equal(res.status, 200);
+        const csp = res.headers.get(enforce ? 'content-security-policy' : 'content-security-policy-report-only')!;
+        const frames = parseFrameSrcTokens(csp);
+        const origin = new URL(issuer).origin;
+        assert.equal(frames.includes(origin), mode === 'oidc');
+        assert.ok(frames.includes('https://partner.example.org'));
+        assert.ok(!csp.replace(/frame-src [^;]+/, '').includes(origin));
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('derives default embeddable community and external playable origins while excluding non-embeddable entries', () => {
     const headers = buildStudioDocumentSecurityHeaders({ previewOrigin: 'https://preview.open-design.ai' });
     assert.equal(headers['Content-Security-Policy'], "frame-ancestors 'none'");
@@ -66,7 +101,7 @@ describe('Studio document CSP frame-src allowlist', () => {
     assert.equal(enforcing['Reporting-Endpoints'], 'studio-csp="https://app.open-design.ai/api/security/csp-report"');
     const sources = enforcing['Content-Security-Policy']!.split('; ').map(part => part.split(' '));
     const scripts = sources.find(([directive]) => directive === 'script-src')!.slice(1);
-    assert.deepEqual(scripts, ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", 'https://accounts.google.com/gsi/client', 'https://static.cloudflareinsights.com/beacon.min.js', 'https://static.cloudflareinsights.com/beacon.min.js/']);
+    assert.deepEqual(scripts, ["'self'", "'wasm-unsafe-eval'", 'https://accounts.google.com/gsi/client', 'https://static.cloudflareinsights.com/beacon.min.js', 'https://static.cloudflareinsights.com/beacon.min.js/']);
     assert.ok(scripts.includes("'wasm-unsafe-eval'"), 'Local 3D preview decoders require Wasm compilation');
     assert.ok(!scripts.includes("'unsafe-eval'"), 'JavaScript eval must remain blocked');
     const connections = sources.find(([directive]) => directive === 'connect-src')!.slice(1);
@@ -97,9 +132,9 @@ describe('Studio document CSP frame-src allowlist', () => {
       db: {} as never, storage: {} as never, queues: {} as never, eventBus: {} as never,
       authStore: new InMemoryAuthStore(), authCache: new InMemoryAuthCache(), disableWelcomeBootstrap: true,
     });
-    const path = '/api/motion-guide-preview.html?file=' + 'a'.repeat(64);
-    assert.equal((await app.request(previewOrigin + '/api/motion-guide-preview.html?file=invalid')).status, 400);
-    const response = await app.request(previewOrigin + path);
+    const path = new URL(motionGuidePreviewUrl(previewOrigin, 'a'.repeat(64)));
+    assert.equal((await app.request(motionGuidePreviewUrl(previewOrigin, 'invalid'))).status, 400);
+    const response = await app.request(path.href);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type')!, /^text\/html/);
     assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
@@ -111,8 +146,8 @@ describe('Studio document CSP frame-src allowlist', () => {
     for (const directive of ['base-uri', 'script-src', 'style-src', 'frame-src']) {
       assert.ok(policy.split('; ').some(part => part.startsWith(directive + ' ') && part.includes('https://r.open-design.ai')));
     }
-    assert.equal((await app.request(previewOrigin + path, { method: 'POST' })).status, 403);
-    assert.notEqual((await app.request('https://app.open-design.ai' + path)).status, 200);
+    assert.equal((await app.request(path.href, { method: 'POST' })).status, 403);
+    assert.notEqual((await app.request(motionGuidePreviewUrl('https://app.open-design.ai', 'a'.repeat(64)))).status, 200);
   });
 
   it('allows only the exact Turnstile origin for enabled, enforcing embedded-auth documents', () => {

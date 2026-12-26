@@ -1,19 +1,29 @@
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
 import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { activeSignupGrant } from '../../../shared/signup-grant';
 import { PILOT_RUNTIME_ID, type AgentRuntimeInfo } from '../../../shared/agent-runtimes';
 import { useExternalAgentSetupAvailable } from '../utils/cloudFeatures';
 import { agentSupportsOpenMotionTools, type AgentModel, type LocalAgent } from '../../../shared/local-agents';
 import type { SuperAgentEngine } from '../../../shared/super-agent';
 import { Popover } from '../components/ui/Popover';
 import { Skeleton } from '../components/ui/Skeleton';
+import { readStorage, writeStorage } from '../gameHostBoundary/storage';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
-import { useAccountSummary } from '../motion/AccountSettings';
-import { campaignPricingHref, campaignPricingUrl, newCampaignEntryId, pricingLinkTargetProps, productCampaignSource, useBlackFridayActive } from '../motion/campaignAttribution';
+import { formatReasoningLabel, matchSupportedReasoning, resolveReasoningForModel } from './agentModelReasoning';
+import { LockedChatModels } from './LockedChatModels';
+import { chatModelPreviews, matchesChatModel } from './chatModelPreviews';
+import './chatModelPreviews.css';
+import { openBalanceGate, resolveWorkspaceBillingNotice } from '../motion/monetization/monetizationGateBus';
+import { trackV2ElementClicked } from '../motion/trackingV2';
+import { useV2RouteContext } from '../router/V2RouteContext';
+import { useCloudPickerReturns } from '../motion/useAgentRuntimes';
+import { useAccountSummary, type CloudAccountSummary } from '../motion/AccountSettings';
+import { newCampaignEntryId, pricingLinkTargetProps, productCampaignSource, useBlackFridayActive } from '../motion/campaignAttribution';
 import { markExternalCheckoutPending, useCloudWebMode } from '../motion/entitlementModalBus';
 import { useCheckoutReturnRefresh } from '../motion/entitlementAttribution';
-import { isDesktopApp } from '../utils/platformHost';
+import { pickerPricingHref } from './pickerPricingHref';
 import { routeUpgradeClick } from '../motion/upgradeRouting';
 import { isUltraPlanTier } from '../motion/yearEndFlagships';
 import { YearEndExposure, interactionMethod, reportYearEndClick, reportYearEndClickV2, reportYearEndView, reportYearEndViewV2, yearEndExposureKey, yearEndFields } from '../motion/yearEndTracking';
@@ -41,67 +51,11 @@ const FAVORITES_STORAGE_KEY = 'om.superAgent.favoriteModels.v1';
 const AGENT_MEMORY_STORAGE_KEY = 'om.superAgent.agentMemory.v1';
 const FAVORITES_TAB_ID = '__favorites__';
 
-const REASONING_LABEL_MAP: Record<string, string> = {
-  default: 'Default',
-  off: 'Off',
-  none: 'Off',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra',
-  extra: 'Extra',
-  max: 'Max',
-};
-
-export function formatReasoningLabel(level: string, t: (key: string) => string): string {
-  const normalized = (level || 'default').trim().toLowerCase();
-  const mapped = REASONING_LABEL_MAP[normalized];
-  if (mapped) return t(mapped);
-  return level.charAt(0).toUpperCase() + level.slice(1);
-}
-
-export function matchSupportedReasoning(levels: readonly string[] | undefined, candidate: string | undefined): string | null {
-  if (!levels?.length || !candidate || candidate === 'default') return null;
-  if (levels.includes(candidate)) return candidate;
-  const lower = candidate.toLowerCase();
-  const ci = levels.find(item => item.toLowerCase() === lower);
-  if (ci) return ci;
-  if (lower === 'xhigh' || lower === 'extra') {
-    const alias = levels.find(item => {
-      const l = item.toLowerCase();
-      return l === 'xhigh' || l === 'extra' || l === 'max';
-    });
-    if (alias) return alias;
-  }
-  if (lower === 'none' || lower === 'off') {
-    const alias = levels.find(item => {
-      const l = item.toLowerCase();
-      return l === 'none' || l === 'off';
-    });
-    if (alias) return alias;
-  }
-  return null;
-}
-
-export function resolveReasoningForModel(
-  nextModel: AgentModel | undefined,
-  currentReasoning: string,
-  rememberedReasoning?: string,
-): string {
-  const levels = nextModel?.reasoning;
-  if (!levels?.length) return 'default';
-  const fromCurrent = matchSupportedReasoning(levels, currentReasoning);
-  if (fromCurrent) return fromCurrent;
-  const fromMemory = matchSupportedReasoning(levels, rememberedReasoning);
-  if (fromMemory) return fromMemory;
-  return 'default';
-}
+export { formatReasoningLabel, matchSupportedReasoning, resolveReasoningForModel } from './agentModelReasoning';
 
 function readFavoriteModels(): FavoriteModelEntry[] {
   try {
-    if (typeof localStorage === 'undefined') return [];
-    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    const raw = readStorage('local', FAVORITES_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -115,8 +69,7 @@ function readFavoriteModels(): FavoriteModelEntry[] {
 
 function writeFavoriteModels(items: FavoriteModelEntry[]): void {
   try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(items.slice(0, 40)));
+    writeStorage('local', FAVORITES_STORAGE_KEY, JSON.stringify(items.slice(0, 40)));
   } catch {
     // Ignore storage quota / private mode failures
   }
@@ -124,8 +77,7 @@ function writeFavoriteModels(items: FavoriteModelEntry[]): void {
 
 function readAgentMemory(): Record<string, AgentMemoryEntry> {
   try {
-    if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(AGENT_MEMORY_STORAGE_KEY);
+    const raw = readStorage('local', AGENT_MEMORY_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -137,8 +89,7 @@ function readAgentMemory(): Record<string, AgentMemoryEntry> {
 
 function writeAgentMemory(map: Record<string, AgentMemoryEntry>): void {
   try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(AGENT_MEMORY_STORAGE_KEY, JSON.stringify(map));
+    writeStorage('local', AGENT_MEMORY_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota / private mode failures
   }
@@ -149,6 +100,7 @@ function favoriteKey(engine: string, model: string): string {
 }
 
 export function AgentModelPicker({
+  studioId = 'super_agent',
   open,
   onOpenChange,
   disabled,
@@ -160,6 +112,7 @@ export function AgentModelPicker({
   runtimesLoading = false,
   onRefreshRuntimes,
   engineChoices,
+  onGuestPick,
   noRunnableAgent = false,
   browsingEngine,
   inspectingEngine,
@@ -172,6 +125,7 @@ export function AgentModelPicker({
   compact = false,
   side = 'top',
 }: {
+  studioId?: 'super_agent' | 'game' | 'motion' | 'design';
   open: boolean;
   onOpenChange: (next: boolean) => void;
   disabled?: boolean;
@@ -185,6 +139,7 @@ export function AgentModelPicker({
   runtimesLoading?: boolean;
   onRefreshRuntimes?: () => void;
   engineChoices: EngineChoice[];
+  onGuestPick?: (entryId: string) => void;
   /** Nothing can run here: show a neutral placeholder instead of an uninstalled Agent. */
   noRunnableAgent?: boolean;
   browsingEngine: SuperAgentEngine;
@@ -199,14 +154,20 @@ export function AgentModelPicker({
   side?: 'top' | 'bottom';
 }) {
   const { locale, t } = useI18n();
+  useCloudPickerReturns(open && activeRuntime?.id === PILOT_RUNTIME_ID);
   const campaign = useBlackFridayActive();
-  const { account } = useAccountSummary({ eager: open });
+  const { account, error: accountError } = useAccountSummary({ eager: open });
+  const trial = activeRuntime?.id === PILOT_RUNTIME_ID && !onGuestPick && !accountError
+    && account?.state === 'signed-in' && !account.billingUnavailable
+    ? activeSignupGrant(account.signupGrantUsage) : undefined;
+  // Pilot uses the public model name after the provider prefix. The grant's publicModelId is opaque.
+  const trialModels = new Set(trial?.models.filter(rule => rule.requestKind === 'chat_completions').map(rule => rule.modelId));
   const cloudWeb = useCloudWebMode();
   const isUltra = account?.state === 'signed-in' && !account.billingUnavailable && isUltraPlanTier(account.plan);
+  const isTeamNonOwner = resolveWorkspaceBillingNotice(account as CloudAccountSummary | null).isTeamNonOwner;
   const [campaignEntryId, setCampaignEntryId] = useState(newCampaignEntryId);
   // Touchpoint 05 (Agent model picker): the Year-End upgrade bar.
   const yearEndAgent = yearEndFields('ye_05', { account, campaign });
-  const markYearEndCheckoutReturn = useCheckoutReturnRefresh('creative_studio', 'header_pricing', { studioId: 'game', modality: 'all' }, { enabled: campaign && !isUltra && !cloudWeb });
   const [activeTab, setActiveTab] = useState<string>(() => browsingEngine);
   const [search, setSearch] = useState('');
   const [favorites, setFavorites] = useState<FavoriteModelEntry[]>(() => readFavoriteModels());
@@ -241,6 +202,25 @@ export function AgentModelPicker({
   // The cloud offers one runtime with one Agent, so only its models are shown (OPEND-5964).
   const externalAgentSetup = useExternalAgentSetupAvailable();
   const cloud = activeRuntime?.id === PILOT_RUNTIME_ID || !externalAgentSetup;
+  const route = useV2RouteContext({ page: 'chat', studio: studioId });
+  const locked = activeRuntime?.id === PILOT_RUNTIME_ID ? chatModelPreviews(activeAgent) : [];
+  const trackGate = (entryId: string) => {
+    trackV2ElementClicked({
+      page: route.page, scene: route.scene, area: 'entitlement_gate',
+      element: onGuestPick ? 'sign_in' : 'upgrade', hook_id: 'model_switcher_gate', entry_id: entryId,
+    }, { studio: studioId });
+  };
+  const openGate = (plan: 'go' | 'plus' | 'pro' | undefined) => {
+    const entryId = newCampaignEntryId();
+    trackGate(entryId);
+    onOpenChange(false);
+    if (onGuestPick) return onGuestPick(entryId);
+    if (!plan) return;
+    openBalanceGate({
+      reason: 'plan_not_included', requiredPlan: plan, hookId: 'model_picker_upgrade',
+      studioId, entryId, modality: 'all', onRecovered: onRefreshRuntimes,
+    });
+  };
   const cloudHasResolvedModel = Boolean(selectedModelMeta || (selection.model && selection.model !== 'default'));
   const activeProviderRef = { id: activeAgent?.icon ?? (cloud ? 'cloud' : selection.engine), custom: false };
   const triggerPrimaryLabel = selectedModelMeta?.label
@@ -290,6 +270,8 @@ export function AgentModelPicker({
     model: AgentModel | null,
     options?: { closeWhenNoReasoning?: boolean },
   ) => {
+    const preview = locked.find(row => row.id === model?.id);
+    if (preview || (onGuestPick && cloud)) return openGate(preview?.minPlan);
     const modelId = model ? model.id : 'default';
     const isSameModel = selection.engine === choice.id && selection.model === modelId;
     const remembered = agentMemory[choice.id];
@@ -341,6 +323,12 @@ export function AgentModelPicker({
   const currentEngineChoice = engineChoices.find(item => item.id === selection.engine);
 
   const query = search.trim().toLowerCase();
+  const previews = activeRailChoice?.ready ? locked.filter(model => matchesChatModel(model, query)) : [];
+  const footerPlan = previews[0]?.minPlan;
+  const mixedPlans = !onGuestPick && previews.some(model => model.minPlan !== footerPlan);
+  const showYearEnd = campaign && !locked.length && !query && runtimeOnline && activeRailChoice?.ready;
+  const showPricing = mixedPlans || showYearEnd;
+  const markYearEndCheckoutReturn = useCheckoutReturnRefresh('creative_studio', 'header_pricing', { studioId, modality: 'all' }, { enabled: showPricing && !isUltra && !isTeamNonOwner && !cloudWeb });
   const canBookmarkCurrent = Boolean(!query && currentEngineChoice?.ready && selectedModelMeta);
 
   // Favorites / Cross-agent model entries when viewing Favorites tab
@@ -410,7 +398,7 @@ export function AgentModelPicker({
       align={compactTrigger ? 'end' : 'start'}
       initialFocus={false}
       aria-label={t('Agent & model')}
-      className="om-agent-settings-popover om-sa-model-popover"
+      className="om-sa-model-popover"
       trigger={
         <Button
           variant="plain"
@@ -665,12 +653,8 @@ export function AgentModelPicker({
             ) : activeRailChoice ? (() => {
               const choice = activeRailChoice;
               const allModels = choice.ready ? (choice.agent?.models ?? []) : [];
-              const filteredModels = query
-                ? allModels.filter(m =>
-                    m.label.toLowerCase().includes(query)
-                    || m.id.toLowerCase().includes(query),
-                  )
-                : allModels;
+              const available = locked.length ? allModels.filter(m => !locked.some(row => row.id === m.id)) : allModels;
+              const filteredModels = query ? available.filter(model => matchesChatModel(model, query)) : available;
               const isBookmarked = (model: AgentModel) => favoriteSet.has(favoriteKey(choice.id, model.id));
               const pinned = cloud && !query ? filteredModels.filter(isBookmarked) : [];
               const models = pinned.length ? [...pinned, ...filteredModels.filter(model => !isBookmarked(model))] : filteredModels;
@@ -681,7 +665,7 @@ export function AgentModelPicker({
                 !query
                 && selection.engine === choice.id
                 && selection.model !== 'default'
-                && !allModels.some(m => m.id === selection.model);
+                && !allModels.some(m => m.id === selection.model) && !locked.some(m => m.id === selection.model);
 
               return (
                 <div className="om-sa-model-list" role="listbox" aria-label={choice.label}>
@@ -833,6 +817,9 @@ export function AgentModelPicker({
                                 </span>
                                 <span className="om-sa-model-option-text">
                                   <strong>{model.label}</strong>
+                                  {trialModels.has(model.id.slice(model.id.indexOf('/') + 1)) && (
+                                    <span className="om-sa-model-tag">{t('Free trial for new users')}</span>
+                                  )}
                                   {hasReasoning && (
                                     <span className="om-sa-model-tag" data-tone="reasoning" aria-hidden="true">
                                       <RemixIcon name="sparkling-fill" size={10} />
@@ -861,7 +848,9 @@ export function AgentModelPicker({
                         );
                       })}
 
-                      {query && !showDefaultRow && filteredModels.length === 0 && (
+                      <LockedChatModels previews={choice.ready ? previews : undefined} providerRef={providerRef}
+                        showHeading={!query && models.length > 0} openGate={openGate} />
+                      {query && !showDefaultRow && !previews.length && filteredModels.length === 0 && (
                         <div className="om-sa-model-unavailable">
                           <p className="om-muted">{t('No matching models')}</p>
                         </div>
@@ -906,50 +895,52 @@ export function AgentModelPicker({
           )}
         </div>
 
-        {campaign && !isUltra && (() => {
+        {!isUltra && !isTeamNonOwner && footerPlan && !mixedPlans ? (
+          <Button variant="plain" className="om-sa-model-yearend-bar" onClick={() => openGate(footerPlan)}>
+            <RemixIcon name="flashlight-fill" size={11} />
+            <span className="om-sa-model-yearend-copy">{t('Upgrade plan for this model')}</span>
+            <span className="om-sa-model-yearend-cta">{t('Upgrade')}</span>
+          </Button>
+        ) : null}
+        {showPricing && !isUltra && !isTeamNonOwner && (() => {
           const yearEndSource = productCampaignSource('header_pricing');
-          const yearEndHandoff = cloudWeb && !isDesktopApp() && account?.authMode !== 'dev';
-          const yearEndBinding = account?.state === 'signed-in' ? { requireAuth: true, expectedAppUserId: account.appUserId, expectedExternalWorkspaceId: account.activeWorkspace?.externalWorkspaceId } : undefined;
-          const yearEndHref = yearEndHandoff
-            ? campaignPricingHref(locale, yearEndSource, campaignEntryId, true, yearEndBinding)
-            : campaignPricingUrl(locale, yearEndSource, campaignEntryId, { studioId: 'game', modality: 'all', account });
-          const openYearEndBar = (event: MouseEvent<HTMLAnchorElement>) => {
+          const pricingHref = (persistAuthContext = false) => pickerPricingHref({
+            locale, source: yearEndSource, entryId: campaignEntryId, studioId, account, cloudWeb, persistAuthContext,
+          });
+          const openPricingBar = (event: MouseEvent<HTMLAnchorElement>) => {
+            if (isTeamNonOwner) { event.preventDefault(); return; }
             const clickedId = campaignEntryId;
+            if (mixedPlans) trackGate(clickedId);
+            else if (showYearEnd) reportYearEndClickV2('agent_picker_bar', 'chat', clickedId, { studio: studioId });
             const method = interactionMethod(event);
-            event.currentTarget.href = yearEndHandoff
-              ? campaignPricingHref(locale, yearEndSource, clickedId, true, { ...yearEndBinding, persistAuthContext: true })
-              : campaignPricingUrl(locale, yearEndSource, clickedId, { studioId: 'game', modality: 'all', account, ...(cloudWeb ? { persistAuthContext: true } : {}) });
+            event.currentTarget.href = pricingHref(cloudWeb);
             // Cloud Web has no local account refresh: the hosted checkout return is followed through markExternalCheckoutPending.
-            if (cloudWeb) markExternalCheckoutPending('header_pricing', clickedId, { studioId: 'game' });
+            if (cloudWeb) markExternalCheckoutPending('header_pricing', clickedId, { studioId });
             else markYearEndCheckoutReturn(clickedId);
-            reportYearEndClickV2('agent_picker_bar', 'chat', clickedId, { studio: 'game' });
-            const report = (destination: 'amr_plans' | 'landing_pricing' | 'sign_in') => reportYearEndClick('creative_studio', 'model_picker', 'open_pricing', {
-              ...yearEndAgent, hook_id: 'header_pricing', entry_id: clickedId, destination, interaction_method: method, studio_id: 'game',
-            });
+            const report = showYearEnd ? (destination: 'amr_plans' | 'landing_pricing' | 'sign_in') => reportYearEndClick('creative_studio', 'model_picker', 'open_pricing', {
+              ...yearEndAgent, hook_id: 'header_pricing', entry_id: clickedId, destination, interaction_method: method, studio_id: studioId,
+            }) : undefined;
             // Cloud Web opens Pricing in a new tab from the link itself.
-            if (cloudWeb) report('landing_pricing');
-            else routeUpgradeClick(event, yearEndSource, clickedId, { context: { studioId: 'game', modality: 'all' }, report });
+            if (cloudWeb) report?.('landing_pricing');
+            else routeUpgradeClick(event, yearEndSource, clickedId, { context: { studioId, modality: 'all' }, report });
             onOpenChange(false);
             window.setTimeout(() => setCampaignEntryId(newCampaignEntryId()), 0);
           };
           return (
             <a
               className="om-sa-model-yearend-bar"
-              href={yearEndHref}
+              href={pricingHref()}
               {...(cloudWeb ? { target: '_blank', rel: 'noopener noreferrer' } : pricingLinkTargetProps())}
-              onClick={openYearEndBar}
-              onAuxClick={(event: MouseEvent<HTMLAnchorElement>) => {
-                if (event.button !== 1) return;
-                openYearEndBar(event);
-              }}
+              onClick={openPricingBar}
+              onAuxClick={(event: MouseEvent<HTMLAnchorElement>) => { if (event.button === 1) openPricingBar(event); }}
             >
               {/* Only while open: the closing popover keeps its content mounted while the entry already rotates. */}
-              {open && <YearEndExposure exposureKey={yearEndExposureKey(yearEndAgent, `agent_picker|${campaignEntryId}`)} report={() => {
-                reportYearEndView('creative_studio', 'model_picker', 'upgrade', { ...yearEndAgent, hook_id: 'header_pricing', entry_id: campaignEntryId, studio_id: 'game' });
-                reportYearEndViewV2('agent_picker_bar', 'chat', campaignEntryId, { studio: 'game' });
+              {open && showYearEnd && <YearEndExposure exposureKey={yearEndExposureKey(yearEndAgent, `agent_picker|${campaignEntryId}`)} report={() => {
+                reportYearEndView('creative_studio', 'model_picker', 'upgrade', { ...yearEndAgent, hook_id: 'header_pricing', entry_id: campaignEntryId, studio_id: studioId });
+                reportYearEndViewV2('agent_picker_bar', 'chat', campaignEntryId, { studio: studioId });
               }} />}
               <RemixIcon name="flashlight-fill" size={11} />
-              <span className="om-sa-model-yearend-copy">{t('Year-End: 10 flagships up to 365d unlimited · Up to 60% off')}</span>
+              <span className="om-sa-model-yearend-copy">{t(mixedPlans ? 'Upgrade plan for this model' : 'Year-End: 10 flagships up to 365d unlimited · Up to 60% off')}</span>
               <span className="om-sa-model-yearend-cta">{t('Upgrade')}</span>
             </a>
           );

@@ -1,21 +1,17 @@
+import { usePublishMarket } from './usePublishMarket';
 import { getCachedCloudDisklessMode } from '../../utils/cloudRuntime';
+import { getGameFetch } from '../../gameHostBoundary/api';
 import { useCloudFeatureEnabled } from '../../utils/cloudFeatures';
 import { downloadPackage } from './gamePackage';
 import { Button } from 'open-design-ui/button';
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useI18n } from '../../i18n/I18n';
 import { RemixIcon } from '../../icons/RemixIcons';
 import { useAccountSummary } from '../../motion/AccountSettings';
-import { YEAR_END_CAMPAIGN, campaignPricingUrl, newCampaignEntryId, useBlackFridayActive } from '../../motion/campaignAttribution';
-import { routeUpgradeClick } from '../../motion/upgradeRouting';
-import { readAccountPlan, useCheckoutReturnRefresh } from '../../motion/entitlementAttribution';
-import { reportEntitlementGateClick, reportEntitlementGateView } from '../../motion/pageTracking';
-import { trackV2ElementClicked, trackV2ElementViewed } from '../../motion/trackingV2';
-import { normalizeHookId, sanitizeV2EntityId } from '../../../../tracking/v2/contract.ts';
 import { gamePublishActions, useGamePublishSession, type GamePublishSession } from './gamePublishStore';
 import { GAME_PUBLISH_PLATFORMS, sessionPublishPlatform, type GamePublishPlatformId } from './platforms';
 import { PLAYABLE_NETWORKS, type PlayableNetworkId } from './playableNetworks';
-import { chinaPublishPlatformIds, resolvePublishMarket, visiblePublishPlatformIds } from './publishAudience';
+import { chinaPublishPlatformIds, visiblePublishPlatformIds } from './publishAudience';
 import { ChoiceTiles } from '../../components/ui/ChoiceTiles';
 import { PlatformIcon } from '../../../../packages/design-system/react/PlatformIcon';
 import { CompactLink, OpenDesignProgress, WechatProgress } from './WechatProgress';
@@ -23,7 +19,6 @@ import { PlatformStepFlow } from './PlatformStepControls';
 import { useOpenDesignPublishSignIn } from './useOpenDesignPublishSignIn';
 import { reportGamePublishClick } from './gamePublishTracking';
 import { GameShareStatsCard } from '../../components/GameShareStatsCard';
-import { FirstExportUpsellBar } from '../../motion/monetization/FirstExportUpsellBar';
 import { webPublishClient } from '../../components/webPublishClient';
 import type { WebPublishStatusResponse } from '../../../../shared/web-publish';
 import type { GameComplianceAuditSummary } from '../../../../shared/game-contract';
@@ -59,6 +54,7 @@ export function GamePublishPanel({
   onNotify?: Notify;
 }) {
   const { t, locale, localeExplicit } = useI18n();
+  const market = usePublishMarket(locale, localeExplicit);
   const { account, error: accountError } = useAccountSummary();
   const sharePlayStatsEnabled = useCloudFeatureEnabled('sharePlayStats');
   const session = useGamePublishSession(artifactId);
@@ -191,7 +187,6 @@ export function GamePublishPanel({
     </section>
   );
 
-  const market = resolvePublishMarket(locale, { localeExplicit });
   const visibleIds = new Set(visiblePublishPlatformIds(market));
   const enabled = GAME_PUBLISH_PLATFORMS.filter(item => visibleIds.has(item.id));
   const chinaIds = market === 'global' ? new Set(chinaPublishPlatformIds()) : null;
@@ -388,7 +383,8 @@ function GameComplianceBanner({
       window.clearTimeout(sentResetRef.current);
       sentResetRef.current = null;
     }
-    if (!gameId || typeof fetch !== 'function') {
+    const fetchImpl = getGameFetch();
+    if (!gameId || !fetchImpl) {
       setPhase('idle');
       return;
     }
@@ -402,7 +398,7 @@ function GameComplianceBanner({
     const query = params.toString();
     const url = `/motion-api/games/${encodeURIComponent(gameId)}/compliance-audit${query ? `?${query}` : ''}`;
 
-    void fetch(url, { signal: controller.signal })
+    void fetchImpl(url, { signal: controller.signal })
       .then(async res => {
         if (!res.ok) return null;
         try {
@@ -610,12 +606,8 @@ function OpenDesignChoice({
   onOpenShare?: () => void;
   onNotify?: Notify;
 }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const { account: panelAccount } = useAccountSummary();
-  const campaign = useBlackFridayActive();
-  const [upgradeEntryId, setUpgradeEntryId] = useState(newCampaignEntryId);
-  const markCheckoutReturn = useCheckoutReturnRefresh('creative_studio', 'game_publish_unlisted_upgrade');
-  const reportedGateRef = useRef<string | null>(null);
 
   const isStopped = shareStatus?.active?.status === 'stopped';
   const liveUrl = isStopped
@@ -624,78 +616,18 @@ function OpenDesignChoice({
       ? shareStatus.active.url
       : session.linkUrl;
   const needsSignIn = Boolean(panelAccount && panelAccount.state !== 'signed-in' && (session.linkToo || session.linkError?.authRequired));
-  const { account, signedIn, authorizing, signingIn, startSignIn: startPanelSignIn } = useOpenDesignPublishSignIn(
+  const { account, authorizing, signingIn, startSignIn: startPanelSignIn } = useOpenDesignPublishSignIn(
     session.artifactId, onNotify, 'game_publish_panel_signin', needsSignIn && !liveUrl,
   );
-  const plan = readAccountPlan(account);
-  const isFreePlan = signedIn && plan === 'free';
-  const isPaidPlan = signedIn && Boolean(plan) && plan !== 'free';
-
-  useEffect(() => {
-    if (isFreePlan && reportedGateRef.current !== 'unlisted') {
-      reportedGateRef.current = 'unlisted';
-      trackV2ElementViewed(
-        {
-          page: 'studio',
-          area: 'game_publish',
-          element: 'upgrade',
-          hook_id: normalizeHookId('game_publish_unlisted_upgrade'),
-          entry_id: upgradeEntryId,
-          work_id: sanitizeV2EntityId(session.artifactId),
-        },
-        { studio: 'game', workType: 'game' },
-      );
-      reportEntitlementGateView('creative_studio', 'game_publish_unlisted_upgrade', {
-        studio_id: 'game',
-        publish_target: 'game',
-        entry_id: upgradeEntryId,
-        ...(campaign ? { campaign_id: YEAR_END_CAMPAIGN } : {}),
-      });
-    }
-  }, [isFreePlan, upgradeEntryId, campaign, session.artifactId]);
-
-  function handleUpgradeClick(event: MouseEvent<HTMLAnchorElement>) {
-    const clickedId = upgradeEntryId;
-    markCheckoutReturn(clickedId);
-    trackV2ElementClicked(
-      {
-        page: 'studio',
-        area: 'game_publish',
-        element: 'upgrade',
-        hook_id: normalizeHookId('game_publish_unlisted_upgrade'),
-        entry_id: clickedId,
-        work_id: sanitizeV2EntityId(session.artifactId),
-      },
-      { studio: 'game', workType: 'game' },
-    );
-    // The upgrade link shows only to a signed-in Free account: open the console plans dialog directly.
-    routeUpgradeClick(event, 'opengame_publish_unlisted', clickedId, {
-      context: { studioId: 'game', modality: 'all' },
-      signedIn,
-      report: destination => reportEntitlementGateClick('creative_studio', 'open_pricing', 'game_publish_unlisted_upgrade', {
-        studio_id: 'game',
-        publish_target: 'game',
-        entry_id: clickedId,
-        destination,
-        ...(campaign ? { campaign_id: YEAR_END_CAMPAIGN } : {}),
-      }),
-    });
-    window.setTimeout(() => setUpgradeEntryId(newCampaignEntryId()), 0);
-  }
-
-  const upgradeHref = campaignPricingUrl(locale, 'opengame_publish_unlisted', upgradeEntryId, { studioId: 'game', modality: 'all' });
 
   return (
     <div className="om-gp-od-block">
       {liveUrl ? (
-        <>
-          <div className="om-gp-od-line" data-done>
-            <RemixIcon name="checkbox-circle-fill" size={14} />
-            <span className="om-gp-od-line-text">{t('Live on OpenDesign')}</span>
-            <CompactLink url={liveUrl} accountState={shareStatus?.accountState ?? account?.state} onNotify={onNotify} />
-          </div>
-          <FirstExportUpsellBar studioId="game" pageName="creative_studio" />
-        </>
+        <div className="om-gp-od-line" data-done>
+          <RemixIcon name="checkbox-circle-fill" size={14} />
+          <span className="om-gp-od-line-text">{t('Live on OpenDesign')}</span>
+          <CompactLink url={liveUrl} accountState={shareStatus?.accountState ?? account?.state} onNotify={onNotify} />
+        </div>
       ) : (
         <div className="om-gp-od-line" data-failed={session.linkError ? true : undefined}>
           <label className="om-gp-od-line-text">
@@ -748,37 +680,6 @@ function OpenDesignChoice({
             <RemixIcon name={authorizing ? 'loader-4-line' : 'login-box-line'} size={14} className={authorizing ? 'animate-spin motion-reduce:animate-none' : undefined} />
             <span>{authorizing ? t('Waiting for sign-in…') : t('Sign in with OpenDesign')}</span>
           </Button>
-        </div>
-      )}
-
-      {isFreePlan && (
-        <div className="om-gp-monetization-card" data-tone="upgrade" data-testid="game-publish-unlisted-hook">
-          <div className="om-gp-monetization-copy">
-            <strong>
-              <RemixIcon name="eye-off-line" size={13} />
-              <span>{t('Unlisted link (private playtest)')}</span>
-            </strong>
-            <span>{t('Free links are shared in the community. Upgrade to Go+ to keep playtest links unlisted.')}</span>
-          </div>
-          <a
-            className="om-gp-upgrade-link"
-            href={upgradeHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={handleUpgradeClick}
-            onAuxClick={event => { if (event.button === 1) handleUpgradeClick(event); }}
-          >
-            <RemixIcon name="sparkling-line" size={13} />
-            <span>{campaign ? t('Upgrade · 60% OFF') : t('Upgrade to Go+')}</span>
-            <RemixIcon name="external-link-line" size={12} />
-          </a>
-        </div>
-      )}
-
-      {isPaidPlan && (
-        <div className="om-gp-unlisted-badge" data-testid="game-publish-unlisted-unlocked">
-          <RemixIcon name="shield-check-line" size={13} />
-          <span>{t('Unlisted playtest links unlocked on your plan')}</span>
         </div>
       )}
     </div>

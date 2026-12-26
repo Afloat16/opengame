@@ -40,10 +40,19 @@ import { intersectScopesWithRole, type AuthKeyValueCache, type AuthStore } from 
 export type AuthEnv = {
   Variables: {
     auth: AuthContext;
+    previewStudioOrigin?: string;
     previewAssetBase?: string;
     csrfTokenHash?: string;
     sessionTokenHash?: string;
   };
+};
+
+export const preventAuthStorage: MiddlewareHandler<AuthEnv> = async (c, next) => {
+  await next();
+  const policy = c.res.headers.get('Cache-Control');
+  if (!policy?.split(',').some(value => value.trim().toLowerCase() === 'no-store')) {
+    c.res.headers.append('Cache-Control', 'no-store');
+  }
 };
 
 export interface AuthMiddlewareDeps {

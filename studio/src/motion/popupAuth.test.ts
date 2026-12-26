@@ -5,12 +5,19 @@ import {
   AUTH_POPUP_MESSAGE_TYPE,
   AUTH_POPUP_STORAGE_KEY,
 } from '../../../shared/auth-popup';
+import { installMotionLane } from '../utils/motionLaneTestUtils';
+import { safeLocalStorage } from '../utils/safeStorage';
+import { updateAccountSwitch } from '../../../shared/account-switch';
 import { cancelActiveAuthPopup, openAuthPopup } from './popupAuth';
 
 interface MockPopupWindow {
   closed: boolean;
   close: ReturnType<typeof vi.fn>;
   focus: ReturnType<typeof vi.fn>;
+}
+
+function deliverPopupMessage(target: EventTarget, init: MessageEventInit) {
+  target.dispatchEvent(new MessageEvent('message', init));
 }
 
 function createMockPopup(): MockPopupWindow {
@@ -40,6 +47,21 @@ describe('popupAuth', () => {
     vi.spyOn(window, 'open').mockReturnValue(null);
     const outcome = await openAuthPopup('/auth/login?popup=1&returnTo=%2Fgame');
     expect(outcome).toEqual({ kind: 'blocked' });
+  });
+
+  it('requires the exact provider window as well as the origin and current attempt', async () => {
+    const popup = createMockPopup() as unknown as Window;
+    vi.spyOn(window, 'open').mockReturnValue(popup);
+    const attemptId = 'studio_current_attempt';
+    const result = openAuthPopup('/auth/login', { attemptId, requireWindowSource: true });
+    const data = { type: AUTH_POPUP_MESSAGE_TYPE, status: 'error', attemptId, ts: Date.now() };
+    const origin = window.location.origin;
+    deliverPopupMessage(window, { data, origin, source: null });
+    deliverPopupMessage(window, { data, origin, source: window });
+    deliverPopupMessage(window, { data, origin: 'https://other.example.test', source: popup });
+    deliverPopupMessage(window, { data: { ...data, attemptId: 'studio_previous_attempt' }, origin, source: popup });
+    deliverPopupMessage(window, { data: { ...data, status: 'success' }, origin, source: popup });
+    await expect(result).resolves.toEqual({ kind: 'success' });
   });
 
   it('cleans up only the aborted attempt, not a replacement popup', async () => {
@@ -74,36 +96,28 @@ describe('popupAuth', () => {
     );
 
     // Cross-origin message must be ignored.
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: 'https://evil.example',
-        data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'success', attemptId, ts: Date.now() },
-      }),
-    );
+    deliverPopupMessage(window, {
+      origin: 'https://evil.example',
+      data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'success', attemptId, ts: Date.now() },
+    });
 
     // Another tab's attemptId must be ignored.
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: window.location.origin,
-        data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'cancelled', attemptId: 'other_tab_9999', ts: Date.now() },
-      }),
-    );
+    deliverPopupMessage(window, {
+      origin: window.location.origin,
+      data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'cancelled', attemptId: 'other_tab_9999', ts: Date.now() },
+    });
 
     // Stale message must be ignored.
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: window.location.origin,
-        data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'success', attemptId, ts: Date.now() - 60_000 },
-      }),
-    );
+    deliverPopupMessage(window, {
+      origin: window.location.origin,
+      data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'success', attemptId, ts: Date.now() - 60_000 },
+    });
 
     // Legitimate same-origin completion resolves and closes popup.
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: window.location.origin,
-        data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'success', attemptId, ts: Date.now() },
-      }),
-    );
+    deliverPopupMessage(window, {
+      origin: window.location.origin,
+      data: { type: AUTH_POPUP_MESSAGE_TYPE, status: 'success', attemptId, ts: Date.now() },
+    });
 
     const outcome = await promise;
     expect(outcome).toEqual({ kind: 'success' });
@@ -194,6 +208,31 @@ describe('popupAuth', () => {
 
     await expect(promise).resolves.toEqual({ kind: 'success', verifiedViaSession: true });
     expect(verifySessionOnClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('clears only the closing popup switch, newer attempt present = %s', async newer => {
+    const popup = createMockPopup() as unknown as Window;
+    vi.spyOn(window, 'open').mockReturnValue(popup);
+    installMotionLane();
+    vi.stubGlobal('location', new URL('https://game-ogsd.example.test'));
+    const attemptId = 'attempt_manual_close';
+    const storage = safeLocalStorage()!;
+    const key = 'om:account-switch-pending';
+    const promise = openAuthPopup('/auth/login?popup=1', { attemptId });
+    const start = { phase: 'start', via: 'login' } as const;
+    updateAccountSwitch(storage, window, 'first', start);
+    deliverPopupMessage(window, {
+      origin: window.location.origin, source: popup,
+      data: { type: 'om:account-switch-start', attemptId, id: 'first' },
+    });
+    if (newer) updateAccountSwitch(storage, window, 'second', start);
+    const before = storage.getItem(key);
+    expect(before).toBeTruthy();
+    popup.close();
+    await vi.advanceTimersByTimeAsync(700);
+    await expect(promise).resolves.toEqual({ kind: 'closed' });
+    expect(storage.getItem(key)).toBe(newer ? before : null);
+    storage.removeItem(key);
   });
 
   it('returns closed when user manually closes popup without onPopupDisconnected', async () => {

@@ -1,9 +1,16 @@
+import { LEGACY_STORAGE_NAMESPACE } from '../../../shared/product-identity';
+import { safeLocalStorage } from '../utils/safeStorage';
 import { Button } from 'open-design-ui/button';
 import { Fragment, useState, type MouseEvent } from 'react';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import { isDesktopApp } from '../utils/platformHost';
-import { useAccountSummary } from './AccountSettings';
+import { defaultSignupGrantImageModel } from '../../../shared/signup-grant';
+import { useIsActiveSignupGrantCardVisible } from './SidebarLoginBonusCard';
+import { useSignupGrantOffer } from './useSignupGrantOffer';
+import { useAccountSummary, type CloudAccountSummary } from './AccountSettings';
+import { getHostedSubscriptionAccount } from './accountOffer';
+import { resolveWorkspaceBillingNotice } from './monetization/monetizationGateBus';
 import {
   campaignPricingHref,
   campaignPricingUrl,
@@ -38,22 +45,23 @@ const STRATEGY_VARIANT = {
   'annual-max': 'annual_max',
 } as const;
 
-const COLLAPSED_STORAGE_KEY = 'openmotion.sidebar-upgrade.collapsed';
+const COLLAPSED_STORAGE_KEY = `${LEGACY_STORAGE_NAMESPACE}.sidebar-upgrade.collapsed`;
 
 function readCollapsed(): boolean {
   try {
-    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    const raw = safeLocalStorage()?.getItem(COLLAPSED_STORAGE_KEY);
     return raw === '1' || raw === 'true';
   } catch {
+    console.warn('Unable to read the sidebar collapse preference.');
     return false;
   }
 }
 
 function saveCollapsed(collapsed: boolean) {
   try {
-    localStorage.setItem(COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+    safeLocalStorage()?.setItem(COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
   } catch {
-    /* Ignore unavailable storage. */
+    console.warn('Unable to save the sidebar collapse preference.');
   }
 }
 
@@ -98,8 +106,11 @@ export function SidebarUpgradeCard({
   const isGoOrPlusPlan = isGoOrPlusPlanTier(rawPlan);
   const isPaidPlan = isGoOrPlusPlan || isProPlan || isMaxPlan || isUltraPlan;
 
-  // Hide only for annual Ultra (or Ultra when billing cadence is unreported); monthly Ultra still sees the annual-switch offer.
-  const hidden = isUltraPlan && billingInterval !== 'month';
+  const isTeamNonOwner = resolveWorkspaceBillingNotice(account as CloudAccountSummary | null).isTeamNonOwner;
+  const awaitingCloudAccount = cloudWeb && !account && !getHostedSubscriptionAccount();
+  const guestOffer = useSignupGrantOffer(cloudWeb && account?.state === 'signed-out');
+  const activeGrantCardVisible = useIsActiveSignupGrantCardVisible(account, !cloudWeb);
+  const hidden = isTeamNonOwner || awaitingCloudAccount || Boolean(defaultSignupGrantImageModel(guestOffer)) || activeGrantCardVisible || (isUltraPlan && billingInterval !== 'month');
   const isYearEndActive = campaign;
 
   const binding = signedIn ? { requireAuth: true, expectedAppUserId: account.appUserId, expectedExternalWorkspaceId: account.activeWorkspace?.externalWorkspaceId } : undefined;
@@ -170,7 +181,7 @@ export function SidebarUpgradeCard({
           : [
               t('**Nano Banana 3 2K & HappyWan** unlimited'),
               t('**High-speed queue** & larger monthly pool'),
-              t('**Higher concurrency** for batch game builds'),
+              t('**Higher concurrency** for parallel cloud builds'),
             ];
       case 'annual-low':
         return isYearEndActive
@@ -195,7 +206,7 @@ export function SidebarUpgradeCard({
         return isYearEndActive
           ? [
               t('**Nano Banana 3 & HappyWan** up to 365d unlimited'),
-              t('**10 flagships unlimited** for art, video & 3D'),
+              t('**10 flagships unlimited** across all studios'),
               t('**Go from $7/mo** · instant cloud access'),
             ]
           : [
@@ -233,6 +244,10 @@ export function SidebarUpgradeCard({
   const ariaLabel = `${heading} · ${ctaLabel}`;
 
   function open(event: MouseEvent<HTMLAnchorElement>) {
+    if (isTeamNonOwner) {
+      event.preventDefault();
+      return;
+    }
     const clickedEntryId = entryId;
     (onCheckout ?? markCheckoutReturn)(clickedEntryId);
     const method = interactionMethod(event);
@@ -270,11 +285,8 @@ export function SidebarUpgradeCard({
 
   // Collapsing is a layout preference outside the upgrade funnel, so it is not tracked.
   function toggleCollapsed() {
-    setCollapsed(prev => {
-      const next = !prev;
-      saveCollapsed(next);
-      return next;
-    });
+    setCollapsed(!collapsed);
+    saveCollapsed(!collapsed);
   }
 
   const metaBadge = badgeText ? (

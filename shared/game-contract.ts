@@ -232,11 +232,35 @@ export type GameTrailer = {
   videoUrl?: string;
   /** Raw gameplay clips recorded for the trailer. */
   clips?: string[];
+  /** How many gameplay clips are recorded so far; set from the start of the run and after each finished clip. */
+  recordedClips?: number;
+  /** How many gameplay clips the recording plans (`GAME_TRAILER_CLIPS`); recording may end with fewer. */
+  totalClips?: number;
+  /**
+   * While the trailer is running, when its current step began (ISO time). During recording each clip is a step, so
+   * this is when the clip now being recorded began.
+   */
+  stepStartedAt?: string;
   /** The OpenMotion video project, so the user can keep editing the trailer in the Motion editor. */
   projectId?: string;
   error?: string;
   updatedAt: string;
 };
+
+/** How many gameplay clips a trailer recording plans (the clip loop of `recordGameClips` in game-projects.ts). */
+export const GAME_TRAILER_CLIPS = 3;
+
+/**
+ * Overall progress once `recorded` of `total` clips are recorded. Recording spans 0–0.4 and composing starts at 0.4,
+ * so three clips report 0.1, 0.2 and 0.3, leaving the last slice for uploading the recording.
+ */
+export function gameTrailerRecordingProgress(recorded: number, total: number = GAME_TRAILER_CLIPS): number {
+  const done = Math.max(0, Math.min(recorded, total));
+  return total > 0 ? Math.round((0.4 * done / (total + 1)) * 100) / 100 : 0;
+}
+
+/** What deleting a game reports about the trailer run it cancelled: the step the run was on. */
+export type CancelledGameTrailer = { status: 'cancelled'; stage: 'recording' | 'composing' | 'rendering' };
 
 /** A game folder the catalog could not read (an interrupted create or a malformed game.json); the other games still load. */
 export type GameCatalogIssue = { id: string; message: string };
@@ -403,111 +427,111 @@ export type GameComplianceAuditSummary = {
  * backed by upgraded full-bleed covers and hover preview clips instead of arbitrary A-Z folder names.
  */
 export const CURATED_TOP_EARNING_ORDER: readonly string[] = [
-  // Tier 1 (Top 1–30): First-fold viral blockbusters & 3D showcase hits
+  // Tier 1 (Top 1–30): Distributed flagship anchors, 30d high-remix breakouts, & fresh 3D/landscape showcases
   'catch-goose-3d',
   'plants-vs-zombies',
-  'archero-bow-legend',
-  'billiards-3d-pro',
-  'screw-puzzle',
-  'fruit-slash-frenzy',
-  'tile-stack',
-  'dream-kitchen-chef',
-  'watermelon-merge-3d',
-  'beach-soccer-pro',
-  'haunted-dorm-clash',
-  'big-hero-squad',
-  'backpack-hero',
-  'bear-dash-runner',
-  'arrow-out-3d',
-  'hoop-dunk-master',
-  '3d-mahjong',
-  'zuma-marble-blast',
-  'bus-queue-sort',
-  'heroes-tactics-war',
-  'block-blast',
-  'billiards-trick-shot',
-  'monkey-mart-idle',
-  'assault-duel-combat',
-  'parking-jam-hero',
-  'battle-cats-clash',
-  'knit-yarn-unravel',
-  'human-cannon-blast',
-  'dungeon-escape-horde',
+  'boba-tea-adventure',
+  'breakout-siege-3d',
   'apex-drift-3d',
-
-  // Tier 2 (Top 31–65): High-recognition mini-game classics & second-fold hits
-  'save-the-dog',
-  'gold-miner',
-  'goods-sort-master',
-  'doomsday-survivor',
-  'supermarket-tycoon',
-  'sand-tetris',
+  'screw-puzzle',
+  'village-guard-td',
+  'dream-kitchen-chef',
+  'dungeon-escape-horde',
+  'heroes-tactics-war',
+  'backpack-hero',
+  'jump-jump-3d',
   'crowd-rush-3d',
-  'water-sort-puzzle',
-  'zombie-siege-3d',
-  'cut-the-rope-mini',
-  'rope-untangle-3d',
-  'knife-throw-frenzy',
+  'assault-duel-combat',
   'candy-match',
   'dino-island-3d',
-  'jump-jump-3d',
-  'life-restart-sim',
-  'cube-chain-2048',
-  'drift-king-rush',
-  'yarn-sort-color',
-  'merge-plants-zombies',
-  'earn-100-million',
-  'chinese-chess-solo',
-  'car-klotski-3d',
-  'alien-sniper-3d',
-  'garden-makeover-match',
-  'mermaid-pin-rescue',
-  'blade-spin-survivor',
-  'blossom-bloom-match',
-  'five-star-clinic',
-  'flappy-pixel-bird',
-  'catch-piggy',
-  'happy-glass-draw',
-  'battle-cars-arena',
-  'my-burger-bistro',
-  'magic-tower-rpg',
-
-  // Tier 3 (Top 66–100): Polished 3D action, cozy tycoons, & evergreen puzzle/board staples
-  'gomoku-ai-pro',
-  'breakout-siege-3d',
-  'button-cut-200',
-  'kitty-snack-shop',
-  'hanzi-meme',
-  'corgi-dash-run',
-  'tetris-blast-boom',
-  'ace-archer-3d',
-  'doctor-sim-3d',
-  'classic-sudoku-pro',
-  'bullet-storm-horde',
+  'archero-bow-legend',
+  'zuma-marble-blast',
+  'billiards-3d-pro',
+  'doomsday-survivor',
+  'tile-stack',
+  'supermarket-tycoon',
+  'bear-dash-runner',
   'fruit-bubble-pop',
-  'piggy-escape-jam',
-  'master-chef-bistro',
-  'ludo-aero-chess',
-  'blade-clash-arena',
-  'lipstick-pin-hit',
-  'boba-tea-adventure',
-  'merge-tower-defense',
-  'fire-water-duo',
-  'tower-stack-3d',
-  'pinball-bricks-2999',
+  'beach-soccer-pro',
+  'haunted-dorm-clash',
+  'arrow-out-3d',
+  'hoop-dunk-master',
+  'zombie-siege-3d',
+  '3d-mahjong',
+
+  // Tier 2 (Top 31–60): Expanded freshness wave — 3D racers, action hordes, cozy tycoons, & proven performers
+  'my-burger-bistro',
   'monkey-dash-3d',
-  'ceo-comeback-sim',
-  'number-link-2248',
+  'save-the-dog',
+  'bus-queue-sort',
+  'ace-archer-3d',
+  'parking-jam-hero',
+  'block-blast',
+  'drift-king-rush',
+  'gold-miner',
+  'watermelon-merge-3d',
+  'big-hero-squad',
+  'monkey-mart-idle',
+  'goods-sort-master',
+  'battle-cats-clash',
+  'fruit-slash-frenzy',
+  'doctor-sim-3d',
+  'alien-sniper-3d',
+  'car-klotski-3d',
+  'billiards-trick-shot',
+  'corgi-dash-run',
+  'rope-untangle-3d',
+  'garden-makeover-match',
+  'battle-cars-arena',
+  'cube-chain-2048',
+  'knife-throw-frenzy',
+  'magic-tower-rpg',
+  'tower-stack-3d',
+  'five-star-clinic',
+  'merge-tower-defense',
+  'cut-the-rope-mini',
+
+  // Tier 3 (Top 61–100): Polished 3D action, cozy tycoons, narrative hits, & evergreen puzzle/board staples
+  'kitty-snack-shop',
+  'bullet-storm-horde',
+  'mermaid-pin-rescue',
+  'piggy-escape-jam',
+  'daily-drift-3d',
+  'blossom-bloom-match',
+  'master-chef-bistro',
+  'blade-spin-survivor',
+  'sand-tetris',
+  'blade-clash-arena',
+  'fire-water-duo',
+  'water-sort-puzzle',
+  'chinese-chess-solo',
+  'master-hunter-3d',
+  'knit-yarn-unravel',
+  'happy-glass-draw',
+  'merge-plants-zombies',
+  'tetris-blast-boom',
+  'pinball-bricks-2999',
+  'human-cannon-blast',
+  'yarn-sort-color',
+  'gomoku-ai-pro',
+  'life-restart-sim',
+  'catch-piggy',
+  'ludo-aero-chess',
+  'flappy-pixel-bird',
   'catch-kitty-3d',
+  'lipstick-pin-hit',
+  'earn-100-million',
+  'button-cut-200',
+  'ball-laser-bounce',
   'pixel-air-strike',
+  'classic-sudoku-pro',
+  'number-link-2248',
+  'hanzi-meme',
   'pipe-twist-flow',
   'mahjong-kong-pop',
-  'master-hunter-3d',
+  'ceo-comeback-sim',
   'ring-stack-match',
-  'daily-drift-3d',
-  'ball-laser-bounce',
   'imperial-palace-merge',
-  'one-stroke-dots',
 ];
 
 const curatedOrderIndex = new Map(CURATED_TOP_EARNING_ORDER.map((id, index) => [id, index]));

@@ -5,6 +5,7 @@ import {
   RESERVED_BACKEND_PREFIXES,
   SPA_ROUTE_PREFIXES,
   editorProjectIdFromPath,
+  gameBookmarkRedirect,
   isEditorSpaPath,
   isNotFoundSpaPath,
   isReservedBackendPath,
@@ -52,6 +53,8 @@ test('whitelisted SPA routes match while backend, missing asset, and source path
     '/studios/game',
     '/scenarios',
     '/scenarios/product-launch',
+    '/apps',
+    '/apps/drama-ad',
     '/game',
     '/skills',
     '/skills/kinetic-type',
@@ -65,6 +68,8 @@ test('whitelisted SPA routes match while backend, missing asset, and source path
     '/brand-kit/mine',
     '/settings',
     '/settings/providers',
+    '/account',
+    '/account/subscription',
     '/mcp-setup',
     '/templates',
     '/editor/project',
@@ -96,6 +101,10 @@ test('whitelisted SPA routes match while backend, missing asset, and source path
     '/explore/chunk.js',
     '/settings/style.css',
     '/unknown-page',
+    '/apps/en',
+    '/apps/zh-CN',
+    '/apps/drama-ad/extra',
+    '/apps/en/models/nano-banana-3',
   ];
   for (const route of rejected) {
     assert.equal(isSpaRoutePath(route), false, `must not match SPA fallback: ${route}`);
@@ -171,7 +180,7 @@ test('unknown and incomplete routes are classified as 404 rather than editor rou
   }
 
   assert.equal(isNotFoundSpaPath('/', '?page=model-hub'), false);
-  for (const route of ['/model-hub', '/explore', '/brand-kit', '/design/deck', '/scenarios', '/studios/game', '/settings/local', '/templates', '/']) {
+  for (const route of ['/model-hub', '/explore', '/brand-kit', '/design/deck', '/scenarios', '/apps', '/apps/drama-ad', '/studios/game', '/settings/local', '/templates', '/']) {
     assert.equal(isNotFoundSpaPath(route), false, `valid route must not be 404: ${route}`);
   }
 });
@@ -197,9 +206,27 @@ test('spaPathnameToSearch maps semantic SPA pathnames to workspace query paramet
   assert.equal(spaPathnameToSearch('/game', '?id=done'), '?page=game&game=done');
   assert.equal(spaPathnameToSearch('/game', '?game=explicit&id=legacy'), '?game=explicit&page=game');
   assert.equal(spaPathnameToSearch('/studios'), '?page=studios');
+  assert.equal(spaPathnameToSearch('/apps'), '?page=apps');
+  assert.equal(spaPathnameToSearch('/apps/drama-ad'), '?page=apps&appSlug=drama-ad');
+  assert.equal(spaPathnameToSearch('/apps/en/models/nano-banana-3'), '');
   assert.equal(spaPathnameToSearch('/templates'), '?templates=1');
   assert.equal(spaPathnameToSearch('/editor/proj-1'), '?page=editor&project=proj-1');
   assert.equal(spaPathnameToSearch('/', '?page=assets'), '?page=assets');
+  assert.equal(isStandaloneSpaPath('/account'), true);
+  assert.equal(isStandaloneSpaPath('/account/subscription'), true);
+  assert.equal(isNotFoundSpaPath('/account'), false);
+  const mcpAccountQuery = new URLSearchParams(
+    spaPathnameToSearch(
+      '/account',
+      '?hook_id=mcp_balance_low&od_origin=opengame&od_placement_id=local_app__mcp__all__media__mcp_402',
+    ),
+  );
+  assert.equal(mcpAccountQuery.get('page'), 'settings');
+  assert.equal(mcpAccountQuery.get('section'), 'account');
+  assert.equal(mcpAccountQuery.get('hook_id'), 'mcp_balance_low');
+  assert.equal(mcpAccountQuery.get('od_origin'), 'opengame');
+  assert.equal(mcpAccountQuery.get('od_placement_id'), 'local_app__mcp__all__media__mcp_402');
+  assert.equal(spaPathnameToSearch('/account/subscription'), '?page=settings&section=subscription');
 });
 
 test('only allowlisted locale and NB3 slug pairs are standalone SPA routes', () => {
@@ -250,4 +277,31 @@ test('NB3 HTML advertises canonical and reciprocal language alternates without c
   }
   assert.equal(injectLocalizedModelHubSeo(html, '/models/nano-banana-3', origin), html);
   assert.equal(injectLocalizedModelHubSeo(html, '/model-hub/happywan', origin), html);
+});
+
+test('Game bookmarks preserve editor identity and leave service routes and unrelated paths untouched', () => {
+  for (const prefix of ['/game', '/studios/game']) {
+    for (const suffix of ['/app/editor/p1', '/editor/p1/']) {
+      const path = prefix + suffix;
+      assert.equal(isSpaRoutePath(path), true);
+      assert.equal(isEditorSpaPath(path), true);
+      assert.equal(isStandaloneSpaPath(path), false);
+      assert.equal(editorProjectIdFromPath(path), 'p1');
+      assert.equal(gameBookmarkRedirect(path, '?project=stale&embed=1', '#project/p1'), '/editor/p1?embed=1#project/p1');
+    }
+    for (const suffix of ['/app/unknown', '/app//explore', '/app/editor', '/app/editor/a%2Fb', '/play/a%5Cb', '/play/fail.js']) {
+      assert.equal(gameBookmarkRedirect(prefix + suffix, ''), null);
+      assert.equal(isNotFoundSpaPath(prefix + suffix), true);
+    }
+  }
+  assert.equal(isStandaloneSpaPath('/studios/game/text-to-video'), true);
+  assert.equal(isNotFoundSpaPath('/studios/game/shorts'), true);
+  for (const path of ['/game/application', '/game/app-other', '/Game/app', '/studios/gamemaker',
+    '/studios/game/shorts', '/studios/game/arcade/level', '/motion/studios/game',
+    '/share/game/lantern', ...RESERVED_BACKEND_PREFIXES.flatMap(prefix => [
+      prefix + '/gameplay', prefix + '/games/lantern/play/index.html',
+      prefix + '/games/lantern/play/.publication/locked/index.html',
+    ])]) {
+    assert.equal(gameBookmarkRedirect(path, '?id=old'), null, path);
+  }
 });

@@ -1,5 +1,7 @@
 // Run after build:studio with node --test tests/studio-login-redirect-browser.mjs.
 import assert from 'node:assert/strict';
+import gameManifest from '../packages/game/open-design.json' with { type: 'json' };
+import { runtimeProductTag } from '../shared/product-identity.ts';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -92,21 +94,20 @@ async function assertDepartingLoading(cdp, phase) {
 async function assertLoading(cdp, selector, phase) {
   // CDP can inspect the new document while its external module graph waits.
   const deadline = Date.now() + 8_000;
-  let loading, markPixels = 0, labelPixels = 0;
+  let loading, markPixels = 0;
   while (Date.now() < deadline) {
     const response = await cdp.send('Runtime.evaluate', {
       expression: `(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
         const mark = el?.querySelector('.motion-loading-mark');
-        const label = el?.querySelector('.motion-loading-label');
-        if (!el || !mark || !label) return null;
+        if (!el || !mark) return null;
         const box = node => {
           const rect = node.getBoundingClientRect();
           const style = getComputedStyle(node);
           return { x: rect.x, y: rect.y, width: rect.width, height: rect.height,
             visible: style.visibility === 'visible' && style.display !== 'none' && Number(style.opacity) > 0 };
         };
-        return { surface: box(el), mark: box(mark), label: box(label),
+        return { surface: box(el), mark: box(mark), text: el.innerText.trim(),
           background: getComputedStyle(el).backgroundColor };
       })()`,
       returnByValue: true,
@@ -114,22 +115,21 @@ async function assertLoading(cdp, selector, phase) {
     loading = response?.result?.value;
     if (loading && loading.surface.visible &&
         loading.mark.visible && loading.mark.width > 0 && loading.mark.height > 0 &&
-        loading.label.visible && loading.label.width > 0 && loading.label.height > 0 &&
         loading.background !== 'rgba(0, 0, 0, 0)') {
       const frame = await capture(cdp);
       const background = pixelAt(frame, loading.surface.x + 24, loading.surface.y + 24);
       markPixels = visiblePixels(frame, loading.mark, background);
-      labelPixels = visiblePixels(frame, loading.label, background);
-      // Allow the pixel scan to enter, but require actual mark and label ink
-      // in the compositor, not just a nonwhite background or invisible DOM.
-      if (markPixels >= 20 && labelPixels >= 20) break;
+      // Wait for the scan to paint enough of the wordmark to verify the same frame.
+      if (markPixels >= 300) {
+        assertNotBlankFrame(frame, phase);
+        break;
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.ok(loading && loading.surface.width > 1300 && loading.surface.height > 700, phase + ': full loading surface');
-  assert.ok(markPixels >= 20, phase + ': loading mark has visible pixels');
-  assert.ok(labelPixels >= 20, phase + ': loading label has visible pixels');
-  await assertNotBlank(cdp, phase);
+  assert.ok(markPixels >= 300, phase + ': loading mark has visible pixels');
+  assert.equal(loading.text, '', phase + ': only the brand mark appears on return');
 }
 
 test('Home and Game Studio restore sign-in drafts and confirmed sign-out returns both tabs to the guest landing', { timeout: 120_000 }, async () => {
@@ -138,7 +138,7 @@ test('Home and Game Studio restore sign-in drafts and confirmed sign-out returns
     ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome'), headless: true });
   try {
     // Both entries and themes, with no actual identity provider or billable API.
-    for (const [routePath, theme] of [['/explore', 'dark'], ['/studios/game', 'light']]) {
+    for (const [routePath, theme] of [['/agent', 'dark'], ['/studios/game', 'light']]) {
       const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'en-US', serviceWorkers: 'block' });
       const returnAssets = deferred();
       const loginResponse = deferred();
@@ -159,9 +159,9 @@ test('Home and Game Studio restore sign-in drafts and confirmed sign-out returns
           };
           const json = (value, status = 200) => send(JSON.stringify(value), 'application/json', status);
           const redirect = location => { res.writeHead(302, { location }); res.end(); };
-          if (pathname === '/explore' || pathname === '/studios/game' || pathname === '/settings/account' || pathname === '/') {
+          if (pathname === '/agent' || pathname === '/studios/game' || pathname === '/settings/account' || pathname === '/') {
             return send(html.replace('</head>',
-              '<script>window.__OM_SOURCE_PRODUCT__="opengame"</script><meta name="openmotion-runtime" content="cloud-diskless"><meta name="openmotion-auth" content="' + (signedIn ? 'session' : 'guest') + '" data-one-tap="0"><meta name="cloud-features" content="gameStudio"></head>'), 'text/html');
+              runtimeProductTag(gameManifest.od.tracking.product) + '<meta name="openmotion-runtime" content="cloud-diskless"><meta name="openmotion-auth" content="' + (signedIn ? 'session' : 'guest') + '" data-one-tap="0"><meta name="cloud-features" content="gameStudio"></head>'), 'text/html');
           }
           if (pathname.startsWith('/editor-assets/')) {
             // The real HTTP redirect must be followed by the browser, not a
@@ -226,9 +226,8 @@ test('Home and Game Studio restore sign-in drafts and confirmed sign-out returns
         }, theme);
         const page = await context.newPage();
         await page.goto(origin + returnTo);
-        const home = routePath === '/explore';
-        const homeInputSelector = '.om-home-agent-input, [data-arcade-hero="yearend-purple"] input[type="text"]';
-        const input = home ? page.locator(homeInputSelector).first() : page.locator('.om-sa-composer-editor');
+        const home = routePath === '/agent';
+        const input = page.locator('.om-sa-composer-editor');
         await input.fill(prompt);
         const documentMarker = await page.evaluate(() => window.__documentMarker);
         const cdp = await context.newCDPSession(page);
@@ -237,13 +236,7 @@ test('Home and Game Studio restore sign-in drafts and confirmed sign-out returns
         let mainNavigations = 0;
         cdp.on('Page.frameNavigated', event => { if (!event.frame.parentId) fullNavigations++; });
         page.on('framenavigated', frame => { if (frame === page.mainFrame()) mainNavigations++; });
-        const send = () => home
-          ? page.locator('.om-home-agent button[aria-label="Send"], [data-arcade-hero="yearend-purple"] form button[type="submit"]').first()
-          : page.getByRole('button', { name: 'Sign in to send', exact: true }).first();
-        await send().click();
-        await page.getByRole('button', { name: 'Sign in now', exact: true }).waitFor();
-        await assertNotBlank(cdp, routePath + ' outgoing gate');
-        await page.getByRole('button', { name: 'Sign in now', exact: true }).click({ noWaitAfter: true });
+        await page.getByRole('button', { name: 'Sign in to send', exact: true }).first().click({ noWaitAfter: true });
         assert.equal(writes.length, 0);
         await loginStarted.promise;
         await assertDepartingLoading(cdp, routePath + ' departing');
@@ -259,10 +252,7 @@ test('Home and Game Studio restore sign-in drafts and confirmed sign-out returns
         await assertLoading(cdp, '#root > .motion-loading', routePath + ' returning');
         returnAssets.resolve();
         await input.waitFor({ state: 'visible' });
-        await page.waitForFunction(({ home, homeInputSelector, prompt }) => {
-          const input = document.querySelector(home ? homeInputSelector : '.om-sa-composer-editor');
-          return (home ? input?.value : input?.textContent) === prompt;
-        }, { home, homeInputSelector, prompt });
+        await page.waitForFunction(expected => document.querySelector('.om-sa-composer-editor')?.textContent === expected, prompt);
         await assertNotBlank(cdp, routePath + ' restored');
         assert.notEqual(await page.evaluate(() => window.__documentMarker), documentMarker);
         assert.equal(page.url(), origin + returnTo);

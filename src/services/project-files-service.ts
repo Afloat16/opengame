@@ -4,7 +4,7 @@ import { appendTextRevisions, commitTextEdits, type PendingTextRevision, type Te
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
-import { stampHfIdsInPlace } from '@hyperframes/parsers/hf-ids';
+import { stampHfIdsInPlace } from '../../packages/edit-core/hf-ids.ts';
 import type { AuthContext } from '../contracts/auth.ts';
 import { CloudError } from '../contracts/errors.ts';
 import type { ProjectEvent } from '../contracts/events.ts';
@@ -45,6 +45,7 @@ import {
 } from '../studio/etag.ts';
 import {
   InMemoryVirtualProject,
+  selectTextFiles,
   normalizeVirtualPath,
   type VirtualFileRecord,
 } from '../studio/virtual-project-store.ts';
@@ -737,6 +738,7 @@ export class ProjectFilesService {
     ctx: AuthContext,
     projectId: string,
     includeText?: (path: string) => boolean,
+    maxPrefetchBytes = Infinity,
   ): Promise<InMemoryVirtualProject> {
     const project = await loadProjectOrThrow(this.db, ctx.workspaceId, projectId, {
       allowTrashed: true,
@@ -745,16 +747,8 @@ export class ProjectFilesService {
     const files = await this.listFilesForProject(ctx, project.id);
 
     const textContents = new Map<string, string>();
-    const textFiles = files.filter((f) => f.isText && (!includeText || includeText(f.path)));
-
-    // Deduplicate blob fetches when multiple paths share the same SHA-256.
-    const uniqueBlobs = new Map<string, { blobScope: BlobScope; sha256: string }>();
-    for (const file of textFiles) {
-      const cacheId = `${file.blobScope}:${file.sha256}`;
-      if (!uniqueBlobs.has(cacheId)) {
-        uniqueBlobs.set(cacheId, { blobScope: file.blobScope, sha256: file.sha256 });
-      }
-    }
+    const textFiles = selectTextFiles(files, includeText, maxPrefetchBytes);
+    const uniqueBlobs = new Map(textFiles.map(file => [`${file.blobScope}:${file.sha256}`, file]));
 
     const loadedByBlob = new Map<string, string>();
     await Promise.all(

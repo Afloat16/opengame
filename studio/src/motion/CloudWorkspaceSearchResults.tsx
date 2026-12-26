@@ -3,6 +3,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { LibraryAsset } from '../../../shared/asset-library';
 import type { WorkspaceSearchProps } from './CloudWorkspaceSearch';
 import type { Modality } from '../../../shared/gateway';
+import { superAgentIntentMeta } from '../../../shared/super-agent-shell';
+import { useOptionalAgentTasks } from '../super-agent/AgentTasksContext';
 import { creativeStudios, exploreCommunities, studioScenes } from '../../../shared/studio-catalog';
 import { useI18n } from '../i18n/I18n';
 import { Skeleton } from '../components/ui/Skeleton';
@@ -12,6 +14,7 @@ import { assetRequest } from './assetClient';
 import { creationKinds } from './AssetCreationVisuals';
 import { mediaLabels, modelDestination, sceneDestination, studioIconTone, supportsScene } from './creativeStudios';
 import { newTrackingId, reportCommandPaletteSearch, reportCommandPaletteSelect } from './pageTracking';
+import { prepareStudioSearchCatalog } from './workspaceSearchCatalog';
 import type { SearchItemKind } from './workspaceSearchTypes';
 import { motionSkills } from './skillCatalog';
 import { ModelAvatar } from './settingsPrimitives';
@@ -23,7 +26,7 @@ import {
   genreLabels,
   type GameSearchProjectItem,
   type GameSearchTemplateItem,
-} from './game/gameCatalog';
+} from './game/gameCatalogRuntime';
 
 type Result = {
   id: string;
@@ -140,7 +143,8 @@ function useGameSearchMatches(query: string, enabled: boolean) {
   };
 }
 
-export default function WorkspaceSearchResults({ onSkill, onScene, onStudio, onAsset, onCommunity, onOpenGame, destination, onLibrary, onAccount, onChoose, query, offset, setOffset }: WorkspaceSearchProps & {
+export default function WorkspaceSearchResults({ onSkill, onScene, onStudio, onAsset, onCommunity, onOpenGame, onAgentChat, destination, onLibrary, onAccount, onChoose, query, offset, setOffset, inline }: WorkspaceSearchProps & {
+  inline?: boolean;
   query: string;
   offset: number;
   setOffset: (offset: number) => void;
@@ -150,18 +154,35 @@ export default function WorkspaceSearchResults({ onSkill, onScene, onStudio, onA
   const openAdsEnabled = useCloudFeatureEnabled('openAds');
   const designStudioEnabled = useCloudFeatureEnabled('designStudio');
   const canSearchGames = Boolean(onOpenGame);
+  const tasks = useOptionalAgentTasks();
+  const guest = useIsKnownCloudGuest();
+  const searchTasks = Boolean(query && onAgentChat && !guest);
   const catalog = useMediaCatalog(Boolean(query)), assets = useAssetMatches(query, offset);
   const games = useGameSearchMatches(query, canSearchGames);
   const terms = query.split(/\s+/).filter(Boolean);
   const pattern = query ? new RegExp('(' + [...terms].sort((a, b) => b.length - a.length).map(escapeRegex).join('|') + ')', 'iu') : null;
   const matches = (...fields: string[]) => terms.every(term => fields.join(' ').toLocaleLowerCase().includes(term));
   const providers = new Map(catalog.catalog?.status.providers.map(provider => [provider.id, provider.label]));
-  const visibleStudios = creativeStudios.filter(studio =>
-    (gameStudioEnabled || studio.id !== 'game') && (designStudioEnabled || studio.id !== 'design') && (openAdsEnabled || studio.id !== 'ads'),
-  );
+  const studioSearch = prepareStudioSearchCatalog(t, {
+    openAdsEnabled,
+    studios: creativeStudios.filter(studio =>
+      (gameStudioEnabled || studio.id !== 'game') && (designStudioEnabled || studio.id !== 'design'),
+    ),
+  });
   const groups: [string, Result[]][] = [
-    ['Studios', visibleStudios.filter(studio => matches(studio.title, t(studio.title))).map(studio =>
-      ({ id: studio.id, searchKind: 'studio' as const, entityId: studio.id, label: t(studio.title), icon: searchIcon(studio.icon, studioIconTone(studio)), open: () => onStudio(studio) }))],
+    ['Tasks', searchTasks && tasks ? tasks.conversations.flatMap(chat => {
+      const intent = superAgentIntentMeta(chat.intent, chat);
+      const detail = t(intent.label);
+      if (!matches(chat.title, intent.label, detail)) return [];
+      return [{
+        id: `chat:${chat.id}`, searchKind: 'chat' as const, entityId: chat.id,
+        label: chat.title, detail, badge: chat.pinned ? t('Pinned chat') : undefined,
+        icon: searchIcon(intent.icon, intent.tone === 'coding' || intent.tone === 'neutral' ? 'agent' : intent.tone),
+        open: () => onAgentChat?.(chat.id),
+      }];
+    }) : []],
+    ['Studios', studioSearch.entries.filter(({ studio, label, aliases }) => matches(studio.title, label, ...aliases)).map(({ studio, label }) =>
+      ({ id: studio.id, searchKind: 'studio' as const, entityId: studio.id, label, icon: searchIcon(studio.icon, studioIconTone(studio)), open: () => onStudio(studio) }))],
     ['Scenes', studioScenes.filter(scene => query && matches(scene.id, t(scene.label), t(scene.hint), t(mediaLabels[scene.modality]))).map(scene =>
       ({ id: scene.id, searchKind: 'scene' as const, entityId: scene.id, label: t(scene.label), detail: t(mediaLabels[scene.modality]), icon: searchIcon(scene.icon, scene.modality), open: () => onScene(sceneDestination(scene, destination)) }))],
     ['Skills', motionSkills.filter(skill => query && matches(skill.name, t(skill.title), t(skill.tagline), t(skill.category))).map(skill =>
@@ -202,7 +223,7 @@ export default function WorkspaceSearchResults({ onSkill, onScene, onStudio, onA
     onChoose?.();
     action();
   };
-  const loading = query && ((!catalog.catalog && !catalog.failed) || !assets.result || (canSearchGames && !games.result));
+  const loading = query && ((searchTasks && tasks?.loading) || (!catalog.catalog && !catalog.failed) || !assets.result || (canSearchGames && !games.result));
   const resultCount = groups.reduce((sum, [, rows]) => sum + rows.length, 0);
   const settled = Boolean(query && !loading && !catalog.failed && assets.result?.assets && !games.result?.failed);
   const lastSearch = useRef('');
@@ -222,7 +243,7 @@ export default function WorkspaceSearchResults({ onSkill, onScene, onStudio, onA
     return () => window.clearTimeout(timer);
   }, [query, settled, resultCount, offset]);
   return <>
-      <div className="om-search-shortcuts"><Button variant="plain" className="om-nav-item" onClick={() => choose(onLibrary, { kind: 'action', id: 'library' }, 1)}>{searchIcon('folder-open-line', 'audio')}{t('Workspace assets')}</Button><Button variant="plain" className="om-nav-item" onClick={() => choose(onAccount, { kind: 'action', id: 'account' }, 2)}>{searchIcon('user-3-line', 'agent')}{t('Account')}</Button></div>
+      {!inline && <div className="om-search-shortcuts"><Button variant="plain" className="om-nav-item" onClick={() => choose(onLibrary, { kind: 'action', id: 'library' }, 1)}>{searchIcon('folder-open-line', 'audio')}{t('Workspace assets')}</Button><Button variant="plain" className="om-nav-item" onClick={() => choose(onAccount, { kind: 'action', id: 'account' }, 2)}>{searchIcon('user-3-line', 'agent')}{t('Account')}</Button></div>}
       <div className="om-search-results">{groups.map(([title, rows]) => rows.length > 0 && <section key={title} aria-label={t(title)}><h2 className="om-eyebrow">{t(title)}</h2>
         {rows.map((row, rowIndex) => <Button variant="plain" className="om-nav-item" key={row.id} aria-label={[row.label, row.detail, row.badge, row.modality && t(mediaLabels[row.modality])].filter(Boolean).join(', ')} onClick={() => choose(row.open, { kind: row.searchKind, id: row.entityId }, rowIndex + 1)}>
           {row.icon}

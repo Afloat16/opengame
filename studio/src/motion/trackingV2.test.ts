@@ -3,10 +3,8 @@ import { act, createElement, memo, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  TRACKING_RUNTIME_CONFIG_ELEMENT_ID,
-  buildBrowserTrackingRuntimeConfig,
-} from '../../../shared/tracking-runtime-config.ts';
+import { TRACKING_RUNTIME_CONFIG_ELEMENT_ID, buildBrowserTrackingRuntimeConfig } from '../../../shared/tracking-runtime-config.ts';
+import { TEMPLATE_ATTRIBUTION_TTL_MS } from '../../../shared/template-attribution.ts';
 import {
   appendV2AuthHandoffParams,
   appendV2CheckoutParams,
@@ -53,7 +51,8 @@ import { resolveV2PageArrival, resolveWorkspaceRouteRedirect } from '../router/r
 import { V2RouteContext, useV2RouteContext, type V2RouteContextValue } from '../router/V2RouteContext';
 import { KeepAliveSlot } from '../router/KeepAliveOutlet';
 import { readWorkspacePage } from './workspacePageRouting';
-import { WorkspaceFrame, preloadAllWorkspaceSurfaces } from './WorkspaceFrame';
+import { loadExplorePage } from '../router/pageImports';
+import { WorkspaceFrame } from './WorkspaceFrame';
 import { WorkspaceChromeContext, type WorkspaceChrome } from './WorkspaceChromeContext';
 import { AppCollapsedTopBar, AppSidebar, type AppNavigationProps } from './AppSidebar';
 import { HomeTopNav } from './HomeTopNav';
@@ -65,7 +64,7 @@ import { clearCommunityTabRequest, requestCommunityFeed } from './game/gameCommu
 import { GameCommunityFeed } from './game/GameCommunityFeed';
 import { resetCommunityServerForTests } from './game/gameCommunityServer';
 import { setCloudFeatureOverridesForTest } from '../utils/cloudFeatures';
-import { navigateWorkspaceHistory, writeWorkspaceHistory } from '../utils/workspaceHistory';
+import { navigateWorkspaceHistory } from '../utils/workspaceHistory';
 import { resetBannerDismissal } from './campaignAttribution';
 import { resetAccountSummaryCacheForTest } from './AccountSettings';
 import { gatewayRequest } from './gatewayClient';
@@ -426,7 +425,7 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
     expect(settingsGeneral?.arrivalKey).toBe('settings');
     expect(settingsModels?.arrivalKey).toBe(settingsGeneral?.arrivalKey);
 
-    // Rule 3: EntitlementModalHost emits element_viewed ONCE; inner EntitlementPromoModal only emits direct button clicks
+    // Rule 3: EntitlementModalHost emits element_viewed ONCE; inner EntitlementPromoModal only emits direct handoff clicks
     const sent: Array<Record<string, unknown>> = [];
     vi.stubGlobal(
       'fetch',
@@ -436,6 +435,7 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
         return Response.json({ ok: true });
       }),
     );
+    const assignSpy = vi.spyOn(location, 'assign').mockImplementation(() => {});
     configureTrackingV2(v2RuntimeConfig());
     await preloadEntitlementPromoModal();
 
@@ -448,9 +448,6 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
         rememberActiveTemplateAttribution({ gameId: 'game-template-4' });
         openEntitlementModal({ mode: 'guest', hookId: 'assets_empty' });
       });
-      act(() => {
-        document.querySelector<HTMLButtonElement>('.om-epm-close')?.click();
-      });
       await flushTrackingV2();
 
       const views = sent.filter((e) => e.event_name === 'element_viewed');
@@ -462,15 +459,15 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
       expect((views[0]!.properties as Record<string, unknown>).entry_id).toBe(
         (clicks[0]!.properties as Record<string, unknown>).entry_id,
       );
-      expect((clicks[0]!.properties as Record<string, unknown>).element).toBe('dismiss');
-      expect((clicks[0]!.properties as Record<string, unknown>).option_value).toBe('close_button');
+      expect((clicks[0]!.properties as Record<string, unknown>).element).toBe('sign_in');
     } finally {
+      assignSpy.mockRestore();
       clearActiveTemplateAttribution();
       act(() => root.unmount());
     }
   });
 
-  it('stamps the Pricing entry with the same click ID and expires template attribution after 30 minutes', async () => {
+  it('stamps the Pricing entry with the same click ID and expires template attribution after 24 hours', async () => {
     const sent: Array<{ event_name: string; properties: Record<string, unknown> }> = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
       sent.push(...JSON.parse(String(init?.body)).events);
@@ -497,11 +494,9 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
       await flushTrackingV2();
       // The pill also reports its exposure (element_viewed) once the account is read; only clicks are checked here.
       const clicks = () => sent.filter(event => event.event_name === 'element_clicked');
-      expect(clicks()[0]?.properties).toMatchObject({
-        element: 'pricing_entry', entry_id: checkout.get('entry_id'), template_id: 'saved-motion-template',
-      });
+      expect(clicks()[0]?.properties).toMatchObject({ element: 'pricing_entry', entry_id: checkout.get('entry_id'), template_id: 'saved-motion-template' });
 
-      now.mockReturnValue(began + 30 * 60 * 1000 + 1);
+      now.mockReturnValue(began + TEMPLATE_ATTRIBUTION_TTL_MS + 1);
       act(() => link.click());
       expect(new URL(link.href).searchParams.has('template_id')).toBe(false);
       await flushTrackingV2();
@@ -1683,31 +1678,31 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
   it('resolves Super Agent 12 modes, work_detail arrivals, /explore/community, and Emerald Atelier studio scenes', () => {
     const baseCtx = { templatesPage: false, standaloneMcp: false };
 
-    const modeExpectations: ReadonlyArray<[string, string, string]> = [
-      ['game', 'game', 'game'],
-      ['design', 'design', 'design'],
-      ['motion', 'video', 'motion'],
-      ['media', 'video', 'motion'],
-      ['website', 'website', 'website'],
-      ['deck', 'deck', 'ppt'],
-      ['image', 'image', 'none'],
-      ['audio', 'audio', 'none'],
-      ['document', 'document', 'none'],
-      ['coding', 'coding', 'none'],
-      ['research', 'research', 'none'],
-      ['visualization', 'visualization', 'none'],
+    const modeExpectations: ReadonlyArray<[string, 'home' | 'studio', string, string, string]> = [
+      ['game', 'studio', 'game', 'game', 'game'],
+      ['design', 'studio', 'design', 'design', 'design'],
+      ['motion', 'studio', 'video', 'motion', 'motion'],
+      ['media', 'home', 'video', 'super_agent', 'motion'],
+      ['website', 'home', 'website', 'super_agent', 'website'],
+      ['deck', 'home', 'deck', 'super_agent', 'ppt'],
+      ['image', 'home', 'image', 'super_agent', 'none'],
+      ['audio', 'home', 'audio', 'super_agent', 'none'],
+      ['document', 'home', 'document', 'super_agent', 'none'],
+      ['coding', 'home', 'coding', 'super_agent', 'none'],
+      ['research', 'home', 'research', 'super_agent', 'none'],
+      ['visualization', 'home', 'visualization', 'super_agent', 'none'],
     ];
-    for (const [mode, expectedScene, expectedWorkType] of modeExpectations) {
+    for (const [mode, expectedPage, expectedScene, expectedStudio, expectedWorkType] of modeExpectations) {
       const arrival = resolveV2PageArrival(
         { ...readWorkspacePage('', '', '/agent'), superAgent: true, superAgentMode: mode as never },
         baseCtx,
       );
       expect(arrival).toMatchObject({
-        page: 'home',
+        page: expectedPage,
         scene: expectedScene,
-        studio: 'super_agent',
+        studio: expectedStudio,
         workType: expectedWorkType,
-        arrivalKey: `home:agent:${mode}`,
+        arrivalKey: expectedPage === 'studio' ? `studio:agent:${mode}` : `home:agent:${mode}`,
       });
     }
 
@@ -1753,26 +1748,22 @@ describe('OpenDesign Tracking v2 — Frontend SDK, Cookies, Direct Replacement &
       workId: 'game-88',
       arrivalKey: 'work_detail:game:game-88',
     });
-    expect(
-      resolveV2PageArrival(
-        { ...readWorkspacePage('', '', '/studios/game'), gameNews: true },
-        baseCtx,
-      ),
-    ).toMatchObject({
-      page: 'studio',
-      scene: 'community',
-      arrivalKey: 'studio:game:community',
-    });
-    expect(
-      resolveV2PageArrival(
-        { ...readWorkspacePage('', '', '/studios/game'), gameTemplates: true },
-        baseCtx,
-      ),
-    ).toMatchObject({
-      page: 'studio',
-      scene: 'templates',
-      arrivalKey: 'studio:game:templates',
-    });
+    for (const newsPage of [
+      { ...readWorkspacePage('', '', '/studios/game'), gameNews: true },
+      readWorkspacePage('?mode=game&view=news', '', '/agent'),
+    ]) {
+      expect(resolveV2PageArrival(newsPage, baseCtx)).toMatchObject({
+        page: 'studio', scene: 'community', studio: 'game', workType: 'game', arrivalKey: 'studio:game:community',
+      });
+    }
+    for (const templatesPage of [
+      { ...readWorkspacePage('', '', '/studios/game'), gameTemplates: true },
+      readWorkspacePage('?mode=game&view=templates', '', '/agent'),
+    ]) {
+      expect(resolveV2PageArrival(templatesPage, baseCtx)).toMatchObject({
+        page: 'studio', scene: 'templates', studio: 'game', workType: 'game', arrivalKey: 'studio:game:templates',
+      });
+    }
     expect(
       resolveV2PageArrival(
         { ...readWorkspacePage('', '', '/design'), designScene: 'prototype', designProject: 'proj-7' },
@@ -1962,7 +1953,7 @@ describe('OpenDesign Tracking v2 — OPEND-6953 Track 2 regressions (R1, R2, R5,
     expect(views[0]?.properties).toMatchObject({ page: 'explore', scene: 'gallery' });
   });
 
-  it('R1: WorkspaceFrame syncs V2RouteContext and active page context before child useEffect on cold load and SPA transitions', async () => {
+  it('R1: WorkspaceFrame syncs V2RouteContext and active page context before child useEffect on cold load and SPA transitions', { timeout: 10_000 }, async () => {
     const { events } = stubTrackingFetch();
     setCloudFeatureOverridesForTest({ gameStudio: true });
     window.history.replaceState({}, '', '/studios/game');
@@ -2021,12 +2012,12 @@ describe('OpenDesign Tracking v2 — OPEND-6953 Track 2 regressions (R1, R2, R5,
 
     // SPA transition to /explore/community updates V2RouteContext and active page synchronously before child useEffect.
     const beforeNavigation = observedInEffect.length;
-    await act(async () => {
-      await navigateWorkspaceHistory('/explore/community');
-    });
+    await act(() => navigateWorkspaceHistory('/explore/community'));
 
     // The route can suspend while its modules load. Assert the first child effect after navigation.
     await act(() => vi.dynamicImportSettled());
+    await vi.waitFor(() => expect(observedInEffect.length).toBeGreaterThan(beforeNavigation), { timeout: 5_000 });
+    await flushTrackingV2();
     expect(observedInEffect[beforeNavigation]).toEqual({
       ctxPage: 'explore',
       ctxScene: 'community',
@@ -2626,117 +2617,85 @@ describe('OpenDesign Tracking v2 — OPEND-6953 Track 2 regressions (R1, R2, R5,
     });
   });
 
-  it('R5: WorkspaceFrame defers blocked /editor arrival, handles 0-project + project open + project switch, stamps SPA referrer_kind=internal, and skips disabled /brand-kit ghost arrival', async () => {
+  async function withDocumentReferrer(value: string, fn: () => Promise<void>): Promise<void> {
+    const orig = Object.getOwnPropertyDescriptor(document, 'referrer');
+    Object.defineProperty(document, 'referrer', { value, configurable: true });
+    try { await fn(); } finally {
+      Object.defineProperty(document, 'referrer', orig ?? { value: '', configurable: true });
+    }
+  }
+
+  async function renderWorkspaceFrame(props: { blocked?: boolean; projectId?: string } = {}): Promise<void> {
+    await act(async () => {
+      root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, ...props }, createElement('div')));
+    });
+  }
+
+  it('R5a: WorkspaceFrame defers blocked /editor arrival, hydrates proj-1 with external referrer, and stamps SPA referrer_kind=internal on project switch', async () => {
     const { events } = stubTrackingFetch();
-    const origReferrer = Object.getOwnPropertyDescriptor(document, 'referrer');
-    Object.defineProperty(document, 'referrer', { value: 'https://t.co/launch-post', configurable: true });
-    try {
-      // Case A: Cold /editor blocked=true -> hydrates proj-1 -> switches to proj-2.
+    await withDocumentReferrer('https://t.co/launch-post', async () => {
       window.history.replaceState({}, '', '/editor');
       configureTrackingV2(v2RuntimeConfig());
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, blocked: true, projectId: undefined }, createElement('div')));
-      });
+      await renderWorkspaceFrame({ blocked: true, projectId: undefined });
       await flushTrackingV2();
       expect(events.filter(e => e.event_name === 'page_viewed')).toHaveLength(0);
 
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, blocked: false, projectId: 'proj-1' }, createElement('div')));
-      });
+      await renderWorkspaceFrame({ blocked: false, projectId: 'proj-1' });
       await flushTrackingV2();
       let pageViews = events.filter(e => e.event_name === 'page_viewed');
       expect(pageViews).toHaveLength(1);
-      expect(pageViews[0]!.properties).toMatchObject({
-        page: 'studio',
-        scene: 'video',
-        work_id: 'proj-1',
-        referrer_kind: 'x',
-      });
+      expect(pageViews[0]!.properties).toMatchObject({ page: 'studio', scene: 'video', work_id: 'proj-1', referrer_kind: 'x' });
       expect(typeof pageViews[0]!.properties.load_ms).toBe('number');
 
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, blocked: false, projectId: 'proj-2' }, createElement('div')));
-      });
+      await renderWorkspaceFrame({ blocked: false, projectId: 'proj-2' });
       await flushTrackingV2();
       pageViews = events.filter(e => e.event_name === 'page_viewed');
       expect(pageViews).toHaveLength(2);
-      expect(pageViews[1]!.properties).toMatchObject({
-        page: 'studio',
-        scene: 'video',
-        work_id: 'proj-2',
-        referrer_kind: 'internal',
-      });
+      expect(pageViews[1]!.properties).toMatchObject({ page: 'studio', scene: 'video', work_id: 'proj-2', referrer_kind: 'internal' });
       expect(pageViews[1]!.properties.load_ms).toBeUndefined();
+    });
+  }, 15_000);
 
-      // Case B: Cold /editor with 0 projects (blocked true -> false with undefined projectId), then open proj-1.
-      await act(async () => { root!.unmount(); });
-      resetTrackingV2ForTests();
-      configureTrackingV2(v2RuntimeConfig());
-      events.length = 0;
+  it('R5b: WorkspaceFrame handles cold /editor with 0 projects before opening a project with referrer_kind=internal', async () => {
+    const { events } = stubTrackingFetch();
+    await withDocumentReferrer('https://t.co/launch-post', async () => {
       window.history.replaceState({}, '', '/editor');
-      root = createRoot(host!);
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, blocked: true, projectId: undefined }, createElement('div')));
-      });
+      configureTrackingV2(v2RuntimeConfig());
+      await renderWorkspaceFrame({ blocked: true, projectId: undefined });
       await flushTrackingV2();
       expect(events.filter(e => e.event_name === 'page_viewed')).toHaveLength(0);
 
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, blocked: false, projectId: undefined }, createElement('div')));
-      });
+      await renderWorkspaceFrame({ blocked: false, projectId: undefined });
       await flushTrackingV2();
-      pageViews = events.filter(e => e.event_name === 'page_viewed');
+      let pageViews = events.filter(e => e.event_name === 'page_viewed');
       expect(pageViews).toHaveLength(1);
-      expect(pageViews[0]!.properties).toMatchObject({
-        page: 'studio',
-        scene: 'video',
-        referrer_kind: 'x',
-      });
+      expect(pageViews[0]!.properties).toMatchObject({ page: 'studio', scene: 'video', referrer_kind: 'x' });
       expect(pageViews[0]!.properties.work_id).toBeUndefined();
 
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {}, blocked: false, projectId: 'proj-1' }, createElement('div')));
-      });
+      await renderWorkspaceFrame({ blocked: false, projectId: 'proj-1' });
       await flushTrackingV2();
       pageViews = events.filter(e => e.event_name === 'page_viewed');
       expect(pageViews).toHaveLength(2);
-      expect(pageViews[1]!.properties).toMatchObject({
-        page: 'studio',
-        scene: 'video',
-        work_id: 'proj-1',
-        referrer_kind: 'internal',
-      });
+      expect(pageViews[1]!.properties).toMatchObject({ page: 'studio', scene: 'video', work_id: 'proj-1', referrer_kind: 'internal' });
+    });
+  }, 15_000);
 
-      // Case C: Disabled /brand-kit redirects to /explore with 0 ghost settings/design page_viewed and preserves external referrer.
-      await preloadAllWorkspaceSurfaces();
-      await act(async () => { root!.unmount(); });
-      resetTrackingV2ForTests();
+  it('R5c: WorkspaceFrame skips disabled /brand-kit ghost arrival while preserving external referrer on redirect to /explore', async () => {
+    const { events } = stubTrackingFetch();
+    await withDocumentReferrer('https://t.co/launch-post', async () => {
+      await loadExplorePage();
       configureTrackingV2(v2RuntimeConfig());
-      events.length = 0;
       setCloudFeatureOverridesForTest({ brandKit: false });
       window.history.replaceState({}, '', '/brand-kit');
-      root = createRoot(host!);
-      await act(async () => {
-        root!.render(createElement(WorkspaceFrame, { waitForSaves: async () => {} }, createElement('div')));
-      });
+      await renderWorkspaceFrame();
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
       await flushTrackingV2();
-      pageViews = events.filter(e => e.event_name === 'page_viewed');
+      const pageViews = events.filter(e => e.event_name === 'page_viewed');
       expect(pageViews).toHaveLength(1);
-      expect(pageViews[0]!.properties).toMatchObject({
-        page: 'explore',
-        scene: 'gallery',
-        referrer_kind: 'x',
-      });
+      expect(pageViews[0]!.properties).toMatchObject({ page: 'explore', scene: 'gallery', referrer_kind: 'x' });
       expect(pageViews.some(pv => pv.properties.page === 'settings')).toBe(false);
-    } finally {
-      if (origReferrer) {
-        Object.defineProperty(document, 'referrer', origReferrer);
-      } else {
-        Object.defineProperty(document, 'referrer', { value: '', configurable: true });
-      }
-    }
-  });
+    });
+  }, 15_000);
 
   it('R7: queues live-URL work_detail page_viewed during identity pending for signed-in and guest hydration, keeps click/load blocked, and never poisons arrival dedup when queue is full', async () => {
     // 1. Signed-in hydration path

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -49,6 +50,7 @@ import {
   registerGameRequestContextBridge,
   withGameRequestHeaders,
 } from '../../gateway/cloud/shelf/request-context.ts';
+import { prismPublicOrigin } from '../../shared/prism-publication.ts';
 import { VERSION } from '../../shared/version.ts';
 
 const TEST_DSN = 'https://publickey@sentry.example.invalid/42';
@@ -127,7 +129,7 @@ describe('@openmotion/observability config & HTML runtime injection', () => {
     assert.ok(rendered.includes('\\u003c/script\\u003e'));
     assert.ok(rendered.includes(`"release":"openmotion@1.2.3-$'-$$-$\\u0026"`));
     assert.equal(rendered.match(/<main>ok<\/main>/g)?.length, 1);
-    assert.ok(rendered.includes(`window.${RUNTIME_CONFIG_GLOBAL_KEY}=Object.freeze(`));
+    assert.ok(rendered.includes(`<script type="application/json" id="${RUNTIME_CONFIG_GLOBAL_KEY}">`));
 
     const strippedHtml = injectRuntimeConfigIntoHtml(html, null);
     assert.equal(strippedHtml, '<!doctype html><html><head></head><body><main>ok</main></body></html>');
@@ -399,6 +401,93 @@ describe('Cloud infra config & API runtime injection + production sourcemap guar
     );
   });
 
+  it('isolates the managed image DSN while preserving operator reporting on other deployments', async t => {
+    const root = await mkdtemp(path.join(tmpdir(), 'og-web-sentry-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(path.join(root, 'studio/build'), { recursive: true });
+    await mkdir(path.join(root, 'shared'));
+    await writeFile(path.join(root, 'studio/build/index.html'), '<html><head></head><body></body></html>');
+    await mkdir(path.join(root, 'deploy'));
+    await mkdir(path.join(root, '.git'));
+    const script = path.join(root, 'deploy/build-web-sentry.mjs');
+    await copyFile('deploy/build-web-sentry.mjs', script);
+    await writeFile(path.join(root, '.git/HEAD'), 'AABBCC112233445566778899aabbccddeeff0011\n');
+    const build = (dsn: string, commit = '', environment = '') => execFileSync(process.execPath,
+      [script, dsn, environment, commit, TEST_DSN], { cwd: root });
+    const render = async (deployment?: string, hostname = 'apps.open-design.ai', mode = 'cloud', runtimeDsn?: string) => {
+      const api = createStubApiDeps(root, {
+        APP_PRODUCT: 'opengame', APP_DEPLOYMENT_MODE: mode, APP_PUBLIC_ORIGIN: 'https://' + hostname,
+        SENTRY_WEB_DSN: runtimeDsn, SENTRY_RELEASE: runtimeDsn ? 'operator@version' : undefined, SENTRY_ENVIRONMENT: deployment,
+      });
+      const html = await (await api.app.request('/')).text();
+      assert.equal(api.sentryWebEnabled, html.includes(RUNTIME_CONFIG_GLOBAL_KEY));
+      return html;
+    };
+    assert.ok(!(await render('production', 'apps.open-design.ai', 'cloud', LOOPBACK_DSN)).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    build('', 'abcdef123456');
+    assert.ok(!(await render('production')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    build('managed');
+    const testDomain = new URL(prismPublicOrigin('dev')).hostname.slice(2);
+    for (const mode of ['local', 'hybrid']) {
+      assert.ok(!(await render('production', 'apps.open-design.ai', mode)).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    }
+    for (const env of ['production', 'test', 'lane']) {
+      assert.ok(!(await render(env, 'apps.example.com')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+      assert.ok(!(await render(env, 'opengame-topic.example.com')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    }
+    assert.ok(!(await render('production', 'apps.open-design.ai.example.com')).includes(TEST_DSN));
+    assert.ok(!(await render('test', 'apps.example.com', 'cloud', TEST_DSN)).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    const hosted = await render('production', 'apps.open-design.ai', 'cloud', LOOPBACK_DSN);
+    assert.ok(hosted.includes(TEST_DSN) && !hosted.includes(LOOPBACK_DSN) && !hosted.includes('operator@version'));
+    for (const mode of ['cloud', 'local', 'hybrid']) {
+      const own = await render('staging', 'apps.example.com', mode, LOOPBACK_DSN);
+      assert.ok(own.includes(LOOPBACK_DSN) && !own.includes(TEST_DSN));
+      assert.ok(own.includes('"environment":"staging"') && own.includes('"release":"operator@version"'));
+    }
+    build('https://operator@sentry.example.invalid/99');
+    const preferred = await render('staging', 'apps.example.com', 'cloud', LOOPBACK_DSN);
+    assert.ok(preferred.includes(LOOPBACK_DSN) && !preferred.includes('sentry.example.invalid/99'));
+    build(LOOPBACK_DSN);
+    const custom = await render('staging', 'apps.example.com', 'local');
+    assert.ok(custom.includes(LOOPBACK_DSN) && custom.includes('"environment":"staging"'));
+    build('managed');
+    assert.ok((await render('test', 'apps.open-design.' + testDomain)).includes(TEST_DSN));
+    assert.ok((await render('test', 'opengame-topic.' + testDomain)).includes(TEST_DSN));
+    assert.ok((await render('test', 'opengame-topic.open-design.' + testDomain)).includes(TEST_DSN));
+    build('');
+    assert.ok(!(await render('production', 'apps.open-design.ai')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    build(TEST_DSN, 'not-a-sha');
+    assert.ok(!(await render('production')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    build(TEST_DSN);
+    assert.ok(!(await render()).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    assert.ok(!(await render('production', 'apps.example.com')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    assert.ok(!(await render('production', 'apps.open-design.ai', 'local')).includes(RUNTIME_CONFIG_GLOBAL_KEY));
+    for (const [env, host, expected] of [
+      ['production', 'apps.open-design.ai', 'production'],
+      ['test', 'apps.open-design.' + testDomain, 'test'],
+      ['test', 'opengame-topic.' + testDomain, 'lane'],
+    ]) {
+      const html = await render(env, host);
+      assert.ok(html.includes(TEST_DSN));
+      assert.ok(html.includes('"release":"opengame@aabbcc112233"'));
+      assert.ok(html.includes('"environment":"' + expected + '"'));
+      assert.ok(!html.includes('"dist":'));
+    }
+    build(TEST_DSN, '123456789abc', 'lane');
+    const overridden = await render(undefined, 'opengame-topic.' + testDomain);
+    assert.ok(overridden.includes('"environment":"lane"'));
+    assert.ok(overridden.includes('"release":"opengame@123456789abc"'));
+  });
+
+  it('pins the unified open-design-web managed Sentry DSN in deploy/Dockerfile.services (OPEND-8348)', async () => {
+    const dockerfile = await readFile('deploy/Dockerfile.services', 'utf8');
+    assert.match(
+      dockerfile,
+      /^ARG MANAGED_WEB_DSN=https:\/\/fbf1a6b5b39198cdf97edb229e50d43e@o4507205453414400\.ingest\.us\.sentry\.io\/4512643265396736$/m,
+    );
+    assert.doesNotMatch(dockerfile, /4512621233307648/);
+  });
+
   it('injects runtime Sentry config into SPA HTML only when configured and blocks .map in production', async (t) => {
     const runtimeRoot = await mkdtemp(path.join(tmpdir(), 'om-obs-api-'));
     t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
@@ -445,7 +534,7 @@ describe('Cloud infra config & API runtime injection + production sourcemap guar
     const injectedRes = await enabledApi.app.request('/editor/test-route');
     assert.equal(injectedRes.status, 200);
     const injectedHtml = await injectedRes.text();
-    assert.ok(injectedHtml.includes(`window.${RUNTIME_CONFIG_GLOBAL_KEY}=Object.freeze(`));
+    assert.ok(injectedHtml.includes(`<script type="application/json" id="${RUNTIME_CONFIG_GLOBAL_KEY}">`));
     assert.ok(injectedHtml.includes(TEST_DSN));
     assert.ok(injectedHtml.includes('"environment":"staging"'));
     assert.ok(injectedHtml.includes('"release":"openmotion@test-rel"'));
@@ -453,7 +542,7 @@ describe('Cloud infra config & API runtime injection + production sourcemap guar
 
     const unknownInjectedRes = await enabledApi.app.request('/projects/test-route');
     assert.equal(unknownInjectedRes.status, 404);
-    assert.ok((await unknownInjectedRes.text()).includes(`window.${RUNTIME_CONFIG_GLOBAL_KEY}=Object.freeze(`));
+    assert.ok((await unknownInjectedRes.text()).includes(`<script type="application/json" id="${RUNTIME_CONFIG_GLOBAL_KEY}">`));
 
     const headRes = await enabledApi.app.request('/', { method: 'HEAD' });
     assert.equal(headRes.status, 200);
@@ -492,14 +581,15 @@ describe('Cloud infra config & API runtime injection + production sourcemap guar
     const prodJsRes = await prodApi.app.request('/editor-assets/index.js');
     assert.equal(prodJsRes.status, 200);
 
-    // 4. Default Sentry release and injected browser product identity follow APP_PRODUCT dynamically
+    // 4. Product identity is independent of the optional OpenGame image configuration.
     const ogApi = createStubApiDeps(runtimeRoot, {
       APP_PRODUCT: 'opengame',
       SENTRY_WEB_DSN: TEST_DSN,
     });
     const ogHtml = await (await ogApi.app.request('/')).text();
+    assert.ok(ogHtml.includes(TEST_DSN));
     assert.ok(ogHtml.includes(`"release":"opengame@${VERSION}"`), 'expected dynamic opengame Sentry release');
-    assert.ok(ogHtml.includes('window.__OM_SOURCE_PRODUCT__="opengame"'), 'expected runtime __OM_SOURCE_PRODUCT__ injection');
+    assert.ok(ogHtml.includes('<script type="application/json" id="__OM_SOURCE_PRODUCT__">"opengame"</script>'), 'expected runtime __OM_SOURCE_PRODUCT__ injection');
   });
 
   it('validates OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_TRACES_SAMPLE_RATE in parseConfig', () => {
@@ -895,11 +985,21 @@ describe('Cloud Node Lens P0 correlation + P1 OTLP/HTTP JSON traces -> Tempo', (
     assert.equal(typeof beforeSendTransaction, 'function');
     assert.equal(typeof beforeBreadcrumb, 'function');
 
+    // Drop auth details before quota accounting. Keep testing URL redaction on other routes.
+    for (const url of [
+      'https://app.example.test/auth/callback', 'https://app.example.test/studio/auth/session',
+      'https://id.example.test/api/auth/sign-in/email',
+    ]) {
+      assert.equal(beforeSend({ request: { url } }), null);
+      assert.equal(beforeSend({ extra: { url } }), null);
+      assert.equal(beforeBreadcrumb({ category: 'fetch', data: { url } }), null);
+    }
+
     // 1. Scrubs om_pt_/om_pl_ preview credentials, preview_token, X-Amz-Signature, and OAuth code/state
     const scrubbed = beforeSend({
       message: `Leak om_pt_abc123.def456 and om_pl_${'x'.repeat(43)}`,
       request: {
-        url: 'https://app.open-design.ai/auth/callback?code=secret_code&state=secret_state&preview_token=tok1&X-Amz-Signature=sig123',
+        url: 'https://app.example.test/integration/callback?next=/auth/session&code=secret_code&state=secret_state&preview_token=tok1&X-Amz-Signature=sig123',
       },
     });
     assert.ok(scrubbed);
@@ -914,7 +1014,7 @@ describe('Cloud Node Lens P0 correlation + P1 OTLP/HTTP JSON traces -> Tempo', (
     // 2. Scrubs sensitive query params on breadcrumbs and drops /t/events breadcrumbs
     const crumb = beforeBreadcrumb({
       category: 'fetch',
-      data: { url: 'https://app.open-design.ai/api/foo?preview_token=pt_secret&X-Amz-Signature=abc' },
+      data: { url: 'https://app.open-design.ai/api/foo?next=/auth/session&preview_token=pt_secret&X-Amz-Signature=abc' },
     });
     assert.ok(crumb);
     const crumbUrl = String((crumb.data as { url?: string })?.url ?? '');

@@ -2,12 +2,17 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import { isIP } from 'node:net';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
+import { installGatewayMetrics } from './gateway-metrics.ts';
+export { observePilotRequest } from './gateway-metrics.ts';
 import { cloudPhase1Tools } from '../../shared/cloud-phase1-tools.ts';
 import { externalGameTools } from '../../shared/external-game-mcp.ts';
 import { externalMediaTools } from '../../shared/external-media-mcp.ts';
 import { finalVideoTool } from '../../shared/phase1-tools.ts';
 import { publicToolName } from '../../shared/public-names.mjs';
 import { QUEUE_NAMES, type QueueName } from '../contracts/jobs.ts';
+import { createBullMqJobWaitHistogram, observeBullMqJobWait, type BullMqClaimedJobTiming } from './bullmq-job-wait.ts';
+import { collectBullMqQueueDepth, type BullMqQueueCollectorTarget } from './bullmq-queue-depth.ts';
+export type { BullMqQueueCollectorTarget } from './bullmq-queue-depth.ts';
 
 export const metricsRegistry = new Registry();
 export const METRICS_CONTENT_TYPE = metricsRegistry.contentType;
@@ -129,7 +134,7 @@ export type PilotRequestOp =
   | 'update_settings';
 export type BinaryOutcome = 'ok' | 'error';
 export type PilotGrantTokenOp = 'issue' | 'refresh';
-export type BullMqQueueState = 'waiting' | 'active' | 'delayed' | 'failed';
+export type BullMqQueueState = 'waiting' | 'active' | 'delayed' | 'failed' | 'prioritized';
 export type BullMqJobOutcome = 'completed' | 'failed';
 export type DependencyName = 'pg' | 'redis' | 's3';
 
@@ -205,8 +210,37 @@ function normalizeDependencyOp(op: string): string {
 // Metric Definitions
 // ---------------------------------------------------------------------------
 
+/** Product prefix for metric names exported by this service. */
+export const METRIC_NAME_PREFIX = 'opengame_';
+
+export const previewDocumentBytes = new Histogram({
+  name: `${METRIC_NAME_PREFIX}preview_document_bytes`,
+  help: 'UTF-8 bytes of compiled preview HTML before request-specific substitutions.',
+  buckets: [64 * 1024, 256 * 1024, ...[1, 4, 8, 16, 32, 64, 128].map(mib => mib * 1024 * 1024)],
+  registers: [metricsRegistry],
+});
+
+export const previewBuildDuration = new Histogram({
+  name: `${METRIC_NAME_PREFIX}preview_build_duration_seconds`,
+  help: 'Preview compilation time including failed builds, excluding queue wait.',
+  buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60],
+  registers: [metricsRegistry],
+});
+
+export const previewCacheOversize = new Counter({
+  name: `${METRIC_NAME_PREFIX}preview_cache_oversize_total`,
+  help: 'Preview documents skipped because one entry exceeds the cache budget.',
+  registers: [metricsRegistry],
+});
+
+export const previewFontFallback = new Counter({
+  name: `${METRIC_NAME_PREFIX}preview_font_fallback_total`,
+  help: 'Preview documents returned with degraded font loading.',
+  registers: [metricsRegistry],
+});
+
 export const httpRequestsTotal = new Counter({
-  name: 'opengame_http_requests_total',
+  name: `${METRIC_NAME_PREFIX}http_requests_total`,
   help: 'Total HTTP requests served by opengame-api.',
   labelNames: ['method', 'route', 'status'] as const,
   registers: [metricsRegistry],
@@ -223,6 +257,36 @@ export const httpRequestDurationSeconds = new Histogram({
 export const httpInFlight = new Gauge({
   name: 'opengame_http_in_flight',
   help: 'Current number of in-flight HTTP requests in opengame-api.',
+  registers: [metricsRegistry],
+});
+
+// Pod-local scratch disk usage. A background sampler sets these values, so a scrape never walks the disk.
+// `dir` is a bounded label: `tmp` (the whole temporary directory) or `font_cache` (the font download cache).
+export const scratchDirBytes = new Gauge({
+  name: `${METRIC_NAME_PREFIX}tmp_bytes`,
+  help: 'Bytes allocated on disk under a pod-local scratch directory, from the latest background scan.',
+  labelNames: ['dir'] as const,
+  registers: [metricsRegistry],
+});
+
+export const scratchDirFiles = new Gauge({
+  name: `${METRIC_NAME_PREFIX}tmp_files`,
+  help: 'Number of files under a pod-local scratch directory, from the latest background scan.',
+  labelNames: ['dir'] as const,
+  registers: [metricsRegistry],
+});
+
+export const scratchDirScanTimestampSeconds = new Gauge({
+  name: `${METRIC_NAME_PREFIX}tmp_scan_timestamp_seconds`,
+  help: 'Unix time of the latest completed scan of a pod-local scratch directory.',
+  labelNames: ['dir'] as const,
+  registers: [metricsRegistry],
+});
+
+export const scratchCacheEvictedBytesTotal = new Counter({
+  name: `${METRIC_NAME_PREFIX}tmp_cache_evicted_bytes_total`,
+  help: 'Bytes removed from a bounded pod-local cache to keep it within its size budget.',
+  labelNames: ['dir'] as const,
   registers: [metricsRegistry],
 });
 
@@ -285,14 +349,6 @@ export const mcpToolCallDurationSeconds = new Histogram({
   registers: [metricsRegistry],
 });
 
-export interface BullMqQueueCollectorTarget {
-  readonly name: string;
-  getJobCounts(...types: string[]): Promise<Record<string, number>>;
-  getWaiting(start?: number, end?: number): Promise<Array<{ timestamp?: number } | undefined>>;
-}
-
-const BULLMQ_TRACKED_STATES: readonly BullMqQueueState[] = ['waiting', 'active', 'delayed', 'failed'];
-const BULLMQ_COLLECT_TIMEOUT_MS = 2_000;
 const registeredBullMqQueues = new Map<string, BullMqQueueCollectorTarget>();
 let activeRegisteredQueuesCollection: Promise<void> | null = null;
 
@@ -349,13 +405,15 @@ export const bullMqJobsStalledTotal = new Counter({
   registers: [metricsRegistry],
 });
 
+const BULLMQ_JOB_DURATION_METRIC = 'opengame_bullmq_job_duration_seconds';
 export const bullMqJobDurationSeconds = new Histogram({
-  name: 'opengame_bullmq_job_duration_seconds',
+  name: BULLMQ_JOB_DURATION_METRIC,
   help: 'BullMQ job execution duration in seconds.',
   labelNames: ['queue', 'outcome'] as const,
   buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600],
   registers: [metricsRegistry],
 });
+export const bullMqJobWaitSeconds = createBullMqJobWaitHistogram(metricsRegistry, BULLMQ_JOB_DURATION_METRIC);
 
 export const dependencyOperationsTotal = new Counter({
   name: 'opengame_dependency_operations_total',
@@ -421,17 +479,6 @@ export function recordPilotRequest(op: PilotRequestOp | string, outcome: BinaryO
   pilotRequestsTotal.inc({ op: normalizePilotRequestOp(op), outcome });
 }
 
-export async function observePilotRequest<T>(op: PilotRequestOp, fn: () => Promise<T>): Promise<T> {
-  try {
-    const result = await fn();
-    recordPilotRequest(op, 'ok');
-    return result;
-  } catch (error) {
-    recordPilotRequest(op, 'error');
-    throw error;
-  }
-}
-
 export function recordPilotGrantToken(op: PilotGrantTokenOp, outcome: BinaryOutcome): void {
   pilotGrantTokensTotal.inc({ op: normalizePilotGrantOp(op), outcome });
 }
@@ -442,6 +489,8 @@ export function recordSuperAgentTurn(studio: string, result: string | undefined)
     : TURN_RESULTS.OTHER;
   superAgentTurnsTotal.inc({ studio: TURN_STUDIOS.has(studio) ? studio : 'none', outcome, reason });
 }
+
+installGatewayMetrics({ recordPilotRequest, recordSuperAgentTurn, trackPilotSseStream });
 
 export function recordMcpToolCall(params: {
   tool: string;
@@ -484,35 +533,30 @@ export interface BullMqWorkerEventsSource {
   on(event: 'completed', listener: (...args: unknown[]) => void): unknown;
   on(event: 'failed', listener: (...args: unknown[]) => void): unknown;
   on(event: 'stalled', listener: (...args: unknown[]) => void): unknown;
+  on(event: 'active', listener: (job: BullMqClaimedJobTiming) => void): unknown;
 }
 
 export function instrumentBullMqWorker(queue: QueueName | string, worker: BullMqWorkerEventsSource): void {
   const queueLabel = normalizeBullMqQueueLabel(queue);
+  worker.on('active', (job) => observeBullMqJobWait(bullMqJobWaitSeconds, queueLabel, job));
   worker.on('completed', () => {
     bullMqJobsCompletedTotal.inc({ queue: queueLabel });
   });
-  worker.on('failed', () => {
-    bullMqJobsFailedTotal.inc({ queue: queueLabel });
-  });
-  worker.on('stalled', () => {
-    bullMqJobsStalledTotal.inc({ queue: queueLabel });
-  });
+  worker.on('failed', () => bullMqJobsFailedTotal.inc({ queue: queueLabel }));
+  worker.on('stalled', () => bullMqJobsStalledTotal.inc({ queue: queueLabel }));
 }
 
-function isBullMqDelayedControlError(error: unknown): boolean {
-  return Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === 'DelayedError');
-}
+const isBullMqDelayedControlError = (error: unknown): boolean =>
+  Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === 'DelayedError');
 
-export async function runWithBullMqJobDuration<T>(queue: QueueName | string, fn: () => Promise<T>): Promise<T> {
+export async function runWithBullMqJobDuration<T>(queue: QueueName | string, fn: () => Promise<T>, options?: { isYieldResult?: (result: T) => boolean }): Promise<T> {
   const startNs = process.hrtime.bigint();
   try {
     const result = await fn();
-    recordBullMqJobDuration(queue, 'completed', elapsedSecondsSince(startNs));
+    if (!options?.isYieldResult?.(result)) recordBullMqJobDuration(queue, 'completed', elapsedSecondsSince(startNs));
     return result;
   } catch (error) {
-    if (!isBullMqDelayedControlError(error)) {
-      recordBullMqJobDuration(queue, 'failed', elapsedSecondsSince(startNs));
-    }
+    if (!isBullMqDelayedControlError(error)) recordBullMqJobDuration(queue, 'failed', elapsedSecondsSince(startNs));
     throw error;
   }
 }
@@ -530,62 +574,13 @@ export function registerBullMqQueuesForMetrics(queues: readonly BullMqQueueColle
   };
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  if (timeoutMs <= 0) return promise;
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+export function collectBullMqQueueMetrics(queues: readonly BullMqQueueCollectorTarget[], options: { nowMs?: number; timeoutMs?: number } = {}): Promise<void> {
+  return collectBullMqQueueDepth(queues, {
+    ...options,
+    normalizeQueue: normalizeBullMqQueueLabel,
+    setCount: (queue, state, value) => bullMqQueueJobs.set({ queue, state }, value),
+    setOldest: (queue, value) => bullMqOldestWaitingSeconds.set({ queue }, value),
   });
-}
-
-export async function collectBullMqQueueMetrics(
-  queues: readonly BullMqQueueCollectorTarget[],
-  options: { nowMs?: number; timeoutMs?: number } = {},
-): Promise<void> {
-  const nowMs = options.nowMs ?? Date.now();
-  const timeoutMs = options.timeoutMs ?? BULLMQ_COLLECT_TIMEOUT_MS;
-
-  await Promise.all(
-    queues.map(async (queue) => {
-      const queueLabel = normalizeBullMqQueueLabel(queue.name);
-      try {
-        const [counts, oldestWaiting] = await withTimeout(
-          Promise.all([
-            queue.getJobCounts(...BULLMQ_TRACKED_STATES),
-            queue.getWaiting(0, 0),
-          ]),
-          timeoutMs,
-        );
-        for (const state of BULLMQ_TRACKED_STATES) {
-          const count = counts[state];
-          bullMqQueueJobs.set(
-            { queue: queueLabel, state },
-            typeof count === 'number' && Number.isFinite(count) ? count : 0,
-          );
-        }
-        const oldestTimestamp = oldestWaiting[0]?.timestamp;
-        const oldestAgeSec =
-          typeof oldestTimestamp === 'number' && Number.isFinite(oldestTimestamp)
-            ? Math.max(0, (nowMs - oldestTimestamp) / 1000)
-            : 0;
-        bullMqOldestWaitingSeconds.set({ queue: queueLabel }, oldestAgeSec);
-      } catch {
-        // Keep /metrics available even if a queue count query times out or Redis blips.
-      }
-    }),
-  );
 }
 
 export function recordDependencyOperation(params: {

@@ -1,4 +1,7 @@
 import type * as SentryTypes from '@sentry/react';
+import { AUTH_REQUEST, authSurfaceMounted, canShowAuthForm, protectAuthFetch } from './auth-privacy.ts';
+import { cleanBrowserEnvelope, cleanRequestUrls, excludedSpan } from './browser-urls.ts';
+import { createPageBundleFilter, PAGE_BUNDLE } from './page-bundles.ts';
 import type { ErrorInfo } from 'react';
 import { sentryPlugin, type SentryBrowserSdkLike as LensSentrySdkLike } from '@powerformer/lens/plugins/sentry';
 import {
@@ -12,7 +15,6 @@ import {
 } from './sanitize.ts';
 
 const MAX_QUEUED_BOOT_OPERATIONS = 50;
-const FIRST_PARTY_CDN_ORIGIN = 'https://r.open-design.ai';
 // These API families can redirect to presigned storage. Trace headers attached
 // on the first hop travel to the bucket and turn a simple GET into a preflight.
 const storageRoutes = [
@@ -33,6 +35,7 @@ export const PRESIGNED_STORAGE_REDIRECT_PATH_PATTERN = new RegExp(
 
 export interface SentryBrowserSdkLike {
   init: typeof SentryTypes.init;
+  breadcrumbsIntegration?: typeof SentryTypes.breadcrumbsIntegration;
   browserTracingIntegration: typeof SentryTypes.browserTracingIntegration;
   captureException: typeof SentryTypes.captureException;
   captureReactException: typeof SentryTypes.captureReactException;
@@ -120,18 +123,25 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// Keep the i flag so Sentry uses this target directly instead of rebuilding it from source.
+class TraceTarget extends RegExp {
+  override test(url: string): boolean {
+    return !AUTH_REQUEST.test(url) && super.test(url);
+  }
+}
+
 function resolveTracePropagationTargets(
   config: BrowserObservabilityConfig,
 ): Array<string | RegExp> {
   if (config.tracePropagationTargets && config.tracePropagationTargets.length > 0) {
     // Sentry tests custom strings as substrings, against the full URL and,
     // for same-origin requests, the pathname. Exclude redirects in both forms.
-    return config.tracePropagationTargets.map(target => new RegExp(
+    return config.tracePropagationTargets.map(target => new TraceTarget(
       `^(?!(?:https?://[^/?#]+)?${storagePath}).*${escapeRegExp(target)}`, 'i',
     ));
   }
   // A pathname target matches only same-origin requests in the browser SDK.
-  return [new RegExp(`^(?!${storagePath})${apiPrefix}`)];
+  return [new TraceTarget(`^(?!${storagePath})${apiPrefix}`, 'i')];
 }
 
 function resolveBrowserAppName(): string {
@@ -154,7 +164,7 @@ function isEmbeddedPresentation(): boolean {
 }
 
 function enqueueOperation(op: QueuedOperation): void {
-  if (queuedOperations.length >= MAX_QUEUED_BOOT_OPERATIONS) return;
+  if (authSurfaceMounted() || queuedOperations.length >= MAX_QUEUED_BOOT_OPERATIONS) return;
   queuedOperations.push(op);
 }
 
@@ -271,19 +281,48 @@ function installEarlyBootListeners(): () => void {
 function initializeSdkInstance(
   sdk: SentryBrowserSdkLike,
   config: BrowserObservabilityConfig,
+  allowEvent: ReturnType<typeof createPageBundleFilter>,
 ): boolean {
   try {
     // Delegate Sentry initialization to Lens `sentryPlugin` so `propagateTraceparent: true`,
     // `/t/events` anti-loop filtering, PII scrubbing, session error quota, and live `session_id`
     // linkage are enabled uniformly by default, while also preserving OpenGame's preview-path
     // suppression on transactions (`beforeSendTransaction`).
+    const privateDocument = typeof document !== 'undefined' && canShowAuthForm(document);
     const wrappedSdk: SentryBrowserSdkLike = {
       ...sdk,
+      browserTracingIntegration(options) {
+        // These Sentry metrics include DOM selectors. Tracert keeps the numeric vitals.
+        return sdk.browserTracingIntegration(privateDocument
+          ? { ...options, webVitals: { ignore: ['inp', 'lcp', 'cls'] } }
+          : options);
+      },
       init(initOptions) {
         const prevBeforeSendTransaction = initOptions.beforeSendTransaction;
         renderCrashClient = sdk.init({
           ...initOptions,
+          dataCollection: { ...initOptions.dataCollection, urlQueryParams: false },
+          beforeSendSpan(span) {
+            const accepted = initOptions.beforeSendSpan ? initOptions.beforeSendSpan(span) : span;
+            if (!accepted) {
+              Object.assign(span, { [excludedSpan]: true });
+              return accepted;
+            }
+            return cleanRequestUrls(accepted);
+          },
+          beforeBreadcrumb(crumb, hint) {
+            if (authSurfaceMounted()) return null;
+            return cleanRequestUrls(initOptions.beforeBreadcrumb ? initOptions.beforeBreadcrumb(crumb, hint) : crumb);
+          },
+          beforeSend(event, hint) {
+            // Discard duplicates before Lens charges its shared session quota.
+            if (authSurfaceMounted() || AUTH_REQUEST.test(event.request?.url ?? '') ||
+                (typeof event.extra?.url === 'string' && AUTH_REQUEST.test(event.extra.url)) ||
+                !allowEvent(event)) return null;
+            return initOptions.beforeSend ? initOptions.beforeSend(event, hint) : event;
+          },
           beforeSendTransaction(event, hint) {
+            if (AUTH_REQUEST.test(event.request?.url ?? '') || AUTH_REQUEST.test(event.transaction ?? '')) return null;
             if (shouldDropBrowserEvent(event as unknown as SentryLikeEvent, { previewOrigin: config.previewOrigin })) {
               return null;
             }
@@ -292,16 +331,13 @@ function initializeSdkInstance(
               : event;
           },
         });
+        renderCrashClient?.on?.('beforeEnvelope', cleanBrowserEnvelope);
         return renderCrashClient;
       },
     };
     const previewExcludeUrls: Array<string | RegExp> = config.previewOrigin
       ? [config.previewOrigin]
       : [];
-    const resourceErrorTargets: Array<string | RegExp> =
-      typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
-        ? [window.location.origin, /^\//, FIRST_PARTY_CDN_ORIGIN]
-        : [/^\//, FIRST_PARTY_CDN_ORIGIN];
     const monitor = sentryPlugin({
       sdk: wrappedSdk as unknown as LensSentrySdkLike,
       dsn: config.dsn,
@@ -310,17 +346,22 @@ function initializeSdkInstance(
       storageRedirectPaths: [PRESIGNED_STORAGE_REDIRECT_PATH_PATTERN],
       previewOrigin: config.previewOrigin ?? null,
       replay: false,
+      extraIgnoreUrls: [AUTH_REQUEST],
+      // Avoid installing the keypress listener in the first place.
+      extraIntegrations: privateDocument && sdk.breadcrumbsIntegration
+        ? [sdk.breadcrumbsIntegration({ dom: false })] : [],
       captureHttpErrors: {
         enabled: true,
         ...(previewExcludeUrls.length > 0 ? { excludeUrls: previewExcludeUrls } : {}),
       },
       captureResourceErrors: {
         enabled: true,
-        targets: resourceErrorTargets,
+        targets: [PAGE_BUNDLE],
         ...(previewExcludeUrls.length > 0 ? { excludeUrls: previewExcludeUrls } : {}),
       },
     });
 
+    const previous = globalThis.window?.fetch;
     monitor.init({
       app: resolveBrowserAppName(),
       environment: config.environment,
@@ -330,6 +371,7 @@ function initializeSdkInstance(
         liveIdentityProvider?.() ?? { userId: null, sessionId: null, anonymousId: null },
     });
 
+    protectAuthFetch(previous);
     sdk.setTag('app_surface', 'studio-web');
     sdk.setTag('deployment_mode', config.deploymentMode ?? 'cloud-container');
     if (config.appVersion) sdk.setTag('app_version', config.appVersion);
@@ -376,9 +418,10 @@ export function initBrowserObservability(
   enabled = true;
   activeConfig = config;
   const currentEpoch = ++bootEpoch;
+  const allowEvent = createPageBundleFilter();
 
   if (options.sdk) {
-    const ok = initializeSdkInstance(options.sdk, config);
+    const ok = initializeSdkInstance(options.sdk, config, allowEvent);
     loadPromise = Promise.resolve(ok);
     return ok;
   }
@@ -394,7 +437,7 @@ export function initBrowserObservability(
   loadPromise = sdkPromise
     .then((sdk) => {
       if (currentEpoch !== bootEpoch || !enabled) return false;
-      return initializeSdkInstance(sdk, config);
+      return initializeSdkInstance(sdk, config, allowEvent);
     })
     .catch(() => {
       if (currentEpoch !== bootEpoch) return false;
@@ -428,7 +471,7 @@ export function captureBrowserException(
   error: unknown,
   context: CaptureExceptionContext = {},
 ): string | undefined {
-  if (!enabled) return undefined;
+  if (!enabled || authSurfaceMounted()) return undefined;
   if (!activeSdk) {
     enqueueOperation({ kind: 'exception', error, context });
     return undefined;
@@ -529,7 +572,7 @@ async function sendRenderCrash(event: SentryTypes.ErrorEvent): Promise<void> {
 /** Returns the same verified location for local diagnostics, even without a DSN. */
 export function captureStudioRenderCrash(
   error: unknown,
-  boundary: 'RouteErrorBoundary' | 'SettingsSurfaceBoundary',
+  boundary: 'RouteErrorBoundary' | 'SettingsSurfaceBoundary' | 'SectionErrorBoundary',
 ): string {
   const frame = error && typeof error === 'object' ? studioCrashFrames.get(error) : undefined;
   const site = frame ? [frame.filename, frame.lineno, frame.colno].join(':') : 'unknown';
@@ -565,7 +608,7 @@ export function captureReactBoundaryError(
   info: Pick<ErrorInfo, 'componentStack'>,
   boundaryName = 'StudioErrorBoundary',
 ): string | undefined {
-  if (!enabled) return undefined;
+  if (!enabled || authSurfaceMounted()) return undefined;
   if (!activeSdk) {
     enqueueOperation({
       kind: 'react_boundary',
@@ -644,7 +687,7 @@ export function recordPerformanceMetric(
 }
 
 export function addObservabilityBreadcrumb(breadcrumb: ObservabilityBreadcrumbInput): void {
-  if (!enabled) return;
+  if (!enabled || authSurfaceMounted()) return;
   if (!activeSdk) {
     enqueueOperation({ kind: 'breadcrumb', breadcrumb });
     return;

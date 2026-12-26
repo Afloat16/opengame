@@ -4,16 +4,17 @@ import { Button } from 'open-design-ui/button';
 import { useEffect, useLayoutEffect, useState, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/I18n';
-import { useBuildWait } from './buildWaitStore';
+import { readBuildWait } from './buildWaitStore';
+import { gamePortalRoot, gameStageAnchor, notifyGameBuild } from '../gameHostBoundary/chrome';
 import { RemixIcon } from '../icons/RemixIcons';
 import { useAccountSummary } from '../motion/AccountSettings';
 import { campaignPricingHref, campaignPricingUrl, newCampaignEntryId, pricingLinkTargetProps, productCampaignSource, useBlackFridayActive } from '../motion/campaignAttribution';
 import { markExternalCheckoutPending, useCloudWebMode } from '../motion/entitlementModalBus';
+import { resolveWorkspaceBillingNotice } from '../motion/monetization/monetizationGateBus';
 import { routeUpgradeClick } from '../motion/upgradeRouting';
 import { isUltraPlanTier } from '../motion/yearEndFlagships';
 import { interactionMethod, reportYearEndClick, reportYearEndClickV2, reportYearEndView, reportYearEndViewV2, useYearEndExposure, yearEndExposureKey, yearEndFields } from '../motion/yearEndTracking';
 import { isDesktopApp } from '../utils/platformHost';
-import guideHandUrl from '../motion/game/art/guide-hand.webp';
 import './gameBuildWait.css';
 
 /** After this long the build is described as slower than usual instead of showing an estimate. */
@@ -50,7 +51,6 @@ function useNow(enabled: boolean): number {
 }
 
 /** Where the app-wide strip goes: the top of the main stage, right of the sidebar and under any campaign banner. */
-const STRIP_ANCHOR = '.om-app-stage-body';
 const STRIP_GAP = 4;
 
 type StripPlacement = { top: number; left: number; right: number };
@@ -58,7 +58,7 @@ type StripPlacement = { top: number; left: number; right: number };
 function useStripPlacement(): StripPlacement | null {
   const [placement, setPlacement] = useState<StripPlacement | null>(null);
   useLayoutEffect(() => {
-    const anchor = document.querySelector<HTMLElement>(STRIP_ANCHOR);
+    const anchor = gameStageAnchor();
     if (!anchor) return;
     const measure = () => {
       const rect = anchor.getBoundingClientRect();
@@ -81,34 +81,8 @@ function useStripPlacement(): StripPlacement | null {
   return placement;
 }
 
-type NotificationState = 'unavailable' | NotificationPermission;
-
-function readNotificationState(): NotificationState {
-  return typeof Notification === 'undefined' ? 'unavailable' : Notification.permission;
-}
-
-/** Shows a system notification only when the page is hidden and the player already allowed it. */
 export function notifyBuildFinishedInBackground(title: string, body: string): void {
-  if (typeof document === 'undefined' || !document.hidden) return;
-  if (readNotificationState() !== 'granted') return;
-  try {
-    const note = new Notification(title, { body, tag: 'opengame-build-finished' });
-    note.onclick = () => {
-      window.focus();
-      note.close();
-    };
-  } catch {
-    // Some embedded browsers expose Notification but refuse to construct it.
-  }
-}
-
-/** The game boards' pointing hand, tapping the button so the way out of the wait is obvious at a glance. */
-function TapHint() {
-  return (
-    <span className="om-sa-build-wait-hand" aria-hidden="true">
-      <img src={guideHandUrl} alt="" width={46} height={60} decoding="async" />
-    </span>
-  );
+  notifyGameBuild(title, body, () => readBuildWait()?.chatId ?? null, 'opengame-build-finished');
 }
 
 export function GameBuildWaitStage({
@@ -132,7 +106,8 @@ export function GameBuildWaitStage({
   const { account } = useAccountSummary();
   const cloudWeb = useCloudWebMode();
   const [campaignEntryId, setCampaignEntryId] = useState(newCampaignEntryId);
-  const showYearEndStrip = campaign && !(account?.state === 'signed-in' && isUltraPlanTier(account.plan));
+  const isTeamNonOwner = resolveWorkspaceBillingNotice(account).isTeamNonOwner;
+  const showYearEndStrip = campaign && !isTeamNonOwner && !(account?.state === 'signed-in' && isUltraPlanTier(account.plan));
   const yearEndSource = productCampaignSource('header_pricing');
   const yearEndHandoff = cloudWeb && !isDesktopApp() && account?.authMode !== 'dev';
   const yearEndBinding = account?.state === 'signed-in' ? { requireAuth: true, expectedAppUserId: account.appUserId, expectedExternalWorkspaceId: account.activeWorkspace?.externalWorkspaceId } : undefined;
@@ -169,9 +144,7 @@ export function GameBuildWaitStage({
   const elapsed = startedAt === null ? null : now - startedAt;
   const progressPercent = estimateBuildProgress(elapsed);
   const takingLong = elapsed !== null && elapsed >= BUILD_TAKING_LONG_MS;
-  const followed = useBuildWait();
-  const showTapHint = !(followKey && followed?.playedWhileWaiting
-    && followed.chatId === followKey.chatId && followed.artifactId === followKey.artifactId);
+  void followKey;
   void onEnableNotifications;
 
   return (
@@ -225,13 +198,11 @@ export function GameBuildWaitStage({
               className="om-button h-auto om-sa-build-wait-play"
               data-primary={!showYearEndStrip || undefined}
               data-secondary={showYearEndStrip ? 'true' : undefined}
-              data-hinted={showTapHint || undefined}
               onClick={onPlayWhileWaiting}
             >
               <RemixIcon name="gamepad-line" size={14} />
               <span>{t('Play games while you wait')}</span>
             </Button>
-            {showTapHint && <TapHint />}
           </div>
         </div>
       )}
@@ -302,6 +273,5 @@ export function GameBuildWaitBanner({
       )}
     </div>
   );
-  // The app-wide bar is portalled to the document so no transformed ancestor shifts its fixed position.
-  return typeof document !== 'undefined' ? createPortal(banner, document.body) : banner;
+  return typeof document !== 'undefined' ? createPortal(banner, gamePortalRoot()) : banner;
 }

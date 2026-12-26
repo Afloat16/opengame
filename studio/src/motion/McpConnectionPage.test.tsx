@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderPublicBaseMeta, resetPublicBaseCache } from '../../../shared/public-base';
 import englishReadme from '../../../README.md?raw';
 import chineseReadme from '../../../README.zh-CN.md?raw';
 import { I18nProvider, languages, translate, type Locale } from '../i18n/I18n';
@@ -119,7 +120,7 @@ it('does not copy a review handoff without workspace discovery and recovers from
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
   await mount();
   const card = document.querySelector('[data-mcp-scenario="review-comments"]')!;
-  const trigger = card.querySelector<HTMLButtonElement>('.om-text-link')!;
+  const trigger = card.querySelector<HTMLButtonElement>('[data-mcp-copy-example]')!;
   expect(trigger.disabled).toBe(true);
   expect(copy).not.toHaveBeenCalled();
   failed = false;
@@ -182,6 +183,20 @@ it.each(['zh-CN', 'en', 'ja'] as const)('links the FAQ and footer to the README 
     expect(readme).toContain(`href="${link!.href}"`);
     expect(link!.target).toBe('_blank');
   }
+});
+
+it('switches the inline guide from the supported product grid', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(info)));
+  await mount();
+  const products = document.querySelector('.om-mcp-products')!;
+  expect(products.previousElementSibling?.classList.contains('om-mcp-ambient-wrap')).toBe(true);
+  expect(products.querySelectorAll('[data-client-id]')).toHaveLength(5);
+  expect(products.querySelector('[data-client-id="codex"]')).toBeNull();
+  await act(async () => products.querySelector<HTMLButtonElement>('[data-client-id="cursor"]')!.click());
+  expect(products.querySelector('[data-client-id="cursor"]')).toBeNull();
+  expect(products.querySelector('[data-client-id="codex"]')).not.toBeNull();
+  expect(tab('Cursor').getAttribute('aria-selected')).toBe('true');
+  expect(document.querySelector('h1')?.textContent).toContain('Cursor');
 });
 
 it('switches client-specific setup, copies example prompts and performs no mutations', async () => {
@@ -312,6 +327,47 @@ it('hides scenario-workflows on the cloud MCP page when workflows is explicitly 
   }
 });
 
+describe.each(['en', 'zh-CN'] as const)('cloud setup links in %s', locale => {
+  it.each(['', '/studio', '/studio/_api/site'])('separates help and transport URLs with API prefix "%s"', async apiPrefix => {
+    const publicOrigin = 'https://design.example.test';
+    const legacyOrigin = 'https://motion.example.test';
+    const cloud = buildCloudIntegrationInfo({ publicOrigin: legacyOrigin, version: '1', authMode: 'oidc', tools: info.tools });
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(cloud)));
+    setCachedCloudDisklessMode(true);
+    if (apiPrefix) {
+      document.head.insertAdjacentHTML('beforeend', renderPublicBaseMeta({
+        origin: publicOrigin, pagePrefix: '/studio', apiPrefix, authPrefix: '/studio', assetPrefix: '/assets',
+      }));
+    }
+    resetPublicBaseCache();
+    try {
+      await mount(locale, 'project');
+      const endpoint = legacyOrigin + '/mcp';
+      const help = (apiPrefix ? publicOrigin + '/studio' : legacyOrigin) + '/mcp-setup';
+      await act(async () => button(translate(locale, 'Copy setup instructions for {agent}', { agent: 'Codex' })).click());
+      const primary = copy.mock.lastCall![0];
+      await act(async () => document.querySelector<HTMLButtonElement>('#dev-drawer > button')!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[data-mcp-scenario="project-file"] button')!.click());
+      const task = copy.mock.lastCall![0];
+      expect(task).toContain('openmotion_get_project');
+      for (const text of [primary, task]) {
+        expect(text).toContain(endpoint);
+        expect(text).toContain(help);
+      }
+      await act(async () => tab('Claude Code').click());
+      await act(async () => button(translate(locale, 'Manual setup')).click());
+      await act(async () => button(translate(locale, 'Copy configuration')).click());
+      expect(copy.mock.lastCall![0]).toContain('claude mcp add');
+      expect(copy.mock.lastCall![0]).toContain(endpoint);
+    } finally {
+      document.head.querySelector('meta[name="od-public-base"]')?.remove();
+      resetPublicBaseCache();
+      setCachedCloudDisklessMode(null);
+    }
+  });
+});
+
 describe('hosted OpenGame MCP onboarding', () => {
   const origin = 'https://game.example.test';
   const examples = [
@@ -330,6 +386,34 @@ describe('hosted OpenGame MCP onboarding', () => {
   });
   afterEach(() => setCachedCloudDisklessMode(null));
 
+  it.each(['', '/studio', '/studio/_api/site'])('keeps the advertised MCP endpoint and OpenDesign heading with prefix "%s"', async prefix => {
+    const publicOrigin = 'https://design.example.test';
+    if (prefix) {
+      document.head.insertAdjacentHTML('beforeend', renderPublicBaseMeta({
+        origin: publicOrigin, pagePrefix: '/studio', apiPrefix: prefix, authPrefix: '/studio', assetPrefix: '/assets',
+      }));
+    }
+    resetPublicBaseCache();
+    try {
+      const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+      await mount('en', 'project');
+      const endpoint = origin + '/mcp';
+      expect(document.querySelector('#mcp-title')?.textContent).toMatch(/OpenDesign\s*MCP/);
+      expect(document.querySelector('[data-mcp-endpoint]')?.textContent).toContain('Streamable HTTP · ' + endpoint);
+      for (const client of ['Codex', 'Claude Code']) {
+        await act(async () => tab(client).click());
+        await act(async () => button('Copy setup instructions for ' + client).click());
+        expect(copy).toHaveBeenLastCalledWith(expect.stringContaining(endpoint));
+        await act(async () => button('Manual setup').click());
+        await act(async () => button('Copy configuration').click());
+        expect(copy).toHaveBeenLastCalledWith(expect.stringContaining(endpoint));
+      }
+    } finally {
+      document.head.querySelector('meta[name="od-public-base"]')?.remove();
+      resetPublicBaseCache();
+    }
+  });
+
   it('guides the selected Agent through game and media creation, play link access, and conflict recovery', async () => {
     const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
     await mount('en', 'project');
@@ -342,6 +426,8 @@ describe('hosted OpenGame MCP onboarding', () => {
     expect(faq?.textContent).toContain('open your project in Game Studio and play the current save on the right');
     expect(faq?.textContent).toContain('If your Agent cannot open a browser, it gives you a clickable Studio link');
     expect(faq?.textContent).toContain('Saving and previewing are private');
+    expect(faq?.textContent).toContain('check or retrieve saved results in Assets');
+    expect(faq?.textContent).not.toContain('pause the batch');
     expect(faq?.textContent).toContain('anyone with the link can play without signing in');
     expect(faq?.textContent).toContain('stop sharing to disable the link');
     expect(faq?.textContent).toContain('Resuming restores the same link and version');
@@ -506,8 +592,8 @@ it('shows all twelve curated examples, filters by section and previews video, br
   expect(preview.querySelector('video')?.getAttribute('src')).toContain('https://r.open-design.ai/files/');
   await act(async () => [...preview.querySelectorAll('button')].find(node => node.textContent === 'Copy Prompt')!.click());
   expect(preview.querySelector('textarea')?.value).toBe(copy.mock.calls[0][0]);
-  expect([...preview.querySelectorAll('footer button')].map(node => node.textContent)).toEqual(['Copy Prompt']);
-  await act(async () => preview.querySelector<HTMLButtonElement>('.om-mcp-demo-dismiss')!.click());
+  expect([...preview.querySelectorAll('[data-slot="modal-footer"] button')].map(node => node.textContent)).toEqual(['Copy Prompt']);
+  await act(async () => button('Close').click());
   expect(document.querySelector('[role=dialog]')).toBeNull();
 });
 
@@ -636,7 +722,7 @@ it('plays the workflow clips through, then resumes rotation after manual selecti
 
 it.each([
   ['.om-mcp-stage-col', '.om-mcp-stage-prompt-copy'],
-  ['#band-ecom', '.om-mcp-carousel-primary'],
+  ['#band-ecom', '[data-copy-instruction]'],
 ])('offers the complete failed clipboard payload below %s and clears it on retry', async (section, selector) => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json(info)));
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
@@ -669,9 +755,9 @@ it('renders the 4-step hero stage, 3 feature carousels, standalone 6-item FAQ an
   const modules = document.querySelectorAll('#showcase .om-mcp-carousel-module');
   expect(modules).toHaveLength(3);
   const firstMod = modules[0];
-  await act(async () => firstMod.querySelectorAll<HTMLButtonElement>('.om-mcp-carousel-tab')[1].click());
+  await act(async () => firstMod.querySelectorAll<HTMLButtonElement>('.om-mcp-carousel-tabs [role="tab"]')[1].click());
   expect(firstMod.querySelector('.om-mcp-carousel-title')?.textContent).toContain('Harvey II');
-  await act(async () => firstMod.querySelector<HTMLButtonElement>('.om-mcp-carousel-primary')!.click());
+  await act(async () => firstMod.querySelector<HTMLButtonElement>('[data-copy-instruction]')!.click());
   expect(copy).toHaveBeenLastCalledWith(expect.stringContaining('@OpenDesign 用「Harvey II」模板'));
   expect(copy).toHaveBeenLastCalledWith(expect.stringContaining('[OpenMotion template: motion-4cab572a-4d2a-4058-8a06-84cf3fda0df0]'));
   expect(firstMod.querySelector('.om-mcp-carousel-actions')?.textContent).toBe('已复制');

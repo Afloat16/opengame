@@ -1,3 +1,4 @@
+import { SectionErrorBoundary } from '../components/SectionErrorBoundary';
 import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
 import { useCloudDisklessMode, useIsKnownCloudGuest } from '../utils/cloudRuntime';
 import { Button } from 'open-design-ui/button';
@@ -7,10 +8,13 @@ import { TemplateIndustryMenu } from './TemplateIndustryMenu';
 import { SkillSubmissionLink } from './SkillSubmissionLink';
 import { templateContributionUrl } from './templateContribution';
 import { MotionIcon } from './icons';
-import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { MediaTabsHost } from './MediaTabsHost';
+import { memo, Suspense, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { exploreCommunities, findMediaStudio, findTechniqueStudio, type CreativeStudio, type ExploreCommunity, type MediaStudio } from '../../../shared/studio-catalog';
 import type { GalleryTemplate, TemplatePage } from '../../../shared/catalog';
-import type { ExploreFilters, TemplateCollection } from './workspacePageRouting';
+import { workspacePageHref, type ExploreFilters, type TemplateCollection } from './workspacePageRouting';
+import { restoreWorkspaceSource, workspaceHistoryIndex, writeWorkspaceHistory, type WorkspaceSource } from '../utils/workspaceHistory';
 import { ensureActiveLocaleNamespaces, useI18n } from '../i18n/I18n';
 import { CoverPlaceholder } from '../components/ui/CoverPlaceholder';
 import { Tab, TabPanel, Tabs, TabsList } from '../components/ui/Tabs';
@@ -26,7 +30,6 @@ import { ExploreFableGames, ExploreGameTemplates, ExploreSeedanceBanner, ModelCo
 import { StoryCard } from './ModelStoryGallery';
 import { gptImageStory, seedanceStory } from './exploreModelStories';
 import { ExploreSpotlight, featuredSceneIds } from './ExploreSpotlight';
-import { ExploreYearEndArcadeHero } from './ExploreYearEndArcadeHero';
 import { MotionTemplateShelf } from './MotionTemplateShelf';
 import { HomeGameShelf } from './HomeGameShelf';
 import { HOME_COMMUNITY_I18N_NAMESPACES, HOME_COMMUNITY_PATH } from './homeRoutes';
@@ -43,12 +46,12 @@ import { skillCategoryId } from './pageTracking';
 import { optionId, send, slugField } from './reporting';
 import { trackV2ElementClicked } from './trackingV2';
 import { sanitizeSnakeEnum, sanitizeV2EntityId } from '../../../tracking/v2/contract.ts';
-import { queueSuperAgentHandoff } from './superAgentHandoff';
 import type { DesignTabId } from '../design/scenes/DesignSceneTabs';
 import type { ScenarioId } from '../../../shared/scenarios';
-import { communityGames, coverUrl, genreLabels } from './game/gameCatalog';
+import { communityGames, coverUrl, genreLabels } from './game/gameCatalogRuntime';
 import { localizedGameTitle } from './game/gameSuperAgent';
 import { SiteFooter } from './SiteFooter';
+import { resolveExplorePageSections, resolveExploreVisualAttrs, useExplorePageConfig } from './explorePageClient';
 import '../../../packages/design-system/studio/discovery.css';
 import './sceneDiscovery.css';
 
@@ -68,17 +71,14 @@ const GameCommunityExploreSection = lazyWithChunkReload(() => import('./game/Gam
 const NewsColumn = lazyWithChunkReload(() => import('./HomeNews').then(m => ({ default: m.NewsColumn })));
 
 /** Defer fetching the ~880 KB community news chunk until the bottom section approaches the viewport. */
-function DeferredNewsColumn({ onOpen }: { onOpen: () => void }) {
+function DeferredNewsColumn({ onOpen, onViewAll }: { onOpen: () => void; onViewAll: () => void }) {
   const placeholderRef = useRef<HTMLElement | null>(null);
   const [shouldLoad, setShouldLoad] = useState(() => typeof IntersectionObserver === 'undefined');
 
   useEffect(() => {
     if (shouldLoad) return;
     const node = placeholderRef.current;
-    if (!node || typeof IntersectionObserver === 'undefined') {
-      setShouldLoad(true);
-      return;
-    }
+    if (!node || typeof IntersectionObserver === 'undefined') return setShouldLoad(true);
     const rect = node.getBoundingClientRect();
     const viewportHeight = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900;
     // In headless DOM environments without layout (happy-dom/jsdom) rects are 0x0 and IO never fires.
@@ -86,42 +86,25 @@ function DeferredNewsColumn({ onOpen }: { onOpen: () => void }) {
       setShouldLoad(true);
       return;
     }
-    const observer = new IntersectionObserver(
-      entries => {
-        if (entries.some(entry => entry.isIntersecting)) {
-          setShouldLoad(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: '600px 0px' },
-    );
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      setShouldLoad(true);
+      observer.disconnect();
+    }, { rootMargin: '600px 0px' });
     observer.observe(node);
     return () => observer.disconnect();
   }, [shouldLoad]);
 
-  if (!shouldLoad) {
-    return (
-      <section
-        ref={placeholderRef}
-        className="om-home-card om-home-news"
-        aria-labelledby="om-home-news-title"
-        style={{ minHeight: 220 }}
-      />
-    );
-  }
-  return (
-    <Suspense
-      fallback={
-        <section
-          className="om-home-card om-home-news"
-          aria-labelledby="om-home-news-title"
-          style={{ minHeight: 220 }}
-        />
-      }
-    >
-      <NewsColumn onOpen={onOpen} />
-    </Suspense>
+  const placeholder = (
+    <section
+      ref={placeholderRef}
+      className="om-home-card om-home-news"
+      aria-labelledby="om-home-news-title"
+      style={{ minHeight: 220 }}
+    />
   );
+  if (!shouldLoad) return placeholder;
+  return <Suspense fallback={placeholder}><NewsColumn onOpen={onOpen} onViewAll={onViewAll} /></Suspense>;
 }
 
 type ExploreArea = Parameters<typeof reportCreativeClick>[1];
@@ -191,9 +174,6 @@ type ExploreProps = {
   onBuildGameInSuperAgent?: (prompt?: string) => void;
   /** Opens a new Super Agent chat in its default mode. */
   onOpenAgent?: () => void;
-  /** Owner-provided checkout-return marker so the hero stays covered while Explore is inside `<Activity>`. */
-  onMarkHeroCheckoutReturn?: (entryId: string) => void;
-  /** Same as onMarkHeroCheckoutReturn, for the Black Friday card beside the home model grid. */
   onMarkGridCheckoutReturn?: (entryId: string) => void;
   active: boolean;
   filters: ExploreFilters;
@@ -698,7 +678,9 @@ function ExploreStudiosView({ pathname, ...props }: ExploreProps & { pathname: s
   const gamesEnabled = useCloudFeatureEnabled('gameStudio');
   const knownCloudGuest = useIsKnownCloudGuest();
   const isExploreHome = !community && !props.filters.medium;
-  const showArcadeYearEndHero = showYearEndHero && gamesEnabled;
+  const showHotGames = showYearEndHero && gamesEnabled;
+  const { config: exploreConfig } = useExplorePageConfig(locale, isExploreHome);
+  const { prismLoaded, editorialPicks, showEditorialPicks, fableBannerConfig, showFableBanner, seedanceBannerConfig, showSeedanceBanner, leaderboardConfig } = resolveExplorePageSections(exploreConfig, { showHotGames, gamesEnabled });
   const openGame = (gameId?: string, view?: 'templates' | 'news') => {
     if (props.onOpenGameStudio) props.onOpenGameStudio(gameId, view);
     else { const studio = findTechniqueStudio('game'); if (studio) props.onChooseStudio(studio); }
@@ -717,74 +699,75 @@ function ExploreStudiosView({ pathname, ...props }: ExploreProps & { pathname: s
       onOpenScenarioHub={props.onOpenScenarioHub}
     />
   );
-  if (gamesEnabled && isExploreHome && pathname.replace(/\/$/, '') === HOME_COMMUNITY_PATH) {
-    return <main className="om-explore" data-home-community>
-      <Suspense fallback={null}><HomeCommunity footer={footer} onOpenGame={id => openGame(id)} onOpenAgent={() => props.onBuildGameInSuperAgent ? props.onBuildGameInSuperAgent() : openGame()} /></Suspense>
-    </main>;
-  }
-  return <main className="om-explore" data-home-landing={isExploreHome || undefined}>
-    {showArcadeYearEndHero && (
-      <ExploreYearEndArcadeHero
-        active={props.active}
-        onExpire={expireHeroCampaign}
-        onMarkCheckoutReturn={props.onMarkHeroCheckoutReturn}
-        onStartGame={props.onBuildGameInSuperAgent}
-        onSubmitCloudBrief={handoff => {
-          trackV2ElementClicked(
-            {
-              page: 'explore',
-              area: 'composer',
-              element: 'try_prompt',
-              option_value: sanitizeSnakeEnum(handoff.mode ?? 'agent'),
-              nav_target: 'home',
-            },
-            { studio: 'super_agent' },
-          );
-          send('ui_click', {
-            page_name: 'explore',
-            area: 'explore_featured',
-            element: 'open_studio',
-            ...slugField('studio_id', handoff.mode ?? 'agent'),
-            nav_target: 'super-agent',
-          });
-          queueSuperAgentHandoff(handoff);
-          if (props.onOpenAgent) props.onOpenAgent();
-          else props.onBuildGameInSuperAgent?.();
-        }}
-        onOpenGameStudio={() => openGame()}
-      />
-    )}
-    {isExploreHome && <Suspense fallback={<div data-home-landing-placeholder="true" style={{ minHeight: '960px' }} aria-hidden="true" />}><HomeLanding showCampaignHero={showBlackFridayHero} heroRenderedExternally={showArcadeYearEndHero} active={props.active} onExpireCampaign={expireHeroCampaign}
-      onMarkHeroCheckoutReturn={props.onMarkHeroCheckoutReturn} onMarkGridCheckoutReturn={props.onMarkGridCheckoutReturn}
+  const newsSource = useRef<WorkspaceSource | null>(null);
+  const showingCommunity = gamesEnabled && isExploreHome && pathname.replace(/\/$/, '') === HOME_COMMUNITY_PATH;
+  const workspaceRail = new URLSearchParams(location.search).get('entry') === 'workspace';
+  const inspirationHref = () => workspacePageHref(location.href, { explore: true, workspaceRail, community: null, medium: null });
+  const openNews = () => {
+    const index = workspaceHistoryIndex();
+    newsSource.current = index === null ? null : { href: location.href, index };
+    const target = new URL(inspirationHref(), location.origin);
+    target.pathname = HOME_COMMUNITY_PATH;
+    writeWorkspaceHistory(target);
+  };
+  const backToInspiration = () => {
+    const source = newsSource.current;
+    if (source && workspaceHistoryIndex() === source.index + 1
+      && (new URL(source.href).searchParams.get('entry') === 'workspace') === workspaceRail
+      && restoreWorkspaceSource(source)) return;
+    writeWorkspaceHistory(inspirationHref(), true);
+  };
+  const headerHost = useContext(MediaTabsHost);
+  const backButton = (
+    <Button type="button" variant="plain" className="om-community-back" onClick={backToInspiration}>
+      <RemixIcon name="arrow-left-line" size={16} />
+      {t('Back to {studio}', { studio: t('Explore inspiration') })}
+    </Button>
+  );
+  const feed = showingCommunity && (
+    <main className="om-explore" data-home-community>
+      {workspaceRail && props.active && headerHost ? createPortal(backButton, headerHost) : backButton}
+      <SectionErrorBoundary resetKey={locale}><Suspense fallback={null}><HomeCommunity footer={footer} onOpenGame={id => openGame(id)} onOpenAgent={() => props.onBuildGameInSuperAgent ? props.onBuildGameInSuperAgent() : openGame()} /></Suspense></SectionErrorBoundary>
+    </main>
+  );
+  // Keep the scrolled News shelf mounted only when Community was opened from it.
+  if (showingCommunity && !newsSource.current) return feed;
+  const landing = <main className="om-explore" hidden={showingCommunity} data-home-landing={isExploreHome || undefined} {...resolveExploreVisualAttrs(isExploreHome && !showingCommunity, prismLoaded, locale)}>
+    {isExploreHome && <SectionErrorBoundary resetKey={locale}><Suspense fallback={<div data-home-landing-placeholder="true" style={{ minHeight: '960px' }} aria-hidden="true" />}><HomeLanding showCampaignHero={showBlackFridayHero} modelsFirst={showHotGames} exploreConfig={exploreConfig} active={props.active} onExpireCampaign={expireHeroCampaign}
+      onMarkGridCheckoutReturn={props.onMarkGridCheckoutReturn}
       onOpenModelHub={props.onModelHub} onOpenModel={target => props.onNavigate(target)}
-      afterModelsSlot={showArcadeYearEndHero ? (
-        <div className="om-discovery-page om-home-editorial-band">
+      afterModelsSlot={showEditorialPicks ? (
+        <div className="om-discovery-page om-home-editorial-band" data-prism-scope="editorialPicks">
           <header className="om-discovery-heading om-discovery-heading-compact">
-            <h2 className="om-editorial-picks-heading">{t('Play Hot Games, Remix in 1 Click')}</h2>
+            <h2 className="om-editorial-picks-heading" data-prism-field="heading">{editorialPicks?.heading || t('Play Hot Games, Remix in 1 Click')}</h2>
           </header>
-          <ExploreBlackFridaySpotlight
-            active={props.active}
-            onOpenBlackFriday={props.onOpenBlackFriday}
-            onNavigate={props.onNavigate}
-            onOpenMotionEditor={props.onOpenMotionEditor}
-            motionEditorDisabled={props.motionEditorDisabled}
-            onModelHub={props.onModelHub}
-            onOpenGame={openGame}
-          />
+          <ExploreBlackFridaySpotlight active={props.active} segments={editorialPicks?.segments} sectionLabel={editorialPicks?.heading} onOpenBlackFriday={props.onOpenBlackFriday} onNavigate={props.onNavigate} onOpenMotionEditor={props.onOpenMotionEditor} motionEditorDisabled={props.motionEditorDisabled} onModelHub={props.onModelHub} onOpenGame={openGame} />
         </div>
       ) : undefined}
-      onOpenAgent={() => props.onOpenAgent ? props.onOpenAgent() : props.onBuildGameInSuperAgent?.()} /></Suspense>}
+      onOpenAgent={() => props.onOpenAgent ? props.onOpenAgent() : props.onBuildGameInSuperAgent?.()} /></Suspense></SectionErrorBoundary>}
     {isExploreHome ? <div className="om-discovery-page om-home-templates" ref={homeTemplatesRoot}>
-      {gamesEnabled && <ExploreFableGames onOpenGame={id => openGame(id)} onOpenCollection={props.onModelHub} />}
-      {gamesEnabled && <HomeGameShelf active={props.active} onOpenGame={id => openGame(id)} onOpenAll={() => openGame(undefined, 'templates')} />}
-      <ExploreSeedanceBanner onNavigate={props.onNavigate} onOpenCollection={props.onModelHub} />
-      <MotionTemplateShelf root={homeTemplatesRoot} active={props.active} maxItems={8} onOpenSkill={props.onSkill} tracking={{ page: 'explore', area: 'explore_feed' }} />
+      {showFableBanner && <SectionErrorBoundary resetKey={locale}>
+        <ExploreFableGames bannerConfig={fableBannerConfig} onOpenGame={id => openGame(id)} onOpenCollection={props.onModelHub} />
+      </SectionErrorBoundary>}
+      {gamesEnabled && <SectionErrorBoundary resetKey={locale}>
+        <HomeGameShelf active={props.active} leaderboardConfig={leaderboardConfig} onOpenGame={id => openGame(id)} onOpenAll={() => openGame(undefined, 'templates')} />
+      </SectionErrorBoundary>}
+      {showSeedanceBanner && <SectionErrorBoundary>
+        <ExploreSeedanceBanner bannerConfig={seedanceBannerConfig} onNavigate={props.onNavigate} onOpenCollection={props.onModelHub} />
+      </SectionErrorBoundary>}
+      <SectionErrorBoundary resetKey={locale}>
+        <MotionTemplateShelf root={homeTemplatesRoot} active={props.active} maxItems={8} onOpenSkill={props.onSkill} tracking={{ page: 'explore', area: 'explore_feed' }} />
+      </SectionErrorBoundary>
       {!knownCloudGuest && props.onSelectDesignScene && props.onOpenDesignProject && (
         <Suspense fallback={null}>
-          <HomeDesignShelf active={props.active} onSelectDesignScene={props.onSelectDesignScene} onOpenProject={props.onOpenDesignProject} />
+          <SectionErrorBoundary resetKey={locale}>
+            <HomeDesignShelf active={props.active} onSelectDesignScene={props.onSelectDesignScene} onOpenProject={props.onOpenDesignProject} />
+          </SectionErrorBoundary>
         </Suspense>
       )}
-      {gamesEnabled && <DeferredNewsColumn onOpen={() => openGame(undefined, 'news')} />}
+      {gamesEnabled && <SectionErrorBoundary resetKey={locale}>
+        <DeferredNewsColumn onOpen={() => openGame(undefined, 'news')} onViewAll={openNews} />
+      </SectionErrorBoundary>}
     </div> :     <div className="om-discovery-page">
       <header className={showBlackFridayHero || isExploreHome ? 'om-discovery-heading om-discovery-heading-compact' : 'om-discovery-heading'}>
         {!showBlackFridayHero && !isExploreHome && <h1 className="om-explore-title">{t(!community && props.filters.medium ? mediaLabels[props.filters.medium] : 'Explore')}</h1>}
@@ -800,9 +783,12 @@ function ExploreStudiosView({ pathname, ...props }: ExploreProps & { pathname: s
         </nav>}
       </header>
       <div className="om-explore-sections" data-explore-home={isExploreHome}>
-        <ExploreCollection key={locale + '/' + (community?.id ?? '')} firstPages={firstPages} community={community} blackFridayHero={showBlackFridayHero} {...props} />
+        <SectionErrorBoundary key={locale + '/' + (community?.id ?? '')} resetKey={props.filters.medium}>
+          <ExploreCollection firstPages={firstPages} community={community} blackFridayHero={showBlackFridayHero} {...props} />
+        </SectionErrorBoundary>
       </div>
     </div>}
-    {footer}
+    {!showingCommunity && footer}
   </main>;
+  return <>{feed}{landing}</>;
 }

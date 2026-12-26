@@ -1,29 +1,32 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { workspaceSearchTargets } from './workspaceSearchTargets';
+import { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button } from 'open-design-ui/button';
 import { creativeStudios, type CreativeStudio, type MediaStudio } from '../../../shared/studio-catalog';
 import { BrandLogo } from '../../../packages/design-system/react/BrandLogo';
-import { HappyWanMark, NanoBananaMark } from '../../../packages/design-system/react/ExternalProductMarks';
 import { brand } from '../../../packages/design-system/index.js';
 import { RemixIcon } from '../icons/RemixIcons';
-import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
-import { isDesktopApp, openExternalUrl } from '../utils/platformHost';
+import { usesHostedStudioAccount, useCloudFeatureEnabled } from '../utils/cloudFeatures';
 import { useI18n } from '../i18n/I18n';
-import { DesktopWindowControls, useEffectiveStudioContext, type AppNavigationProps } from './AppSidebar';
+import { useEffectiveStudioContext } from './useEffectiveStudioContext';
+import { DesktopWindowControls, type AppNavigationProps } from './AppSidebar';
 import { useOptionalAgentTasks } from '../super-agent/AgentTasksContext';
 import { ApplicationAccountMenu } from './ApplicationChrome';
+import { TopBarGitHubLink, TopBarRouterLink } from './AppsCornerEntries';
+import { PricingEntry } from './PricingEntry';
 import { BetaBadge } from './BetaBadge';
-import { CommunityLink } from './CommunityLink';
-import { FeedbackPopover } from './FeedbackPopover';
-import { mediaEditorDestination, studioScenes, type StudioScene } from './creativeStudios';
-import { reportCreativeClick } from './exploreTracking';
-import { EXTERNAL_PRODUCT_LINKS, externalProductHref } from './externalProductLinks';
+import { defaultSignupGrantImageModel } from '../../../shared/signup-grant';
+import { useSignupGrantOffer } from './useSignupGrantOffer';
+import { mediaNavDestination, primaryStudioBadge } from './studioDestinations';
 import { send, slugField } from './reporting';
 import { trackV2ElementClicked } from './trackingV2';
 import { useV2RouteContext } from '../router/V2RouteContext';
 import { normalizeStudio, sanitizeSnakeEnum } from '../../../tracking/v2/contract';
-import { GitHubLink } from './GitHubLink';
-import { PricingEntry } from './PricingEntry';
 import { useLocation } from 'react-router';
+
+import { Popover } from '../components/ui/Popover';
+import { useCloudWebMode } from './entitlementModalBus';
+import { ImageMegaMenu, preloadOnIntent, workspaceMenuImports } from './workspaceFeatureImports';
+import { useMediaCatalog } from './useMediaCatalog';
 import { HOME_COMMUNITY_PATH } from './homeRoutes';
 import { writeWorkspaceHistory } from '../utils/workspaceHistory';
 import { workspacePageHref } from './workspacePageRouting';
@@ -91,7 +94,8 @@ export function HomeTopNav({
   const { t, locale } = useI18n();
   const { openAssets, assetsOpen } = useWorkspaceChrome();
   const agentTasks = useOptionalAgentTasks();
-  const pathname = useLocation().pathname.replace(/\/$/, '');
+  const location = useLocation();
+  const pathname = location.pathname.replace(/\/$/, '');
   const isOnCommunity = pathname === HOME_COMMUNITY_PATH;
   const onMcp = currentPage === 'mcp' || pathname.startsWith('/mcp-setup');
   const onPlugins = currentPage === 'plugins' || pathname.startsWith('/plugins');
@@ -105,8 +109,6 @@ export function HomeTopNav({
     .map(id => studioById.get(id))
     .filter((studio): studio is CreativeStudio => Boolean(studio));
   const audioStudio = creativeStudios.find((studio): studio is MediaStudio => studio.surface === 'media' && studio.primaryModality === 'audio');
-  const imageScene = studioScenes.find(scene => scene.id === 'text-to-image');
-  const videoScene = studioScenes.find(scene => scene.id === 'text-to-video');
   const activeChatIntent = currentPage === 'agent' && activeChatId
     ? agentTasks?.conversations.find(item => item.id === activeChatId)?.intent ?? null
     : null;
@@ -131,38 +133,71 @@ export function HomeTopNav({
     if (studio.id === 'cinema') return Boolean(cinemaActive);
     return (studio.id === destination?.studio.id && !destination?.landing && !destination?.mediaTab) || studio.id === specialty?.id;
   };
-  const onNonNavSurface = Boolean(settings || onSkills);
+  const onNonNavSurface = Boolean(settings || onSkills || onPlugins);
   const activeNavKey = onNonNavSurface
     ? null
     : onMcp
       ? 'mcp'
-      : onPlugins
-        ? 'plugins'
-        : isOnCommunity
-          ? 'community'
-          : (() => {
-            const matchedStudio = primary.find(rawStudioActive);
-            if (matchedStudio) return `studio:${matchedStudio.id}`;
-            if (assetsOpen) return null;
-            if (Boolean(soundTab) || destination?.scene.modality === 'audio') return 'audio';
-            if (destination?.scene.modality === 'image') return 'image';
-            if (destination?.scene.modality === 'video' || Boolean(cinemaActive)) return 'video';
-            if (currentPage === 'explore') return 'explore';
-            return null;
-          })();
+      : isOnCommunity
+        ? 'community'
+        : (() => {
+          const matchedStudio = primary.find(rawStudioActive);
+          if (matchedStudio) return `studio:${matchedStudio.id}`;
+          if (assetsOpen) return null;
+          if (Boolean(soundTab) || destination?.scene.modality === 'audio') return 'audio';
+          if (destination?.scene.modality === 'image') return 'image';
+          if (destination?.scene.modality === 'video' || Boolean(cinemaActive)) return 'video';
+          if (currentPage === 'explore') return 'explore';
+          return null;
+        })();
   const isStudioActive = (studio: CreativeStudio) => activeNavKey === `studio:${studio.id}`;
   const onAudio = activeNavKey === 'audio';
   const onImage = activeNavKey === 'image';
   const onVideo = activeNavKey === 'video';
   const onExplore = activeNavKey === 'explore';
+  const cloudWeb = useCloudWebMode();
+  const hostedAccount = usesHostedStudioAccount(cloudWeb);
+  const [imageMenuOpen, setImageMenuOpen] = useState(false);
+  const imageCatalog = useMediaCatalog(imageMenuOpen, imageMenuOpen);
+  const signupOffer = useSignupGrantOffer(hostedAccount);
   const onCommunityActive = activeNavKey === 'community';
   const onMcpActive = activeNavKey === 'mcp';
-  const onPluginsActive = activeNavKey === 'plugins';
 
   const navRef = useRef<HTMLElement>(null);
   const indicatorRef = useRef<HTMLSpanElement>(null);
   const positionedRef = useRef(false);
   const [hasIndicator, setHasIndicator] = useState(false);
+  const [compactNav, setCompactNav] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+
+  const fullWidth = useRef(0);
+  const hasAudioStudio = Boolean(audioStudio);
+  useLayoutEffect(() => {
+    setCompactNav(false);
+    setMoreOpen(false);
+    fullWidth.current = 0;
+  }, [locale, gamesEnabled, primary.length, hasAudioStudio, hostedAccount]);
+
+  // Measure the actual space left by the account actions and localized links.
+  // Remember the full row width so collapsing it cannot trigger a resize loop.
+  useLayoutEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      if (!nav.clientWidth) return;
+      if (!compactNav) {
+        fullWidth.current = nav.scrollWidth > nav.clientWidth ? nav.scrollWidth : 0;
+      }
+      const compact = nav.clientWidth < fullWidth.current;
+      setCompactNav(compact);
+      if (!compact) setMoreOpen(false);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(nav);
+    for (const link of nav.querySelectorAll('.om-home-topnav-link')) observer.observe(link);
+    measure();
+    return () => observer.disconnect();
+  }, [compactNav, locale, gamesEnabled, primary.length, hasAudioStudio, hostedAccount]);
 
   useLayoutEffect(() => {
     const nav = navRef.current;
@@ -196,7 +231,7 @@ export function HomeTopNav({
     }
     positionedRef.current = true;
     lastNavIndicator = target;
-  }, [activeNavKey, locale]);
+  }, [activeNavKey, locale, compactNav]);
 
   useEffect(() => {
     const nav = navRef.current;
@@ -215,10 +250,6 @@ export function HomeTopNav({
     return () => observer.disconnect();
   }, []);
 
-  // Like the sidebar: re-entering the current modality keeps its scene and model; another modality starts on its first scene.
-  const openMedia = (scene: StudioScene) => onNavigate(destination?.landing && destination.scene.modality === scene.modality
-    ? mediaEditorDestination(destination.scene, destination.model)
-    : mediaEditorDestination(scene));
   const routeCtx = useV2RouteContext({
     page: currentPage === 'explore' ? 'explore' : currentPage === 'agent' ? 'chat' : currentPage === 'mcp' ? 'settings' : 'studio',
   });
@@ -238,6 +269,17 @@ export function HomeTopNav({
     click('nav_studio', studio.id, inOverflow, studio.id);
     onChooseStudio(studio);
   };
+  const secondaryLinks = (<>
+    {gamesEnabled && <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onCommunityActive ? 'page' : undefined} onClick={() => { setMoreOpen(false); click('nav_more', 'community', compactNav); writeWorkspaceHistory(communityTarget()); }}>
+      {t('Community', undefined, 'home nav')}
+    </Button>}
+    <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onMcpActive ? 'page' : undefined} onClick={() => { setMoreOpen(false); click('nav_mcp', 'mcp', compactNav); onOpenPage('mcp'); }}>
+      MCP
+    </Button>
+    <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onPlugins ? 'page' : undefined} onClick={() => { setMoreOpen(false); click('nav_more', 'plugins', compactNav); onOpenPage('plugins'); }}>
+      {t('Plugins')}
+    </Button>
+  </>);
   return (
     <header className="om-home-topnav" aria-label={t('Home navigation')}>
       <Button variant="plain" type="button" className="om-nav-item om-home-topnav-brand" aria-label={`${brand.editorName} (Beta)`} onClick={() => { click('nav_explore', 'explore'); onOpenPage('explore'); }}>
@@ -257,7 +299,7 @@ export function HomeTopNav({
             type="button"
             className="om-home-topnav-link"
             data-studio={studio.id}
-            data-badge={studio.id === 'game' ? 'HOT' : undefined}
+            data-badge={primaryStudioBadge(studio)}
             aria-current={isStudioActive(studio) ? 'page' : undefined}
             onClick={() => chooseStudio(studio)}
           >
@@ -265,111 +307,55 @@ export function HomeTopNav({
           </Button>
         ))}
         <span className="om-home-topnav-divider" aria-hidden="true" />
-        {imageScene && (
-          <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onImage ? 'page' : undefined} onClick={() => { click('nav_media', 'image'); openMedia(imageScene); }}>
+        {hostedAccount && defaultSignupGrantImageModel(signupOffer) ? (
+          <Popover align="start" openOnHover open={imageMenuOpen} onOpenChange={setImageMenuOpen}
+            aria-label={t('Image')}
+            trigger={<Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onImage ? 'page' : undefined}
+              onPointerEnter={() => preloadOnIntent(workspaceMenuImports.image)}
+              onFocus={() => preloadOnIntent(workspaceMenuImports.image)}>{t('Image')}</Button>}>
+            <Suspense fallback={null}>
+              <ImageMegaMenu catalog={imageCatalog.catalog} destination={destination} onNavigate={next => {
+                click('nav_media', 'image');
+                setImageMenuOpen(false);
+                onNavigate(next);
+              }} />
+            </Suspense>
+          </Popover>
+        ) : (
+          <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onImage ? 'page' : undefined} onClick={() => { click('nav_media', 'image'); onNavigate(mediaNavDestination('image', destination)); }}>
             {t('Image')}
           </Button>
         )}
-        {videoScene && (
-          <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onVideo ? 'page' : undefined} onClick={() => { click('nav_media', 'video'); openMedia(videoScene); }}>
-            {t('Video')}
-          </Button>
-        )}
+        <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onVideo ? 'page' : undefined} onClick={() => { click('nav_media', 'video'); onNavigate(mediaNavDestination('video', destination)); }}>
+          {t('Video')}
+        </Button>
         {audioStudio && (
           <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onAudio ? 'page' : undefined} onClick={() => { click('nav_media', 'audio'); onChooseStudio(audioStudio, 'audio'); }}>
             {t('Audio')}
           </Button>
         )}
         <span className="om-home-topnav-divider" aria-hidden="true" />
-        {gamesEnabled && <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onCommunityActive ? 'page' : undefined} onClick={() => { click('nav_more', 'community'); writeWorkspaceHistory(communityTarget()); }}>
-          {t('Community', undefined, 'home nav')}
-        </Button>}
-        <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onMcpActive ? 'page' : undefined} onClick={() => { click('nav_mcp', 'mcp'); onOpenPage('mcp'); }}>
-          MCP
-        </Button>
-        <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onPluginsActive ? 'page' : undefined} onClick={() => { click('nav_more', 'plugins'); onOpenPage('plugins'); }}>
-          {t('Plugins')}
-        </Button>
-        {EXTERNAL_PRODUCT_LINKS.map((link, index) => {
-          const href = externalProductHref(link, locale);
-          const hint = t('Open {value0} in a new tab', { value0: link.label });
-          const hintId = `om-home-topnav-external-hint-${link.id}`;
-          const reportExternalClick = () => {
-            reportCreativeClick(
-              trackingPage,
-              'creative_nav',
-              'open_external',
-              { navTarget: link.id, position: index + 1, inOverflow: false },
-              undefined,
-              { v2Only: true },
-            );
-          };
-          return (
-            <a
-              key={link.id}
-              className="om-home-topnav-link om-home-topnav-external"
-              data-external-product={link.id}
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              title={hint}
-              aria-label={link.label}
-              aria-describedby={hintId}
-              onClick={event => {
-                reportExternalClick();
-                if (isDesktopApp()) {
-                  event.preventDefault();
-                  void openExternalUrl(href);
-                }
-              }}
-              onAuxClick={event => {
-                if (event.button !== 1) return;
-                reportExternalClick();
-                if (isDesktopApp()) {
-                  event.preventDefault();
-                  void openExternalUrl(href);
-                }
-              }}
-            >
-              <span className="om-home-topnav-external-mark" aria-hidden="true">
-                {link.id === 'nano3' ? <NanoBananaMark width={16} height={16} /> : <HappyWanMark width={16} height={16} />}
-              </span>
-              <span className="om-home-topnav-external-label" lang="en">{link.label}</span>
-              <span className="om-home-topnav-external-arrow" aria-hidden="true">
-                <RemixIcon name="arrow-right-up-line" size={12} />
-              </span>
-              <span className="sr-only" id={hintId}>{hint}</span>
-            </a>
-          );
-        })}
+        {compactNav ? (
+          <Popover open={moreOpen} onOpenChange={setMoreOpen} align="end" aria-label={t('More')}
+            trigger={<Button variant="plain" type="button" className="om-home-topnav-link om-home-topnav-more"
+              aria-current={onCommunityActive || onMcpActive || onPlugins ? 'page' : undefined}>
+              {t('More')}<RemixIcon name="arrow-down-s-line" size={14} />
+            </Button>}>
+            <div className="om-home-topnav-more-links">{secondaryLinks}</div>
+          </Popover>
+        ) : secondaryLinks}
       </nav>
       <div className="om-home-topnav-actions">
         <WorkspaceSearchTrigger
-          onSkill={onSkill}
-          destination={destination}
-          onLibrary={openAssets}
-          onAccount={() => openSettings('account')}
-          onAsset={openAsset}
-          onScene={onNavigate}
-          onStudio={onChooseStudio}
-          onCommunity={onCommunity}
-          onNewAgentChat={onNewTask}
-          onAgentChat={onSelectChat}
-          onOpenDesignScene={onOpenDesignScene}
-          onOpenDesignProject={onOpenDesignProject}
-          onOpenMotionProject={onOpenMotionProject}
-          onOpenGame={onOpenGame}
-          onOpenBrandKit={onOpenBrandKit}
-          onOpenMcp={onOpenMcp}
-          onOpenSettings={openSettings}
-          onOpenScenario={id => onOpenScenario?.(id)}
-          onOpenScenarioHub={onOpenScenarioHub}
-          onNotify={onNotify}
+          {...workspaceSearchTargets({
+            onSkill, destination, openAssets, openSettings, openAsset, onNavigate, onChooseStudio,
+            onCommunity, onNewTask, onSelectChat, onOpenDesignScene, onOpenDesignProject,
+            onOpenMotionProject, onOpenGame, onOpenBrandKit, onOpenMcp, onOpenScenario, onOpenScenarioHub, onNotify,
+          })}
         />
-        <FeedbackPopover />
-        <CommunityLink />
+        <TopBarRouterLink trackingPage={trackingPage} />
+        <TopBarGitHubLink trackingPage={trackingPage} />
         <PricingEntry trackingPage={trackingPage} layout="header" />
-        <GitHubLink />
         <ApplicationAccountMenu variant="header" settings={settings} openSettings={openSettings} trackingPage={trackingPage} />
         <DesktopWindowControls />
       </div>

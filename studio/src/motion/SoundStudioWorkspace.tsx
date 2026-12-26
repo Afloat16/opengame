@@ -4,7 +4,7 @@ import { IconButton } from 'open-design-ui/icon-button';
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { assetMediaUrl, assetVersion, type AssetVersion, type LibraryAsset } from '../../../shared/asset-library';
 import { classifyAudioKind, type AudioKind } from '../../../shared/audio-kind';
-import { hasSavedGeneration, matchesGenerationQuery } from './assetTasks';
+import { externalBalanceCards, hasSavedGeneration, isExternalBalanceFailure, matchesGenerationQuery, rememberActiveJobs } from './assetTasks';
 import { resumableJob, type GenerationJob, type Model } from '../../../shared/gateway';
 import { generationOptions, sanitizeSpeechVoiceParameters } from '../../../shared/generation-options';
 import { formatDuration } from '../components/sidebar/assetHelpers';
@@ -23,7 +23,7 @@ import type { StudioCreation } from './CreativeWorkspace';
 import { emptyParameters, type ParameterDraft } from './GenerationParameters';
 import { ResizablePane } from './ResizablePane';
 import { assetRequest } from './assetClient';
-import { FailureCardGateButton, resolveFailureCardGate } from './monetization/FailureCardGateButton';
+import { resolveFailureCardGate } from './monetization/monetizationGateBus';
 import { SoundComposer, resolveSoundModels } from './SoundComposer';
 import { SoundPlayerDock, useSoundPlayer, type SoundPlayableTrack } from './SoundPlayerDock';
 import {
@@ -50,7 +50,6 @@ import {
 import { ComingSoonGuide } from './ComingSoonGuide';
 import { dayKey } from './generationLabels';
 import { formatGenerationJobError, jobErrorCode } from './jobErrors';
-import { useWorkspaceChrome } from './WorkspaceFrame';
 import { GeneratingWaveform, InteractiveWaveform } from './SoundWaveforms';
 import { useAudioWaveforms } from './useAudioWaveforms';
 import { useVoiceAudition } from './voicePreviews';
@@ -150,6 +149,7 @@ function SoundGeneratingRow({
   const working = job.state === 'queued' || job.state === 'running';
   const saving = job.phase === 'downloading' || job.phase === 'saving';
   const reconnecting = working && job.phase === 'reconnecting';
+  const queuedConcurrency = job.state === 'queued' && job.queueReason === 'concurrency_limit';
   const queuedBusy = job.state === 'queued' && job.phase === 'queued_busy';
   const voiceName = resolveSavedVoiceName(job.parameters?.voice, job.model.id, models, true);
   const tabKind = classifyAudioKind(job.model.id, job.model.mode, 'generated', `${job.model.modelId} ${job.model.label}`, job.model.audioKind);
@@ -171,9 +171,9 @@ function SoundGeneratingRow({
       <div className="om-sound-row-info">
         <div className="om-sound-row-title-line">
           <strong className="om-sound-row-title">{primaryTitle}</strong>
-          {(saving || reconnecting || queuedBusy) && (
+          {(saving || reconnecting || queuedConcurrency || queuedBusy) && (
             <span className="om-badge" role="status">
-              {t(saving ? 'Saving to assets' : reconnecting ? 'Reconnecting…' : 'Service busy · retrying automatically…')}
+              {t(saving ? 'Saving to assets' : reconnecting ? 'Reconnecting…' : queuedConcurrency ? 'Queued · waiting for slot…' : 'Service busy · retrying automatically…')}
             </span>
           )}
         </div>
@@ -219,7 +219,7 @@ function SoundFailedRow({
   studioId,
   onRetrySave,
   onResume,
-  onRetryJob,
+  onRetryJob: _onRetryJob,
   onRecreate,
   onDismiss,
 }: {
@@ -232,8 +232,6 @@ function SoundFailedRow({
   onDismiss: () => void;
 }) {
   const { t } = useI18n();
-  const { openSubscriptionSettings, openAccountSettings, openModelSettings } = useWorkspaceChrome();
-  const openBilling = openSubscriptionSettings ?? openAccountSettings ?? openModelSettings;
   const errorCode = jobErrorCode(job);
   const showDiagnostic = errorCode === 'rate_limited' || errorCode === 'upstream_timeout'
     || resolveFailureCardGate(job, { pageName: 'creative_studio', studioId }) !== null;
@@ -269,16 +267,6 @@ function SoundFailedRow({
             <RemixIcon name={cancelled ? 'close-line' : 'error-warning-line'} size={14} />
             <span>{t(cancelled ? 'Cancelled' : 'Failed')}</span>
           </span>
-          <FailureCardGateButton
-            job={job}
-            pageName="creative_studio"
-            studioId={studioId ?? 'sound'}
-            fallbackModality="audio"
-            variant="ghost"
-            className="om-button h-auto om-sound-row-pill-btn"
-            onRetryJob={onRetryJob}
-            onOpenBilling={openBilling}
-          />
           {job.savePending && onRetrySave && (
             <Tooltip label={t('Retry saving without generating again.')} wrap>
               <Button
@@ -435,6 +423,7 @@ export function SoundStudioWorkspace({
   setDraft,
   browser,
   jobs,
+  observedJobIds,
   uploading,
   updatingAssets,
   mobileView,
@@ -461,6 +450,7 @@ export function SoundStudioWorkspace({
   setDraft: Dispatch<SetStateAction<AssetDraft>>;
   browser: ReturnType<typeof useAssetBrowser>;
   jobs: GenerationJob[];
+  observedJobIds?: readonly string[];
   uploading: boolean;
   updatingAssets: Set<string>;
   mobileView: 'library' | 'create';
@@ -563,14 +553,7 @@ export function SoundStudioWorkspace({
   // Track any active audio job observed on screen so reload-recovered jobs transition cleanly
   // in-place to either their completed track row (with New badge) or an inline failed row.
   useEffect(() => {
-    const activeIds = jobs
-      .filter(job => job.modality === 'audio' && (job.state === 'queued' || job.state === 'running'))
-      .map(job => job.id);
-    if (activeIds.length === 0) return;
-    setSessionJobIds(current => {
-      const missing = activeIds.filter(id => !current.includes(id));
-      return missing.length > 0 ? [...missing, ...current] : current;
-    });
+    setSessionJobIds(current => rememberActiveJobs(current, jobs, 'audio'));
   }, [jobs]);
 
   const featuredRecipe = SOUND_MUSIC_RECIPES[0];
@@ -617,16 +600,18 @@ export function SoundStudioWorkspace({
   const streamJobs = useMemo(() => {
     if (browser.page !== 0 || browser.source === 'upload') return [];
     const sessionSet = new Set(sessionJobIds);
+    const balanceCards = externalBalanceCards(jobs, observedJobIds ? new Set(observedJobIds) : sessionSet);
     return jobs.filter(job => {
       if (job.modality !== 'audio' || hasSavedGeneration(job)) return false;
       if (dismissedJobIds.has(job.id)) return false;
       if (!matchesGenerationQuery(job, browser.query)) return false;
       if (typeFilter !== 'all' && classifyAudioKind(job.model.id, job.model.mode, 'generated', `${job.model.modelId} ${job.model.label}`) !== typeFilter) return false;
       if (job.state === 'queued' || job.state === 'running') return true;
+      if (isExternalBalanceFailure(job)) return balanceCards.has(job.id);
       if (job.savePending || resumableJob(job)) return true;
       return sessionSet.has(job.id);
     });
-  }, [jobs, sessionJobIds, dismissedJobIds, browser.page, browser.source, browser.query, typeFilter]);
+  }, [jobs, sessionJobIds, observedJobIds, dismissedJobIds, browser.page, browser.source, browser.query, typeFilter]);
 
   const streamEntries = useMemo<StreamEntry[]>(() => {
     const jobEntries: StreamEntry[] = streamJobs.map(job => ({

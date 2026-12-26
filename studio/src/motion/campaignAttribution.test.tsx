@@ -13,7 +13,9 @@ import { BlackFridayTopBanner, resetBlackFridayImpression } from './BlackFridayT
 import { ExploreBlackFridayHero, resolveExploreHeroCopy } from './ExploreBlackFridayHero';
 import campaignUi from '../i18n/campaign-ui.json';
 import { BLACK_FRIDAY_ENDS_AT, BLACK_FRIDAY_HERO_ENDS_AT, BLACK_FRIDAY_HERO_STARTS_AT, BLACK_FRIDAY_STARTS_AT, YEAR_END_CAMPAIGN_PREVIEW_KEY, bannerDismissedToday, blackFridayActive, blackFridayHeroActive, campaignPlansAttribution, campaignPricingUrl, dismissBannerToday, readBlackFridayCountdown, resetBannerDismissal } from './campaignAttribution';
-import { clearActiveTemplateAttribution, rememberActiveTemplateAttribution, resolveSettingsAttribution } from './entitlementAttribution';
+import { clearActiveTemplateAttribution, readActiveTemplateAttributionContext, rememberActiveTemplateAttribution, resolveSettingsAttribution, syncTemplateAttributionForProject } from './entitlementAttribution';
+import { TEMPLATE_ATTRIBUTION_STORAGE_KEY, TEMPLATE_ATTRIBUTION_TTL_MS } from '../../../shared/template-attribution';
+import { safeSessionStorage } from '../utils/safeStorage';
 import { PricingEntry } from './PricingEntry';
 import { loadReportingTransport } from './reporting';
 import { trackMotion } from './tracking';
@@ -56,6 +58,8 @@ const entryIdPattern = () => currentProductId() === 'opengame' ? /^opengame-[0-9
 it('builds a Pricing link that carries the 4D od_* attribution without utm_* params', () => {
   const url = new URL(campaignPricingUrl('zh-CN', 'openmotion_bf_banner', '7d1c6f4e-6a1f-4c55-9a43-0c7a4a0a8f11', new Date('2026-12-15T00:00:00Z')));
   expect(url.origin + url.pathname).toBe('https://open-design.ai/zh/pricing/');
+  expect(new URL(campaignPricingUrl('ja', 'openmotion_bf_banner', '7d1c6f4e-6a1f-4c55-9a43-0c7a4a0a8f11', new Date('2026-12-15T00:00:00Z'))).pathname).toBe('/ja/pricing/');
+  expect(new URL(campaignPricingUrl('pt-BR', 'openmotion_bf_banner', '7d1c6f4e-6a1f-4c55-9a43-0c7a4a0a8f11', new Date('2026-12-15T00:00:00Z'))).pathname).toBe('/pt-br/pricing/');
   expect(Object.fromEntries(url.searchParams)).toEqual({
     od_origin: currentProductId(),
     od_entry_source: 'bf_banner',
@@ -306,17 +310,21 @@ it('localizes the banner and the Pricing label in every supported language', () 
     // Signed out (the account request fails here): the entry is the localized Pricing label.
     const pricing = [...container.querySelectorAll('a[href*="pricing"]')].at(-1)!;
     expect(pricing.textContent).toContain(messages.Pricing);
+    expect(pricing.textContent).toContain(messages['60% off']);
     expect(pricing.getAttribute('aria-label')).toBe(messages['{label} · Year-End up to 60% off'].replace('{label}', messages.Pricing));
   }
+  act(() => root.render(<I18nProvider key="en" initialLocale="en"><PricingEntry trackingPage="studio" /></I18nProvider>));
+  expect(container.textContent).toContain('Pricing');
+  expect(container.textContent).toContain('60% off');
 });
 
 it('drops the Pricing badge and campaign fields when the campaign ends while the page stays open', async () => {
   vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(BLACK_FRIDAY_ENDS_AT - 30_000);
   render(<PricingEntry trackingPage="studio" />);
-  expect(container.textContent).toContain('-60%');
+  expect(container.textContent).toContain('4 折');
   await act(async () => { vi.advanceTimersByTime(60_000); });
-  expect(container.textContent).not.toContain('-60%');
+  expect(container.textContent).not.toContain('4 折');
   const link = container.querySelector<HTMLAnchorElement>('a')!;
   link.addEventListener('click', event => event.preventDefault());
   await act(async () => { link.click(); });
@@ -336,7 +344,8 @@ it('keeps the Pricing entry plain without promo or Free credits badge before the
   vi.setSystemTime(BLACK_FRIDAY_STARTS_AT - 60_000);
   render(<PricingEntry trackingPage="studio" />);
   expect(container.textContent).not.toContain('50% OFF');
-  expect(container.textContent).not.toContain('-60%');
+  expect(container.textContent).not.toContain('4 折');
+  expect(container.textContent).not.toContain('60% off');
   expect(container.textContent).not.toContain(campaignUi['zh-CN']['Free credits']);
   expect(params(container.querySelector<HTMLAnchorElement>('a')!.href).has('od_campaign_id')).toBe(false);
   expect(params(container.querySelector<HTMLAnchorElement>('a')!.href).has('utm_campaign')).toBe(false);
@@ -510,7 +519,11 @@ it('reads Upgrade once the visitor is signed in below Ultra, and hides the Year-
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     const link = container.querySelector('a')!;
     expect(link.textContent).toContain('升级');
+    expect(link.textContent).toContain('4 折');
     expect(link.getAttribute('aria-label')).toBe('升级 · 年终特惠低至 4 折');
+    await act(async () => { root.render(<I18nProvider key={`${plan}-en`} initialLocale="en"><PricingEntry trackingPage="explore" /></I18nProvider>); });
+    expect(container.querySelector('a')!.textContent).toContain('Upgrade');
+    expect(container.querySelector('a')!.textContent).toContain('60% off');
     vi.unstubAllGlobals();
   }
   accountSummaryHook.account = { state: 'signed-in', plan: 'ultra', consoleUrl: 'https://open-design.ai' };
@@ -521,7 +534,7 @@ it('reads Upgrade once the visitor is signed in below Ultra, and hides the Year-
   expect(ultraLink.getAttribute('data-campaign')).toBe('standard');
   expect(ultraLink.getAttribute('aria-label')).toBe('Pricing');
   expect(ultraLink.textContent).toBe('Pricing');
-  expect(ultraLink.textContent).not.toContain('-60%');
+  expect(ultraLink.textContent).not.toContain('60% off');
   vi.unstubAllGlobals();
 });
 
@@ -603,4 +616,46 @@ it('hides the Year-End top banner for Ultra subscribers', async () => {
   });
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   expect(container.querySelector('[data-bf-top-banner]')).toBeNull();
+});
+
+it('persists TemplateAttributionContext in sessionStorage with 24h TTL, preserves specific hookId, and clears immediately on blank project switch', () => {
+  const entryId = '33333333-4444-4555-8666-777777777777';
+  const baseNow = Date.parse('2026-12-19T08:00:00Z');
+  vi.setSystemTime(baseNow);
+  try {
+    // 1. Model hub attribution persists to sessionStorage and encodes 5th + 6th placement segments without clobbering hookId.
+    rememberActiveTemplateAttribution({ hubId: 'fable-5-2', hookOrigin: 'model_hub_upgrade' });
+    const rawStored = safeSessionStorage()?.getItem(TEMPLATE_ATTRIBUTION_STORAGE_KEY);
+    expect(rawStored).toBeTruthy();
+    expect(JSON.parse(rawStored!)).toMatchObject({ hubId: 'fable-5-2', hookOrigin: 'model_hub_upgrade' });
+
+    const hubUrl = new URL(campaignPricingUrl('en', 'opengame_studio_free_gate', entryId, {
+      studioId: 'model_hub',
+      modality: 'video',
+      hookId: 'model_hub_upgrade',
+      subGate: 'hero',
+    }));
+    expect(hubUrl.searchParams.get('od_entry_source')).toBe('model_hub_upgrade');
+    expect(hubUrl.searchParams.get('od_placement_id')).toBe('gui__studio__model_hub__video__hub_fable-5-2__hero');
+    expect(hubUrl.searchParams.get('hub_id')).toBe('fable-5-2');
+
+    // 2. Context expires cleanly after 24h TTL.
+    expect(readActiveTemplateAttributionContext(baseNow + TEMPLATE_ATTRIBUTION_TTL_MS - 1)?.hubId).toBe('fable-5-2');
+    expect(readActiveTemplateAttributionContext(baseNow + TEMPLATE_ATTRIBUTION_TTL_MS + 1)).toBeNull();
+    expect(safeSessionStorage()?.getItem(TEMPLATE_ATTRIBUTION_STORAGE_KEY)).toBeNull();
+
+    // 3. Anti-pollution: switching from a template-derived project to a blank project clears memory and sessionStorage immediately.
+    syncTemplateAttributionForProject({ templateId: 'hf-moment-M1147' });
+    const withTemplate = new URL(campaignPricingUrl('en', 'openmotion_header_pricing', entryId, { studioId: 'motion', modality: 'video' }));
+    expect(withTemplate.searchParams.get('od_placement_id')).toBe('gui__studio__motion__video__tpl_hf-moment-M1147');
+
+    syncTemplateAttributionForProject(null);
+    expect(safeSessionStorage()?.getItem(TEMPLATE_ATTRIBUTION_STORAGE_KEY)).toBeNull();
+    const afterBlank = new URL(campaignPricingUrl('en', 'openmotion_header_pricing', entryId, { studioId: 'motion', modality: 'video' }));
+    expect(afterBlank.searchParams.get('od_placement_id')).toBe('gui__studio__motion__video');
+    expect(afterBlank.searchParams.has('template_id')).toBe(false);
+    expect(afterBlank.searchParams.has('game_id')).toBe(false);
+  } finally {
+    clearActiveTemplateAttribution();
+  }
 });

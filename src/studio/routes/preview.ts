@@ -1,3 +1,7 @@
+import { apiPath } from '../../../shared/public-base.ts';
+import { previewTooLargeScript } from '../engine/preview-bridge.ts';
+import { PREVIEW_PREFETCH_BYTES, withPreviewSources } from '../engine/preview-sources.ts';
+import { CloudError } from '../../contracts/errors.ts';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -107,13 +111,13 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function previewErrorHtml(message: string): string {
+function previewErrorHtml(message: string, script?: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Preview Error</title></head>
 <body style="margin:0;padding:24px;background:#111827;color:#f9fafb;font-family:system-ui,sans-serif;">
   <h2 style="margin:0 0 8px;font-size:16px;">Preview unavailable</h2>
-  <pre style="white-space:pre-wrap;font-size:13px;color:#fca5a5;">${escapeHtml(message)}</pre>
+  <pre style="white-space:pre-wrap;font-size:13px;color:#fca5a5;">${escapeHtml(message)}</pre>${script ? `<script>${script}</script>` : ''}
 </body>
 </html>`;
 }
@@ -182,7 +186,6 @@ export function createStudioPreviewRoutes(deps: DisklessStudioDeps): Hono<{ Vari
   const app = new Hono<{ Variables: StudioVariables }>();
 
   const cache = new PreviewDocumentCache();
-  const gsapBaseUrl = '/api/vendor/gsap/';
   const bridge = createPreviewBridgeAssets(deps.storage, PREVIEW_BRIDGE_SCRIPT);
   app.route('/', bridge.routes);
 
@@ -241,9 +244,14 @@ export function createStudioPreviewRoutes(deps: DisklessStudioDeps): Hono<{ Vari
     const variables = parseVariablesQuery(c.req.query('variables'));
     const assetBase = c.get('previewAssetBase');
     const origin = assetBase && new URL(assetBase).origin;
-    const localBase = `/api/projects/${encodeURIComponent(projectId)}/preview/`;
+    const studioOrigin = c.get('previewStudioOrigin') ?? deps.studioOrigin;
+    // The iframe has its own document and cannot use Studio's DOM URL routing.
+    const base = origin ? null : c.get('mergedSiteBase') ?? null;
+    const apiPrefix = base?.apiPrefix ?? '';
+    const gsapBaseUrl = apiPath('/api/vendor/gsap/', base);
+    const localBase = apiPath(`/api/projects/${encodeURIComponent(projectId)}/preview/`, base);
     const variant = createHash('sha256').update(JSON.stringify([
-      auth.workspaceId, projectId, compPath, origin, capture, variables, origin ? PREVIEW_BRIDGE_VERSION : null,
+      auth.workspaceId, projectId, compPath, origin, capture, variables, origin ? [PREVIEW_BRIDGE_VERSION, studioOrigin] : null, apiPrefix,
     ])).digest('hex');
     const tag = (revision: string) => previewEtag(documentSignature(revision, assetBase), {
       gsapBaseUrl, rawVariables: sceneFile ? JSON.stringify([variant, sceneFile]) : variant, capture, compPath,
@@ -259,16 +267,19 @@ export function createStudioPreviewRoutes(deps: DisklessStudioDeps): Hono<{ Vari
         c.header('ETag', expectedTag);
         return c.body(null, 304);
       }
-      const doc = await cache.get(variant + project.revision, project.revision, async () => {
-        const virtual = await deps.files.loadVirtualProject(auth, projectId);
+      const doc = await cache.get(variant, project.revision, async () => {
+        const virtual = await deps.files.loadVirtualProject(auth, projectId, undefined, PREVIEW_PREFETCH_BYTES);
         // Use a stable, grant-free base for this project and build variant. Scene
         // fingerprints must not change when a different scene advances the revision.
         const templateBase = origin
           ? `${origin}${localBase}~assets/${variant}/`
           : localBase;
+        let fontFallback = false;
         const options = {
-          runtimeUrl: '/api/runtime.js', baseHref: templateBase, gsapBaseUrl, capture, variables,
-          bridgeOrigin: origin || undefined, studioOrigin: deps.studioOrigin,
+          onFontFallback: () => { fontFallback = true; },
+          runtimeUrl: apiPath('/api/runtime.js', base), apiPrefix, baseHref: templateBase,
+          gsapBaseUrl, capture, variables,
+          bridgeOrigin: origin || undefined, studioOrigin,
           // Standalone clips already reference external project scripts, including thumbnail captures.
           cacheProjectScripts: !capture || compPath !== undefined,
           fontCssCache: deps.hotTextCache?.getFontCss && deps.hotTextCache.setFontCss ? {
@@ -278,38 +289,44 @@ export function createStudioPreviewRoutes(deps: DisklessStudioDeps): Hono<{ Vari
           fetchImpl: deps.fetchImpl,
           skipDeterministicFonts: deps.skipDeterministicFonts,
         };
-        const html = compPath === undefined
-          ? await bundlePreviewInMemory(virtual, options)
-          : await buildSubCompositionHtmlInMemory(virtual, compPath, options);
-        return html === null ? null : { html, templateBase, revision: virtual.revision };
-      });
+        const html = await withPreviewSources(virtual,
+          file => deps.files.readTextBlob(auth.workspaceId, file.blobScope, file.sha256),
+          reader => compPath === undefined
+            ? bundlePreviewInMemory(reader, options)
+            : buildSubCompositionHtmlInMemory(reader, compPath, options));
+        return html === null ? null : { html, templateBase, revision: virtual.revision, fontFallback };
+      }, c.req.raw.signal);
       if (!doc) {
         c.header('Cache-Control', 'no-store');
         return c.json(compPath === undefined
           ? { error: 'Entry composition index.html not found' }
           : { error: 'Sub-composition not found', path: compPath }, 404);
       }
-      const result = sceneFile ? await cache.get(variant + doc.revision + ':' + sceneFile, doc.revision, async () => {
-        const html = previewSceneFragment(doc.html, sceneFile);
-        return html === null ? null : { ...doc, html };
-      }) : doc;
+      const result = sceneFile ? cache.getScene(variant, doc, sceneFile, previewSceneFragment) : doc;
       if (!result) {
         c.header('Cache-Control', 'no-store');
         return c.json({ error: 'Scene is missing or cannot be isolated', path: sceneFile }, 404);
       }
-      c.header('Cache-Control', 'private, no-cache');
+      c.header('Cache-Control', result.fontFallback ? 'no-store' : 'private, no-cache');
       c.header('Vary', 'Cookie, Authorization');
-      c.header('ETag', tag(doc.revision));
+      if (!result.fontFallback) c.header('ETag', tag(doc.revision));
       c.header('Content-Type', sceneFile ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8');
       return c.body(assetBase ? result.html.replaceAll(result.templateBase, () => assetBase) : result.html, 200);
     } catch (error) {
+      if (c.req.raw.signal.aborted) return new Response(null, { status: 499 });
       if (error instanceof PreviewBuildBusy) {
         const retryAfterSeconds = 1;
         c.header('Cache-Control', 'no-store');
         c.header('CDN-Cache-Control', 'no-store');
         c.header('Retry-After', String(retryAfterSeconds));
-        if (assetBase) return c.html(createPreviewBuildBusyHtml(projectId, retryAfterSeconds, deps.studioOrigin), 503);
+        if (assetBase) return c.html(createPreviewBuildBusyHtml(projectId, retryAfterSeconds, studioOrigin), 503);
         return c.json({ error: 'Preview builders are busy.' }, 503);
+      }
+      if (error instanceof CloudError && error.status === 413) {
+        c.header('Cache-Control', 'no-store');
+        c.header('CDN-Cache-Control', 'no-store');
+        const script = assetBase ? previewTooLargeScript(projectId, error.message, studioOrigin) : undefined;
+        return c.html(previewErrorHtml(error.message, script), 413);
       }
       if (compPath !== undefined) throw error;
       c.header('Cache-Control', 'no-store');

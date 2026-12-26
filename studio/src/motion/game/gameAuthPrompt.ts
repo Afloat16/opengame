@@ -25,6 +25,12 @@ export function canPromptGameInteractionSignIn(): boolean {
   return isDesktopApp() || hasEntitlementModalListeners();
 }
 
+export function requireGameRemixSignIn(cloud: boolean, guestNeedsSignIn: boolean, request: () => void): boolean {
+  if (!cloud || (!guestNeedsSignIn && !isConfirmedCloudGuest())) return false;
+  request();
+  return true;
+}
+
 /**
  * Open the global guest sign-in modal in popup mode so the player stays inside
  * their active game without reloading the iframe. Passes `pendingRedirectDraft`
@@ -35,7 +41,7 @@ export function canPromptGameInteractionSignIn(): boolean {
  * Returns `false` only in isolated contexts where neither the modal host nor the
  * Desktop bridge is mounted, letting callers keep their toast fallback.
  */
-export function openGameInteractionSignIn(options: GameInteractionSignInOptions): boolean {
+export function requestInteractionSignIn(options: GameInteractionSignInOptions): boolean {
   const returnTo = currentReturnToPath();
   const pendingRedirectDraft = {
     action: options.action,
@@ -52,7 +58,7 @@ export function openGameInteractionSignIn(options: GameInteractionSignInOptions)
       autoResume: true,
     });
     void startDesktopBrowserLogin({
-      loginUrl: buildLoginUrl(returnTo, { hookId: 'header_signin' }),
+      loginUrl: buildLoginUrl(returnTo, { hookId: 'community_signin' }),
       returnTo,
     })
       .then((result) => {
@@ -72,7 +78,7 @@ export function openGameInteractionSignIn(options: GameInteractionSignInOptions)
 
   openEntitlementModal({
     mode: 'guest',
-    hookId: 'header_signin',
+    hookId: 'community_signin',
     returnTo,
     preferPopup: true,
     pendingRedirectDraft,
@@ -85,3 +91,5 @@ export function openGameInteractionSignIn(options: GameInteractionSignInOptions)
   });
   return true;
 }
+
+export { requestInteractionSignIn as openGameInteractionSignIn };

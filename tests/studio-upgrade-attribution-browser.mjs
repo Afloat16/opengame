@@ -1,5 +1,7 @@
 // Run after build:studio with node --test tests/studio-upgrade-attribution-browser.mjs.
 import assert from 'node:assert/strict';
+import gameManifest from '../packages/game/open-design.json' with { type: 'json' };
+import { runtimeProductTag } from '../shared/product-identity.ts';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -28,7 +30,7 @@ function assertAttribution(href, origin) {
 
 test('signed-in Studio preserves landing attribution on upgrade links and API requests across a page reload', { timeout: 60_000 }, async () => {
   const html = (await readFile(new URL('index.html', build), 'utf8')).replace('</head>',
-    '<script>window.__OM_SOURCE_PRODUCT__="opengame"</script><meta name="openmotion-runtime" content="cloud-diskless"><meta name="openmotion-auth" content="session" data-one-tap="0"><meta name="cloud-features" content="gameStudio"></head>');
+    runtimeProductTag(gameManifest.od.tracking.product) + '<meta name="openmotion-runtime" content="cloud-diskless"><meta name="openmotion-auth" content="session" data-one-tap="0"><meta name="cloud-features" content="gameStudio"></head>');
   const browser = await chromium.launch({ executablePath: process.env.HYPERFRAMES_BROWSER_PATH || (process.platform === 'darwin'
     ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome'), headless: true });
   const assetRequests = [];
@@ -65,6 +67,33 @@ test('signed-in Studio preserves landing attribution on upgrade links and API re
       const request = route.request();
       const url = new URL(request.url());
       if (url.origin === storageOrigin) return route.continue();
+      if (url.pathname.startsWith('/resources/f76fe5c9-8406-4024-95ed-2f512d4d11e7/channels/')) {
+        return route.fulfill({
+          status: 200,
+          headers: { 'Access-Control-Allow-Origin': '*' },
+          json: {
+            locale: 'en',
+            generation: 1,
+            content: {
+              topNotices: {
+                rotationMs: 5000,
+                items: [
+                  {
+                    id: 'year-end-2026',
+                    enabled: true,
+                    apps: ['opengame'],
+                    contentHtml: '<span>Year-End Sale up to 60% off!</span>',
+                    countdown: { enabled: true, label: 'Ends in' },
+                    cta: { label: 'Claim now', href: 'https://open-design.ai/pricing/' },
+                    tracking: { campaignId: 'year_end_2026', placementId: 'top_notice', spm: 'c12.d12' },
+                  },
+                ],
+              },
+              modals: { items: [] },
+            },
+          },
+        });
+      }
       if (url.origin !== origin) return route.abort();
       const pathname = url.pathname;
       if (pathname === '/explore' || pathname === '/settings/subscription' || pathname === '/agent' || pathname === '/') {
@@ -85,7 +114,7 @@ test('signed-in Studio preserves landing attribution on upgrade links and API re
       const json = data => route.fulfill({ json: data });
       if (pathname === '/auth/upgrade-handoff') return route.fulfill({ body: 'Mock subscription handoff' });
       if (pathname === '/auth/session') return json({ authenticated: true });
-      if (pathname.endsWith('/account/summary')) return json({ authenticated: true, authMode: 'oidc', user: { id: 'test-user', appUserId: 'usr_test' }, activeWorkspace: { id: 'test-workspace' }, billing: { plan: 'free' } });
+      if (pathname.endsWith('/account/summary')) return json({ authenticated: true, authMode: 'oidc', user: { id: 'test-user', appUserId: 'usr_test' }, activeWorkspace: { id: 'test-workspace' }, billing: { plan: 'free', signupGrantUsage: { enabled: true, defaultImageModelId: null, models: [], status: 'ineligible', balanceUsd: '0', expiresAt: null } } });
       if (pathname.includes('/template-catalog')) return json({ items: [], total: 0, next: null, catalogVersion: 'test' });
       if (pathname.endsWith('/agent-runtimes')) return json({ deploymentMode: 'cloud', defaultRuntimeId: PILOT_RUNTIME_ID, localDirectAvailable: false, runtimes: [] });
       if (pathname.endsWith('/projects')) return json({ projects: [], sessions: [] });
@@ -98,21 +127,21 @@ test('signed-in Studio preserves landing attribution on upgrade links and API re
     await context.addCookies([{ name: 'od_bf_yearend_modal_seen_cloud', value: '1', url: origin }]);
     await page.clock.setFixedTime(new Date('2026-12-11T12:00:00Z'));
     await page.goto(origin + '/explore?' + incoming + '&access_token=not-attribution&unknown=not-attribution');
-    const hero = page.locator('a[href*="od_entry_source=explore_bf_hero"]').first();
-    await hero.waitFor({ timeout: 15000 });
-    assertAttribution(await hero.getAttribute('href'), origin);
+    const grid = page.locator('a[href*="od_entry_source=explore_bf_grid"]').first();
+    await grid.waitFor({ timeout: 15000 });
+    assertAttribution(await grid.getAttribute('href'), origin);
     await page.goto(origin + '/agent');
-    const sidebar = page.locator('a[data-layout="sidebar"]');
+    const pricing = page.locator('[data-testid="stage-topbar-monetization"] a[data-layout="header"]').first();
     const banner = page.locator('a[href*="od_entry_source=bf_banner"]').first();
-    await sidebar.waitFor({ timeout: 15000 });
-    assertAttribution(await sidebar.getAttribute('href'), origin);
+    await pricing.waitFor({ timeout: 15000 });
+    assertAttribution(await pricing.getAttribute('href'), origin);
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
     await banner.waitFor();
     assertAttribution(await banner.getAttribute('href'), origin);
 
     // A direct settings navigation removes the query and reloads the app.
     await page.goto(origin + '/settings/subscription');
-    const upgrade = page.getByRole('button', { name: 'Upgrade to Plus' }).first();
+    const upgrade = page.getByRole('button', { name: 'Go to upgrade' }).first();
     await upgrade.waitFor();
     const popupPromise = context.waitForEvent('page');
     await upgrade.click();

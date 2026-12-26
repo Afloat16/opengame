@@ -1,11 +1,12 @@
+import type { MentionMenuCategory } from './mentionCategories';
+export { mapResourceTabToMentionCategory, type MentionMenuCategory } from './mentionCategories';
+import { embeddedEditors } from '../gameHostBoundary/editor';
+import { useStudioPortalContainer } from '../components/ui/PortalContainer';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Button } from 'open-design-ui/button';
 import { IconButton } from 'open-design-ui/icon-button';
 import {
-  forwardRef,
-  useCallback,
-  useEffect,
-  useId,
+  forwardRef, useCallback, useEffect, useId,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -27,55 +28,21 @@ import { listAssetsCached } from '../motion/assetClient';
 import { assetAttachments, designTemplateToAttachment, loadCloudMotionTemplatesForMention, motionTemplateToAttachment } from './composerCatalog';
 import { motionApi, type ProjectCatalog } from '../motion/useWorkspace';
 import { getCachedCloudDisklessMode, isKnownCloudGuest } from '../utils/cloudRuntime';
-import {
-  ResourceThumbnail,
-  resourceDisplaySubtitle,
-  resourceDisplayTitle,
-  resourceKey,
-  resourceKindLabel,
-  type ResourceCategoryTab,
-} from './ResourcePickerDialog';
+import { ResourceThumbnail, resourceDisplaySubtitle, resourceDisplayTitle, resourceKey, resourceKindLabel } from './ResourcePickerDialog';
 import { fetchSuperAgentWorkspaceFiles, fetchWorkspaceResources } from './superAgentClient';
 import { isMediaArtifact, mediaArtifactAttachment } from './assetPresentation';
 import type { ComposerSubmenuKind } from './useComposerResources';
 import { ComposerSubmenu } from './ComposerSubmenu';
 
-export type MentionMenuCategory =
-  | 'all'
-  | 'file'
-  | 'chat'
-  | 'asset'
-  | 'brand-kit'
-  | 'template'
-  | 'skills'
-  | 'projects'
-  | 'model';
-
-export function mapResourceTabToMentionCategory(tab: ResourceCategoryTab): MentionMenuCategory {
-  switch (tab) {
-    case 'motion-template':
-    case 'design-template':
-      return 'template';
-    case 'workflow':
-    case 'skills':
-      return 'skills';
-    case 'asset':
-      return 'asset';
-    case 'brand-kit':
-      return 'brand-kit';
-    case 'projects':
-      return 'projects';
-    case 'model':
-      return 'model';
-    default:
-      return 'all';
-  }
-}
-
 export type ComposerCommandId = 'compact' | 'export-logs' | 'feedback';
 
 type AttachmentView = 'attachments' | 'workspace' | 'motion-attachments' | 'motion-workspace' | 'brand-kits';
 export type ComposerMentionMenuSource = 'at' | 'plus' | 'slash' | 'design-attachments' | AttachmentView;
+
+export function anchorsToAttachmentButton(source: ComposerMentionMenuSource) {
+  return source === 'design-attachments' || source === 'motion-attachments'
+    || source === 'motion-workspace' || source === 'brand-kits';
+}
 
 export type ComposerMentionMenuHandle = {
   move: (delta: -1 | 1) => void;
@@ -246,8 +213,8 @@ async function enrichCloudMentionCatalog(
   const { category, query, locale } = options;
   const guest = isKnownCloudGuest();
   const wantAssets = !guest && (category === 'all' || category === 'asset');
-  const wantTemplates = category === 'all' || category === 'template';
-  const wantProjects = !guest && (category === 'all' || category === 'projects');
+  const wantTemplates = embeddedEditors && (category === 'all' || category === 'template');
+  const wantProjects = embeddedEditors && !guest && (category === 'all' || category === 'projects');
 
   const [assetsRes, motionTemplatesRes, designTemplatesRes, designProjectsRes, motionProjectsRes] = await Promise.allSettled([
     wantAssets
@@ -262,7 +229,7 @@ async function enrichCloudMentionCatalog(
     wantProjects
       ? designClient.listProjects({ trashed: false })
       : Promise.resolve(null),
-    wantProjects || (!guest && category === 'motion-project')
+    wantProjects || (embeddedEditors && !guest && category === 'motion-project')
       ? motionApi<ProjectCatalog>('/projects', { suppressAuthRecovery: true })
       : Promise.resolve(null),
   ]);
@@ -438,7 +405,9 @@ const MentionPanel = forwardRef<ComposerMentionMenuHandle, MentionMenuProps & {
   const [child, setChild] = useState<Flyout | null>(null);
   const optionId = useId();
   const { t, locale } = useI18n();
+  const portalContainer = useStudioPortalContainer();
   const isDesignMenu = source === 'design-attachments';
+  const buttonAnchored = anchorsToAttachmentButton(source);
   const [submenu, setSubmenu] = useState<ComposerSubmenuKind | null>(null);
   const isAttachmentMenu = source === 'attachments' || source === 'motion-attachments' || isDesignMenu;
   // Searching the flyout must not reset the highlighted parent action.
@@ -999,14 +968,14 @@ const MentionPanel = forwardRef<ComposerMentionMenuHandle, MentionMenuProps & {
   let runningFlatIndex = -1;
 
   return (
-      <BasePopover.Portal>
+      <BasePopover.Portal container={portalContainer}>
         <BasePopover.Positioner
           anchor={flyout ? undefined : anchorRef}
           positionMethod="fixed"
-          side={flyout ? 'right' : isDesignMenu ? 'bottom' : 'top'}
+          side={flyout ? 'right' : buttonAnchored ? 'bottom' : 'top'}
           align="start"
           sideOffset={flyout ? 12 : 8}
-          alignOffset={flyout ? -7 : isDesignMenu
+          alignOffset={flyout ? -7 : buttonAnchored
             ? ({ anchor }) => window.matchMedia('(max-width: 30rem)').matches ? -anchor.width : 0
             : 0}
           collisionPadding={12}

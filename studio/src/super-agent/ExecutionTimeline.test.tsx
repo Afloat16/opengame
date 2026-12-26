@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { APPROVAL_CONNECTION_MESSAGE, type SuperAgentActionCard, type SuperAgentChat } from '../../../shared/super-agent';
 import { I18nProvider } from '../i18n/I18n';
+import * as availability from '../gameHostBoundary/availability';
 import { gatewayRequest } from '../motion/gatewayClient';
 import { closeMonetizationGate, getMonetizationGateSnapshot } from '../motion/monetization/monetizationGateBus';
 import { WorkspaceChromeContext, type WorkspaceChrome } from '../motion/WorkspaceChromeContext';
@@ -73,38 +74,37 @@ const timelineCallbacks = {
 };
 
 it.each([
-  { code: 'quota_exceeded', canContinue: false, guidance: 'top_up', primary: 'Top up credits', secondary: 'Subscription & usage' },
+  { code: 'quota_exceeded', canContinue: false, guidance: 'top_up', primary: 'Top up credits', secondary: null },
   { code: 'model_not_entitled', canContinue: false, guidance: 'upgrade', primary: 'Choose model', secondary: 'Upgrade plan' },
-] as const)('renders the $code card with its recovery actions and hides Continue', async ({ primary, secondary, ...pilotFailure }) => {
-  const chat = {
-    ...chatWithCards([]),
-    state: 'failed' as const,
-    error: 'An opaque failure message',
-    pilotFailure,
-  };
+] as const)('shows $code actions only with usable billing and always hides Continue', async ({ primary, secondary, ...pilotFailure }) => {
+  const chat = { ...chatWithCards([]), state: 'failed' as const, error: 'An opaque failure message', pilotFailure };
   const openSubscriptionSettings = vi.fn();
   const onChooseModel = vi.fn();
-  container = document.createElement('div');
-  document.body.appendChild(container);
+  container = document.body.appendChild(document.createElement('div'));
   root = createRoot(container);
-  await act(async () => {
-    root!.render(
-      <I18nProvider initialLocale="en">
-        <WorkspaceChromeContext.Provider value={{ openSubscriptionSettings } as WorkspaceChrome}>
-          <ExecutionTimeline {...timelineCallbacks} chat={chat} busy={false} sending={false} onContinue={vi.fn()} onChooseModel={onChooseModel} />
-        </WorkspaceChromeContext.Provider>
-      </I18nProvider>,
-    );
-  });
+  const render = () => act(async () => root!.render(
+    <I18nProvider initialLocale="en">
+      <WorkspaceChromeContext.Provider value={{ openSubscriptionSettings } as WorkspaceChrome}>
+        <ExecutionTimeline {...timelineCallbacks} chat={chat} busy={false} sending={false} onContinue={vi.fn()} onChooseModel={onChooseModel} />
+      </WorkspaceChromeContext.Provider>
+    </I18nProvider>,
+  ));
+  const billing = vi.spyOn(availability, 'useGameBillingAvailable').mockReturnValue(false);
+  try {
+    await render();
+    expect(container.querySelector('.om-sa-action-card, .om-sa-continue-btn')).toBeNull();
+    expect(container.querySelector('.om-sa-error-card')).toBeTruthy();
+  } finally { billing.mockRestore(); }
+  await render();
   const card = container.querySelector('.om-sa-action-card');
-  expect(card?.textContent).toContain('An opaque failure message');
+  const topUp = pilotFailure.guidance === 'top_up';
+  expect(card?.textContent).toContain(topUp ? 'Credits required to continue' : 'An opaque failure message');
   expect(container.querySelector('.om-sa-error-card')).toBeNull();
   const buttons = [...card!.querySelectorAll('button')];
-  expect(buttons.map(button => button.textContent)).toEqual([secondary, primary]);
+  expect(buttons.map(button => button.textContent)).toEqual(secondary ? [secondary, primary] : [expect.stringMatching(/Upgrade · 60% OFF|More plans/), primary]);
   buttons[0]!.click();
-  expect(openSubscriptionSettings).toHaveBeenCalledOnce();
+  if (!topUp) expect(openSubscriptionSettings).toHaveBeenCalledOnce();
   buttons[1]!.click();
-  const topUp = pilotFailure.guidance === 'top_up';
   expect(onChooseModel).toHaveBeenCalledTimes(topUp ? 0 : 1);
   expect(getMonetizationGateSnapshot()?.reason).toBe(topUp ? 'insufficient_balance' : undefined);
   expect(getMonetizationGateSnapshot()?.onRecovered).toBeUndefined();
@@ -243,8 +243,8 @@ describe('ExecutionTimeline inline action cards', () => {
     expect(renderedCards).toHaveLength(3);
     expect(container.textContent).toContain('Sign in with OpenDesign');
     expect(container.textContent).toContain('Upgrade to OpenDesign Plus');
-    expect(container.textContent).toContain('Top up OpenDesign balance');
-    expect(container.textContent).toContain('Top up credits');
+    expect(container.textContent).toContain('Credits required to continue');
+    expect(container.textContent).toMatch(/Upgrade · 60% OFF|More plans/); expect(container.textContent).toContain('Top up credits');
 
     const signInBtn = Array.from(container.querySelectorAll('button')).find(btn => btn.textContent?.trim() === 'Sign in & continue');
     expect(signInBtn).toBeTruthy();
@@ -252,7 +252,7 @@ describe('ExecutionTimeline inline action cards', () => {
     await act(async () => {
       signInBtn!.click();
     });
-    expect(gatewayRequest).toHaveBeenCalledWith('settings/account/login', 'POST', { hookId: 'studio_generate', entryId: expect.any(String) });
+    expect(gatewayRequest).toHaveBeenCalledWith('settings/account/login', 'POST', { hookId: 'studio_generate', entryId: expect.any(String), studioId: 'super_agent' });
     // Account cards are handled in the card itself; top-up keeps the #24 balance gate (not the trigger callback).
     expect(onTriggerActionCard).not.toHaveBeenCalled();
   });
@@ -296,7 +296,7 @@ describe('ExecutionTimeline inline action cards', () => {
       publishBtn!.click();
     });
     // Signs in inside the card with the game publish hook instead of jumping to settings.
-    expect(gatewayRequest).toHaveBeenCalledWith('settings/account/login', 'POST', { hookId: 'game_publish_signin', entryId: expect.any(String) });
+    expect(gatewayRequest).toHaveBeenCalledWith('settings/account/login', 'POST', { hookId: 'game_publish_signin', entryId: expect.any(String), studioId: 'super_agent' });
     expect(onTriggerActionCard).not.toHaveBeenCalled();
   });
 
@@ -3460,45 +3460,34 @@ describe('failed turn recovery cards', () => {
 
     const card = container!.querySelector<HTMLElement>('.om-sa-action-card[data-kind="top_up"]');
     expect(card).not.toBeNull();
-    expect(card!.textContent).toContain('Top up OpenDesign balance');
-    expect(card!.textContent).toContain('Top up credits');
+    expect(card!.textContent).toContain('Credits required to continue');
+    expect(card!.textContent).toMatch(/Upgrade · 60% OFF|More plans/); expect(card!.textContent).toContain('Top up credits');
     expect(container!.querySelector('.om-sa-error-card')).toBeNull();
   });
 
-  it('adds Check plan & credits and Retry on the paused error card for RATE_LIMITED', async () => {
-    const onContinue = vi.fn();
+  it.each([false, true])('offers only retry for a temporary limit (alternative available: %s)', async hasFallback => {
+    const onRecoverTurn = vi.fn();
     const chat: SuperAgentChat = {
-      id: 'chat-rl',
-      title: 'Rate limit test',
-      state: 'failed',
-      error: 'Upstream model rate_limited',
-      errorCode: 'RATE_LIMITED',
-      createdAt: 1,
-      updatedAt: 2,
-      artifacts: [],
-      approvals: [],
-      messages: [
-        { id: 'u1', role: 'user', text: 'Make a game', createdAt: 1 },
-      ],
+      ...chatWithCards([]), state: 'failed', error: 'Upstream model rate_limited', errorCode: 'RATE_LIMITED',
+      messages: [{ id: 'u1', role: 'user', text: 'Make a game', createdAt: 1 }],
     };
-
     await render(
       <ExecutionTimeline
+        {...timelineCallbacks}
         chat={chat}
         busy={false}
         sending={false}
-        onContinue={onContinue}
-        onOpenArtifactId={vi.fn()}
-        onPreviewAttachment={vi.fn()}
-        onCopyText={vi.fn()}
-        onApprove={vi.fn()}
+        fallbackCloudModel={hasFallback ? { id: 'vela/flash', label: 'Flash' } : undefined}
+        onRecoverTurn={onRecoverTurn}
+        onContinue={vi.fn()}
       />,
     );
-
-    const card = container!.querySelector<HTMLElement>('.om-sa-error-card');
-    expect(card).not.toBeNull();
-    expect(card!.textContent).toContain('Request temporarily limited');
-    expect(card!.textContent).toContain('Check plan & credits');
-    expect(card!.textContent).toContain('Retry');
+    const card = container!.querySelector<HTMLElement>('.om-sa-error-card')!;
+    expect(card.textContent).not.toMatch(/plan|quota|credits/i);
+    const buttons = card.querySelectorAll('button');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.textContent).toBe('Retry');
+    buttons[0]!.click();
+    expect(onRecoverTurn).toHaveBeenCalledWith('retry');
   });
 });
